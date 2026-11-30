@@ -61,9 +61,28 @@ export interface VerifiedEvent {
   readonly kind: InboundKind;
   readonly receivedAt: string;         // ISO-8601 UTC, серверное время приёма
   readonly payloadSha256: string;      // 64 hex по сырому событию, без сохранения сырого тела
+  /**
+   * D55: разобранное доказательство, если событие его несёт. Извлекается ДО записи в inbox
+   * и сохраняется вместе с событием — сырое тело после ACK недоступно.
+   */
+  readonly proof: ExtractedProof | null;
+  /** D61: конец окна и вердикт зафиксированы при приёме, вместе с receivedAt. */
+  readonly proofAdmission: Readonly<{ validUntil: string; fresh: boolean }> | null;
   readonly raw: unknown;               // доступно только внутри процесса приёма, не логируется
 }
 
+/**
+ * D55: минимальный набор, достаточный для обработки после перезапуска.
+ * Номер хранится в зашифрованном виде существующей схемой, не открытым текстом.
+ */
+export interface ExtractedProof {
+  readonly method: ChannelProofMethod;
+  readonly numberE164: string;         // нормализован адаптером; в inbox шифруется
+  readonly issuedAt: string;
+  readonly senderLink: SenderLinkEvidence;
+  /** Платформенный срок жизни доказательства, если платформа его сообщает. */
+  readonly platformExpiresAt: string | null;
+}
 /** Сырой вход до проверки. Тело ограничено по размеру до чтения. */
 export interface InboundRequest {
   readonly connectionId: string;      // из пути маршрута, не из тела
@@ -89,6 +108,8 @@ export interface OutboundMessage {
   readonly templateVersion: number;
   readonly body: Uint8Array;          // уже отрендеренный безопасный текст
   readonly actionTokens: readonly string[];
+  /** Детерминированный ключ попытки: известен ДО отправки (D39). */
+  readonly reconciliationKey: string;
 }
 
 export interface AdapterCapabilities {
@@ -107,6 +128,12 @@ export interface AdapterCapabilities {
   readonly answer: { readonly supported: boolean; readonly tokenTtlSeconds: number | null };
   /** Исходящая отправка: предел и вид платформенной идемпотентности. */
   readonly send: { readonly maxBytes: number; readonly idempotency: 'PLATFORM_ID' | 'NONE' };
+  /** Поддерживает ли платформа уточнение статуса после отправки (D34). */
+  readonly deliveryStatusQuery: boolean;
+  /** Принимает ли платформа наш ключ сверки при отправке и поиске (D39). */
+  readonly reconciliationKeySupport: boolean;
+  /** Поддерживает ли платформа подсказку лимита повтора (`retry_after`, `retryAfterMs`). */
+  readonly rateLimitHints: boolean;
 }
 
 export interface Adapter {
@@ -115,7 +142,9 @@ export interface Adapter {
   /** Доказательство номера из проверенного события либо null, если применимого нет. */
   extractProof(event: VerifiedEvent): ChannelProof | null;
   /** Исходящая доставка по выбранному доменом маршруту. */
-  send(route: SendRoute, message: OutboundMessage): Promise<SendOutcome>;
+  send(route: SendRoute, message: OutboundMessage): Promise<SendResult>;
+  /** Уточнение статуса ранее отправленного сообщения. Возможен не на всех платформах. */
+  queryDelivery(route: SendRoute, query: DeliveryQuery): Promise<DeliveryStatus>;
   /** Транспортная дедупликация ДО бизнес-обработки. */
   dedupeKey(event: VerifiedEvent): string;
   /** Статические возможности конкретного подключения. */
@@ -123,17 +152,81 @@ export interface Adapter {
 }
 ```
 
+**`queryDelivery` нужен для отложенного уточнения.** Когда `send` вернул `UNKNOWN`, у обработчика P07-05 есть два пути: оставить попытку неизвестной или перепроверить статус. Второй требует отдельного метода, потому что `send` уже завершился и повторять его нельзя.
+
+```ts
+/** Запрос уточнения: ключ сверки известен ДО отправки, внешний id — обычно нет. */
+export interface DeliveryQuery {
+  readonly reconciliationKey: string;
+  /** Заполняется, только если платформа вернула его несмотря на UNKNOWN. */
+  readonly externalMessageId: string | null;
+}
+
+export type DeliveryStatus =
+  | 'DELIVERED'     // платформа подтверждает доставку
+  | 'NOT_DELIVERED' // платформа подтверждает недоставку
+  | 'UNKNOWN';      // платформа не знает или не умеет отвечать
+```
+
+**Почему запрос не сводится к внешнему идентификатору.** Прежняя подпись `queryDelivery(route, externalMessageId)` была невыполнима ровно в том случае, ради которого метод вводился: при `UNKNOWN` платформа не вернула идентификатор — иначе исход был бы известен. Ключ сверки детерминирован для попытки и сохраняется до отправки, поэтому он есть всегда.
+
+Поля `deliveryStatusQuery` и `rateLimitHints` объявлены в `AdapterCapabilities` выше, отдельной копией интерфейса не дублируются.
+
+Правило: если `deliveryStatusQuery === false`, обработчик не вызывает метод и не делает вид, что уточнил. `UNKNOWN` остаётся `UNKNOWN` — это честный результат, а не сбой.
+
+**Возврат `send` — не строка, а результат.** Прежняя редакция возвращала только `SendOutcome`, но P07-05 требует внешний идентификатор для `SENT` и признаки для обработки временного отказа. Одного статуса для этого недостаточно: без `externalMessageId` нельзя сопоставить отправку с событием платформы, а без `retryAfterMs` нельзя отличить «повторить через минуту» от «повторять бессмысленно».
+
+```ts
+export interface SendResult {
+  readonly outcome: SendOutcome;   // объявлен выше
+  /** Возвращается платформой при SENT; основание для notification_attempts.external_message_id. */
+  readonly externalMessageId: string | null;
+  /** Временный лимит платформы: повтор возможен после паузы. */
+  readonly retryAfterMs: number | null;
+  /** Классификация отказа платформы; в лог и аудит попадает только код, не текст ответа. */
+  readonly failureKind: SendFailureKind | null;
+}
+
+export type SendFailureKind =
+  | 'RATE_LIMIT'          // платформа просит подождать, повтор осмыслен
+  | 'TEMPORARY'           // сетевой сбой, таймаут, 5xx — повтор осмыслен
+  | 'PERMANENT'           // 4xx по существу запроса — повтор бессмысленен
+  | 'BLOCKED'             // пользователь заблокировал бота или удалил диалог
+  | 'UNKNOWN_OUTCOME';    // отправлено, но подтверждения нет — повтор только после сверки
+```
+
+Обязательные соотношения, проверяемые тестом интерфейса:
+
+| `outcome` | `externalMessageId` | `failureKind` |
+|---|---|---|
+| `SENT` | обязан быть | `null` |
+| `FAILED` | `null` | обязан быть, не `UNKNOWN_OUTCOME` |
+| `UNKNOWN` | `null` | только `UNKNOWN_OUTCOME` |
+
 Правила интерфейса:
 
 | Метод | Обязательство | Нарушение |
 |---|---|---|
 | `verifyInbound` | чистая проверка: подпись, секрет, подключение, схема, версия протокола; при отказе — исключение без записи в inbox | приём неподписанного события |
 | `extractProof` | возвращает `null`, если применимого штатного подтверждения в событии нет; не конструирует доказательство из номера в тексте, из формы, из CRM или из ссылки | `CHANNEL_PROOF_REQUIRED` от сервера |
-| `send` | классифицирует ответ платформы в три исхода; не повторяет отправку самостоятельно | двойная внешняя доставка |
+| `send` | классифицирует ответ платформы в три исхода и заполняет `externalMessageId`/`failureKind`; не повторяет отправку самостоятельно | двойная внешняя доставка |
 | `dedupeKey` | строится только из проверенных полей (`connectionId`, внешний ID события, при необходимости `group_id`) | подавление чужого события или пропуск дубля |
 | `capabilities` | статичны для подключения; не зависят от текущего запроса и не выдаются за доказательство | подмена readiness |
 
-`ChannelProof` — тип ядра (ядро §2.2): `provider`, `connectionId`, `subject`, `method`, `number` (E.164), `payloadSha256`, `issuedAt`. Адаптер не добавляет в него полей и не расширяет набор методов.
+**Кто решает про повтор.** Адаптер только сообщает факты: исход, лимит, природу отказа. Решение о повторе принимает обработчик P07-05 по `failureKind` и `retryAfterMs` ([P07-05 §4.2](P07-05-CONTRACT.md#42-требования-к-обработчику)). Адаптер, который сам решает повторить, нарушает правило одной внешней доставки на операцию.
+
+`ChannelProof` — тип ядра (ядро §2.2): `provider`, `connectionId`, `subject`, `method`, `number` (E.164), `payloadSha256`, `issuedAt` и **обязательное** `senderLink`. Адаптер не добавляет в него полей и не расширяет набор методов.
+
+`senderLink` заполняется адаптером из проверенного контекста и обязан соответствовать методу:
+
+| Метод | `senderLink.kind` | Откуда берётся |
+|---|---|---|
+| `TG_CONTACT_REQUEST` | `TG_USER_ID_MATCH` | `contact.user_id` и `message.from.id` из одного события; равенство проверяет адаптер, повторно — сервер |
+| `MAX_BOT_CONTACT` | `MAX_BOT_HMAC` | результат проверки `HMAC-SHA256(access_token, vcf_info) === hash` |
+| `MAX_MINIAPP_CONTACT` | `MAX_MINIAPP_HMAC` | результат проверки HMAC по `authDate`/`phone`/`userId` |
+| `SYNTHETIC_TEST` | `SYNTHETIC` | только в синтетической композиции |
+
+Адаптер не может вернуть `senderLink` с неподходящим `kind`: сервер отклоняет такое доказательство как `CHANNEL_PROOF_REQUIRED`, а БД дополнительно не примет строку из-за `channel_proofs_sender_link_check`.
 
 ### 2.1. Нормализация входа
 
@@ -236,11 +329,20 @@ export interface Adapter {
 6. **Вебхук.** Только HTTPS и порт 443; самоподписанные сертификаты не поддерживаются с 25.05.2026. Ответ 200 в течение 30 с. Секрет задаётся при создании подписки и приходит в `X-Max-Bot-Api-Secret` — это проверка общего секрета, а не криптографическая подпись тела каждого события.
 7. **Повторы.** До 10 попыток, экспоненциальный интервал, первые — 60, 150, 375 секунд. Если за 8 часов нет успешного ответа, подписка отписывается автоматически. Это ограничение доставки, а не повод дублировать доменную команду.
 8. `bot_stopped` и `dialog_removed` закрывают дальнейшие отправки; возобновление требует актуального допуска.
-9. Смена номера в прежнем профиле MAX невозможна: другой номер — новый профиль и новая проверка endpoint; Г3 на штатном пути недоступен, случай идёт по Б4 ([MAX §21](P07-MAX-SPEC.md#L21)).
+9. При смене номера MAX используется новый профиль и проверяется новый endpoint. Смена профиля сама по себе не доказывает перевыдачу. При том же номере действуют Б2/Б3/Б3.1 по правилам P07-02 и режима канала. При разных номерах и доступе к прежнему аккаунту применим Г1. Б4 требует подтверждённой перевыдачи номера другому абоненту ([MAX SPEC](P07-MAX-SPEC.md#L21), [сценарии](P07-SCENARIOS.md#L259)).
 10. Лимиты: 30 запросов/с к API и не более 2 сообщений/с в один диалог. Это лимит исходящих вызовов, а не опубликованный лимит входящих событий.
 11. Изолированные тесты выполняются на fixtures без регистрации, токена и сети (AS-MAX-01).
 
-**Ограничение использования данных.** MAX прямо устанавливает: полученные номер и контакт можно использовать только для взаимодействия с текущим ботом или текущим Mini App. Техническая проверка `hash` подтверждает принадлежность номера профилю, но **не** даёт права на межканальную идентичность. Решение владельца (D19): отдельное согласие клиента. Без действующего `CROSS_CHANNEL_IDENTITY` привязка MAX остаётся `LOCAL_ONLY` ([ядро §2.6–2.8](P07-CORE-CONTRACT.md#26-ограничение-max-на-использование-номера-решение-d19)).
+**Ограничение использования данных.** MAX прямо устанавливает: полученные номер и контакт можно использовать только для взаимодействия с текущим ботом или текущим Mini App. Техническая проверка `hash` подтверждает принадлежность номера профилю, но **не** даёт права на межканальную идентичность.
+
+Решение владельца (D19, затем D24): межканальное использование включается по **отдельному согласию клиента** `CROSS_CHANNEL_IDENTITY`. Без действующего согласия привязка MAX остаётся `LOCAL_ONLY` ([ядро §2.6–2.8](P07-CORE-CONTRACT.md#26-ограничение-max-на-использование-номера-решение-d19)).
+
+**Честно о правовом статусе.** Официальная документация MAX не подтверждает, что согласие клиента снимает ограничение платформы. Владелец принял этот риск осознанно (D24). Что из этого следует для кода:
+
+1. Технически механизм не зависит от того, признаёт ли MAX такое согласие: `cross_channel_mode` и `CROSS_CHANNEL_IDENTITY` работают одинаково.
+2. Если MAX займёт иную позицию, переключение делается конфигурацией: все MAX-привязки переводятся в `LOCAL_ONLY` без миграции данных и без изменения кода.
+3. До появления первого реального MAX-пользователя откат стоит ноль. Поэтому реализация не откладывается, но и не объявляется юридически подтверждённой.
+4. Ограничение фиксируется в аудите: каждая привязка MAX хранит, на каком основании получен режим `ALLOWED`.
 
 ---
 
@@ -251,16 +353,180 @@ export interface Adapter {
 | 1 | приём HTTP: TLS, метод, размер тела, content-type | нарушен контракт запроса | `400`, тело не читается |
 | 2 | выбор подключения по `connectionId` из пути | подключение неизвестно или `SUSPENDED` | `404`/`503`, без деталей |
 | 3 | `verifyInbound`: подпись/секрет, `group_id`, версия протокола, схема | подпись неверна, схема не поддержана | `401`/`403`; схема — `400` |
-| 4 | нормализация в `VerifiedEvent`; `payloadSha256` | ID не приводится к строке, обязательное поле отсутствует | `400` |
-| 5 | `dedupeKey` и запись в inbox атомарно | БД недоступна | retryable `5xx`, не ложный успех |
+| 4 | нормализация в `VerifiedEvent`; `payloadSha256`; **извлечение `proof`** | ID не приводится к строке, обязательное поле отсутствует, доказательство не разбирается | `400` |
+| 5 | `dedupeKey` и запись в inbox атомарно — **вместе с разобранным доказательством** | БД недоступна | retryable `5xx`, не ложный успех |
 | 6 | ACK платформе (durable приём) | — | `2xx` (VK — `ok`, TG — `200`, MAX — по протоколу) |
-| 7 | `extractProof`; при наличии — передача доказательства домену | доказательства нет | ACK уже выдан; отказ уходит в доменный ответ |
+| 7 | передача сохранённого доказательства домену (из inbox, не из `raw`) | доказательства нет | ACK уже выдан; отказ уходит в доменный ответ |
 | 8 | вызов application-команды ядра с actor `C` и `principal='C:<endpoint>'` | правило/версия/идемпотентность | доменный код (ядро §11) |
 | 9 | запись receipt + аудит + outbox в одной транзакции | сбой транзакции | эффекта нет; повтор события безопасен |
 | 10 | исходящая доставка worker’ом через `send` | отказ, лимит, таймаут | `SENT`/`FAILED`/`UNKNOWN` в P07-05 |
 | 11 | ответ на действие (кнопку), если предусмотрен | истёк токен действия | безопасное «получено/обрабатывается» |
 
 Правила: шаги 1–4 не имеют побочных эффектов; шаг 5 — единственная точка записи входа; шаг 6 никогда не ждёт шаг 8; шаг 11 не является подтверждением доменного результата.
+
+### 5.0. Таблица `channel_inbox` (D68)
+
+**Проблема.** Контракт адаптеров ссылается на `foundation.channel_inbox` в шагах 5–7 и добавляет в неё полтора десятка колонок, но самой таблицы нет ни в одной миграции P05 и ни в одном P07-контракте. Без неё шаг 5 писать некуда, а все `ALTER TABLE` из §5.1–5.2 падают на «relation does not exist».
+
+Миграция **042** создаёт базовую таблицу; колонки доказательства и текста добавляются в ней же, а не отдельными `ALTER` в других документах.
+
+```sql
+-- 042 · durable inbox: единственная точка записи входящего события.
+CREATE TABLE foundation.channel_inbox (
+    id                uuid PRIMARY KEY,
+    connection_id     uuid NOT NULL,
+    environment       varchar(16) NOT NULL,
+    subject           varchar(160) NOT NULL,
+    external_event_id varchar(160) NOT NULL,
+    event_kind        varchar(16) NOT NULL,
+    dedupe_key        varchar(200) NOT NULL,
+    payload_sha256    varchar(64) NOT NULL,
+    received_at       timestamptz NOT NULL DEFAULT clock_timestamp(),
+    state             varchar(16) NOT NULL DEFAULT 'RECEIVED',
+    processed_at      timestamptz,
+    CONSTRAINT channel_inbox_connection_fkey FOREIGN KEY (connection_id)
+        REFERENCES foundation.channel_connections(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT channel_inbox_environment_check CHECK (environment IN ('SYNTHETIC','LIVE')),
+    CONSTRAINT channel_inbox_kind_check CHECK (
+        event_kind IN ('MESSAGE','CALLBACK','CONTACT','PERMISSION','LIFECYCLE','HANDSHAKE')),
+    CONSTRAINT channel_inbox_sha_check CHECK (payload_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT channel_inbox_state_check CHECK (
+        state IN ('RECEIVED','PROCESSED','FAILED','IGNORED')),
+    CONSTRAINT channel_inbox_processed_check CHECK (
+        (state IN ('PROCESSED','FAILED','IGNORED')) = (processed_at IS NOT NULL))
+);
+-- D68: транспортная дедупликация. Одно событие платформы — одна строка.
+CREATE UNIQUE INDEX channel_inbox_dedupe_key
+    ON foundation.channel_inbox(connection_id, dedupe_key);
+CREATE INDEX channel_inbox_pending_idx
+    ON foundation.channel_inbox(connection_id, received_at) WHERE state = 'RECEIVED';
+
+REVOKE ALL ON foundation.channel_inbox FROM PUBLIC, fixlevelup_runtime;
+GRANT SELECT, INSERT ON foundation.channel_inbox TO fixlevelup_runtime;
+GRANT UPDATE(state,processed_at) ON foundation.channel_inbox TO fixlevelup_runtime;
+```
+
+Правила:
+
+1. **`dedupe_key` — транспортный ключ**, а не доменный: `(connectionId, update_id)` для Telegram, `(connectionId, event_id)` для VK/MAX. Уникальность в пространстве подключения.
+2. **`payload_sha256` хранится, сырое тело — нет.** Достаточно для доказательства и для повторной доставки.
+3. **`state='RECEIVED'` до обработки.** Переход в `PROCESSED` — в той же транзакции, что доменный эффект (шаг 9 §5).
+4. **`IGNORED`** — событие принято, но доменного смысла не несёт (например, `LIFECYCLE`). Не ошибка.
+5. **`UPDATE` ограничен `state` и `processed_at`**: тело события после записи не переписывается.
+
+Колонки доказательства (§5.1) и текста (§5.2) добавляются в той же миграции 042 — порядок в одном файле, чтобы таблица и её поля не разъезжались по документам.
+
+### 5.1. Восстановление после ACK (D55)
+
+**Проблема.** Платформе отвечаем «принято» на шаге 6, а доказательство извлекали на шаге 7 из `raw`. Но `raw` доступен только внутри процесса приёма и не сохраняется. Значит после ACK и падения процесса обработать событие нечем: событие в inbox есть, а доказательства в нём нет.
+
+**Решение:** доказательство извлекается **до** записи в inbox (шаг 4) и сохраняется вместе с событием. `raw` остаётся только для разбора в пределах запроса.
+
+```sql
+-- inbox: разобранное доказательство рядом с событием.
+ALTER TABLE foundation.channel_inbox ADD COLUMN proof_method varchar(32);
+ALTER TABLE foundation.channel_inbox ADD COLUMN proof_key_id varchar(64);
+ALTER TABLE foundation.channel_inbox ADD COLUMN proof_number_nonce bytea;
+ALTER TABLE foundation.channel_inbox ADD COLUMN proof_number_cipher bytea;
+ALTER TABLE foundation.channel_inbox ADD COLUMN proof_number_tag bytea;
+ALTER TABLE foundation.channel_inbox ADD COLUMN proof_aad_context varchar(128);
+ALTER TABLE foundation.channel_inbox ADD COLUMN proof_issued_at timestamptz;
+ALTER TABLE foundation.channel_inbox ADD COLUMN proof_expires_at timestamptz;
+-- D60: для Telegram тип ядра §2.4 требует оба идентификатора, иначе после
+-- перезапуска нельзя проверить, что номер принадлежит отправителю.
+ALTER TABLE foundation.channel_inbox ADD COLUMN sender_link_kind varchar(32);
+ALTER TABLE foundation.channel_inbox ADD COLUMN sender_link_contact_user_id varchar(64);
+ALTER TABLE foundation.channel_inbox ADD COLUMN sender_link_from_id varchar(64);
+ALTER TABLE foundation.channel_inbox ADD COLUMN sender_link_user_id varchar(64);
+-- D61: вердикт свежести, принятый при приёме. При обработке не пересчитывается.
+ALTER TABLE foundation.channel_inbox ADD COLUMN proof_fresh boolean;
+ALTER TABLE foundation.channel_inbox ADD CONSTRAINT channel_inbox_proof_check CHECK (
+    (proof_method IS NULL AND proof_key_id IS NULL AND proof_number_cipher IS NULL
+        AND proof_issued_at IS NULL AND proof_expires_at IS NULL AND proof_fresh IS NULL)
+ OR (proof_method IS NOT NULL AND proof_key_id IS NOT NULL AND proof_number_cipher IS NOT NULL
+     AND sender_link_kind IS NOT NULL AND proof_issued_at IS NOT NULL
+      AND proof_expires_at IS NOT NULL AND proof_fresh IS NOT NULL
+      AND proof_issued_at < proof_expires_at
+      AND proof_fresh = (proof_issued_at <= received_at AND received_at <= proof_expires_at)));
+-- D60: каждый вид связи требует ровно своих полей.
+ALTER TABLE foundation.channel_inbox ADD CONSTRAINT channel_inbox_sender_link_check CHECK (
+    (sender_link_kind IS NULL
+        AND sender_link_contact_user_id IS NULL AND sender_link_from_id IS NULL
+        AND sender_link_user_id IS NULL)
+ OR (sender_link_kind = 'TG_USER_ID_MATCH'
+        AND sender_link_contact_user_id IS NOT NULL AND sender_link_from_id IS NOT NULL
+        AND sender_link_user_id IS NULL)
+ OR (sender_link_kind = 'MAX_MINIAPP_HMAC' AND sender_link_user_id IS NOT NULL)
+ OR (sender_link_kind IN ('MAX_BOT_HMAC','SYNTHETIC')));
+```
+
+| Что сохраняется | Зачем |
+|---|---|
+| `proof_method`, `sender_link_kind` | проверить допустимость метода и вид связи номера с отправителем |
+| `sender_link_contact_user_id`, `sender_link_from_id` | **Telegram:** доказать `contact.user_id = from.id` после перезапуска (ядро §2.4, D20) |
+| `sender_link_user_id` | MAX Mini App: сверить пользователя HMAC-подписи |
+| номер в зашифрованном виде (`key_id`, `nonce`, `cipher`, `tag`, `aad`) | вычислить digest после перезапуска, не храня номер открытым |
+| `received_at`, `proof_issued_at`, `proof_expires_at`, `proof_fresh` | сохранить серверное время приёма, окно и вердикт |
+| `payload_sha256` (уже был) | ключ доказательства и признак повторной доставки |
+
+Правила:
+
+1. **Доказательство извлекается на шаге 4**, до записи: после ACK сырого тела нет.
+2. **Номер шифруется** существующей схемой (`PayloadKind='IDENTITY_PHONE'`), открытым текстом не хранится.
+3. **`raw` не сохраняется** — ни в inbox, ни в логах, ни в аудите.
+4. **Событие без доказательства** пишется с `proof_method IS NULL`; ограничение это разрешает.
+5. **Свежесть проверяется один раз — при приёме (D61).** Прежняя редакция требовала и проверять TTL при обработке, и допускать обработку после истечения TTL из-за очереди: два взаимоисключающих правила. Теперь вердикт принимается на шаге 4, когда событие пришло, и записывается результатом.
+
+**Свежесть доказательства: один момент проверки (D61).**
+
+| Момент | Что проверяется | Что записывается |
+|---|---|---|
+| Шаг 4, приём | `validUntil = issuedAt + proofTtl`, затем `issuedAt <= receivedAt <= validUntil` | Даты и `proof_fresh` фиксируются до ACK |
+| Шаг 7, обработка | Обработчик восстанавливает `ChannelProof.admission` из записи inbox. Домен проверяет доверенный вердикт и действующие права | Повторного сравнения с текущими часами нет |
+
+Правила:
+
+1. **Просроченное при приёме доказательство отвергается сразу** и в inbox не пишется как пригодное: `CHANNEL_PROOF_STALE` в доменном ответе.
+2. **Свежее при приёме доказательство обрабатывается даже с задержкой.** Клиент не виноват, что процесс упал: он нажал кнопку вовремя.
+3. **Вердикт хранится, а не пересчитывается** — иначе после перезапуска тот же вопрос решался бы по другим часам.
+4. **Повторная доставка того же события** использует сохранённый вердикт: повтор не «омолаживает» доказательство и не делает его просроченным задним числом.
+
+**Критерий приёмки:** остановить процесс сразу после ACK и возобновить — событие обрабатывается и даёт ровно один доменный результат. Отдельный тест: событие с просроченным при приёме доказательством отвергается; событие со свежим при приёме доказательством, обработанное через час, **принимается**.
+
+### 5.2. Текст обращения: сохраняется до ACK, только подтверждённый (D65)
+
+**Проблема.** Текстовое обращение клиента тоже приходит входящим событием. Если сохранять текст после ACK, то при падении процесса он теряется: клиент написал, платформа получила «принято», а домен ничего не узнал. Если сохранять до ACK — текст персональных данных ложится в базу до проверки, что обращение вообще допустимо.
+
+Решение владельца разделяет два случая:
+
+| Случай | Что происходит до ACK | Почему |
+|---|---|---|
+| **Подтверждённая связь** (endpoint → identity активна, согласие `GIVEN`) | текст шифруется и сохраняется в inbox вместе с событием | иначе падение процесса теряет обращение |
+| **Неподтверждённая связь** | текст **не сохраняется**; в inbox пишется только событие без текста | бот сначала предлагает подтвердить номер; до подтверждения хранить нечего |
+
+```sql
+-- D65: текст обращения, сохранённый до ACK. Только для подтверждённой связи.
+ALTER TABLE foundation.channel_inbox ADD COLUMN text_key_id varchar(64);
+ALTER TABLE foundation.channel_inbox ADD COLUMN text_nonce bytea;
+ALTER TABLE foundation.channel_inbox ADD COLUMN text_cipher bytea;
+ALTER TABLE foundation.channel_inbox ADD COLUMN text_tag bytea;
+ALTER TABLE foundation.channel_inbox ADD COLUMN text_aad_context varchar(128);
+ALTER TABLE foundation.channel_inbox ADD CONSTRAINT channel_inbox_text_check CHECK (
+    (text_key_id IS NULL AND text_nonce IS NULL AND text_cipher IS NULL
+        AND text_tag IS NULL AND text_aad_context IS NULL)
+ OR (text_key_id IS NOT NULL AND text_nonce IS NOT NULL AND text_cipher IS NOT NULL
+     AND text_tag IS NOT NULL AND text_aad_context IS NOT NULL));
+```
+
+Правила:
+
+1. **Проверка связи выполняется на шаге 4**, до записи: активная привязка endpoint и действующее согласие. Это чтение, а не доменная команда — побочных эффектов нет.
+2. **Шифрование — существующей схемой** (`PayloadKind='DETAILS'`), как ячейки заявки. Открытым текстом не хранится нигде: ни в inbox, ни в логах.
+3. **После обработки текст переносится** в `request_payload_cells` (для сообщения по заявке) или в `inquiry_payloads` (для общего обращения), а поля `text_*` в inbox **очищаются** в той же транзакции.
+4. **Неподтверждённая связь** пишет событие с `text_key_id IS NULL`; ограничение это разрешает. Текст появится позже, когда клиент подтвердит номер и отправит обращение повторно — это новое событие, а не восстановление прежнего.
+5. **Срок хранения остатка.** Если обработка не состоялась и текст остался в inbox, он обезличивается по общему сроку (D13); фонового «вечного» хранения нет.
+
+**Критерий приёмки:** остановить процесс сразу после ACK для подтверждённого обращения — после возобновления создаётся задача с текстом, ровно одна. Для неподтверждённого обращения: в inbox нет текста, после возобновления создаётся только приглашение подтвердить номер.
 
 ---
 
@@ -383,7 +649,7 @@ Live-результат фиксируется отдельно: тестовы�
 1. Значение живёт в конфиге и меняется без релиза (D10).
 2. Уменьшение срока не делает доказательство «более правильным»: оно лишь сужает окно подмены.
 3. Увеличение срока не нарушает ничего со стороны платформ, но расширяет окно. Решение остаётся за владельцем.
-4. Проверка `issued_at` — единственная защита от переиспользования старого доказательства, поэтому её обход недопустим.
+4. Окно приёма ограничивает возраст контакта. Дедупликация и атомарный расход доказательства ограничивают повторное использование.
 
 ---
 

@@ -14,6 +14,7 @@
 |---|---|---|
 | CRM-реестр | колонка и фильтр источника, поведение фильтра мессенджера для заявок `C` | проект изменения |
 | CRM-карточка | происхождение канала, запрет звонка, история с актором `C`, общий базис | проект изменения |
+| CRM-очередь | защищённое представление серверных задач 05b и вызов операций обработки | проект, зависит от готовой проекции и scope 05b |
 | CRM-дашборд и поиск | счётчики и их базисы после появления канала; поведение поиска по номеру, имени и телефону | проект; телефонное поведение следует из ядра §9.3 |
 | Клиентские представления | экраны и поля клиентской проекции | проект |
 | P07-ADM | evidence-команды, права, публикация, maintenance, DDL | проект |
@@ -84,6 +85,8 @@
 | `callbackRequired` | `CALLBACK_REQUIRED` + `livePhonePermission` + видимость ([dashboard/store.ts:36](../apps/api/src/requests/dashboard/store.ts#L36)); базис объявлен как `phone_authority` ([contract.ts:23-25](../apps/api/src/requests/dashboard/contract.ts#L23), [snapshots.ts:60-64](../apps/api/src/requests/dashboard/snapshots.ts#L60)) | добавить конъюнкт `callAllowed` (ядро §6.4). **Текущий код считает заявку с `DO_NOT_CALL` требующей звонка** — расхождение §10.1 |
 | Снимок | версия `p06-v1`, ёмкость 2000 ([contract.ts:3-5](../apps/api/src/requests/dashboard/contract.ts#L3)) | изменение базиса счётчика требует новой версии `definitionsVersion`, иначе старые снимки получат новую семантику |
 
+Задачи 05b показываются в отдельной защищённой очереди CRM. Список и карточка используют серверный scope 05b при каждом чтении и действии. Подтверждённый контакт и доступ к заявке проверяются перед обработкой запроса обратного звонка. Общее письменное обращение поступает в очередь после подтверждения номера и отправки клиентом. Метрика `callbackRequired` сохраняет семантику заявок P05, включая совместимый веб-путь в профиле callback-only. Задачи бот-команды 05b учитываются отдельно.
+
 ### 2.4. Поиск
 
 | Режим | Текущее состояние | Требование |
@@ -139,21 +142,20 @@ export interface ClientRequestView {
 | `channels.connections.manage`, `channels.options.manage` | администратор | конфигурацию, секретные ссылки, черновики и метаданные | готовность, PASS и публикацию |
 | `channels.readiness.run`, `channels.live.acceptance.run`, `channels.live.acceptance.record` | администратор (run), доверенный recorder (record) | запуск проверки и приёмки, запись результата | публикацию |
 
-Ни одно из этих прав не существует в коде: закрытый словарь прав содержит семь кодов P05 ([capability.ts:85-93](../apps/api/src/authz/capability.ts#L85)) и не содержит `channels.*` ([capability.ts:103-105](../apps/api/src/authz/capability.ts#L103)). Добавление кода в словарь само по себе никого не авторизует — нужен каталожный грант и живая роль. Правило разделения: права чтения, записи доказательств и публикации независимы; даже администратор с `channels.options.publish` и `channels.connections.manage` не может записать PASS — запись идёт только через `channels.readiness.record` от checker principal.
-Правило разделения: права чтения, записи доказательств и публикации независимы. Даже администратор с `channels.options.publish` и `channels.connections.manage` не может записать PASS: запись идёт только через `channels.readiness.record` от checker principal.
+Закрытый словарь прав пока не содержит `channels.*` ([capability.ts:103-105](../apps/api/src/authz/capability.ts#L103)). Для доступа нужны каталожный грант и действующая роль. Права чтения, записи evidence и публикации проверяются независимо. C-tech записывает checker с `channels.readiness.record`, C-live — доверенный recorder с `channels.live.acceptance.record`, D — уполномоченный аттестующий с `channels.evidence.attest`.
 
 ### 4.2. Evidence-команды
 
 | Команда | Транспорт | Обязательные входы | Результат |
 |---|---|---|---|
 | `RecordChannelReadinessCheck` | внутренняя команда checker | `runId`, `kind`, `result`, `configurationRevision`, `credentialKeyVersion`, `checkedAt`, `validUntil`, `evidenceRef` | одна append-only строка; повтор того же run идемпотентен |
-| `RecordLiveAcceptance` | внутренняя команда recorder | `runId`, `reportRef`, `reportChecksum`, `outcome`, версии config/protocol/capability, `completedAt`, `reviewer` | одна append-only строка; offline fixture не создаёт PASS |
+| `RecordLiveAcceptance` | внутренняя команда recorder | `runId`, `reportRef`, `reportChecksum`, `outcome`, `configurationRevision`, `credentialKeyVersion`, `protocolVersion`, `capabilityEvidenceId`, `completedAt`, `validUntil`, `reviewerStaffId` | одна append-only строка; offline fixture не создаёт PASS |
 | `RecordChannelCapabilityEvidence` | `POST /channel-connections/{id}/capability-evidence` | purpose/protocol/platform scope, `sourceRef`+`sourceChecksum`, `status`, `validUntil`, `reviewer`, `reason` | одна append-only строка D-аттестации |
 
 Общие инварианты всех трёх:
 
 1. **Append-only.** `UPDATE`/`DELETE`/`TRUNCATE` запрещены триггером; исправление — новая строка или отзыв с причиной.
-2. **Current-version guard.** Запись действительна только для пары (`configuration_revision`, `credential_key_version`), которая была актуальна на момент `checked_at`. Строка со старой ревизией не становится текущей и не участвует в вычислении C-tech.
+2. **Current-version guard.** C-tech и C-live сохраняют пару (`configuration_revision`, `credential_key_version`) проверенного запуска. Публикация сравнивает её с текущей конфигурацией. Для C-live также сверяются версия протокола и действующая D-аттестация. D проверяется по platform, purpose, capability, протоколу и сроку действия. Запись об устаревшем запуске остаётся исторической.
 3. **Idempotency.** Ключ — `run_id` (проверки и live) либо (`connection_id`, `environment`, `purpose`, `capability`, `protocol_ref`, `effective_from`) для D. Повтор возвращает прежний результат, второй эффект не создаётся.
 4. **Audit и безопасный исход.** Каждая запись порождает строку аудита с актором, временем UTC, идентификаторами версий и причиной; в ответ и в аудит не попадают секреты, токены и сырые платформенные данные.
 5. **Неизменяемость результата.** `PASS` нельзя переписать в `FAIL` и наоборот; отзыв — отдельная строка.
@@ -164,8 +166,8 @@ export interface ClientRequestView {
 |---|---|---|
 | `PATCH` опций не пишет `PASS`/`VERIFIED`/`ready` | неизвестное поле в теле — отказ; серверные поля результата не принимаются ни в одном DTO | `INVALID_REQUEST` (400) |
 | Общий `PATCH` подключения не пишет готовность | те же поля отклоняются на уровне DTO и SQL-грантов колонок | `INVALID_REQUEST` (400) |
-| Публикация без действующего evidence | вычисление B–D на момент публикации | `CHANNEL_EVIDENCE_MISSING` (409) |
-| Старый config evidence для новой credential version | guard по паре версий; строка считается недействительной | `CHANNEL_EVIDENCE_STALE` (409) |
+| Публикация без действующего evidence | вычисление B–D на момент публикации. Требуемый применимый результат отсутствует, истёк, отозван либо не подтверждает готовность | `CHANNEL_EVIDENCE_MISSING` (409) |
+| Публикация при наличии подходящего результата только для прежней конфигурации, версии credentials или протокола | проверка действующих версий; такой результат остаётся в истории | `CHANNEL_EVIDENCE_STALE` (409) |
 | Браузерное утверждение live-результата | нет endpoint `{liveAccepted:true}`; запись только от recorder | `FORBIDDEN` (403) |
 | Публикация обслуживаемого канала | проверка под тем же барьером, что и публикация | `CHANNEL_MAINTENANCE_CONFLICT` (409) |
 
@@ -173,9 +175,11 @@ export interface ClientRequestView {
 
 1. **Порядок.** A-off (снятие канала с публичного выбора) выполняется до включения maintenance. Публикация обслуживаемого канала отклоняется; включение обслуживания для опубликованного канала отклоняется, в том числе при конкурентных изменениях — обе команды берут один барьер по указателю текущего каталога.
 2. **Продолжение waiting bind.** A-off действует только на новые заявки. Заявка в `WAITING_TELEGRAM_LINK`/`WAITING_CHANNEL_LINK` продолжает привязку по сохранённому снимку выбора при актуальных остальных допусках B–D и праве E. A-off не отзывает гранты, не меняет основной маршрут и не переписывает согласия.
-3. **Guard последнего выключения.** Намеренное выключение последнего доступного мессенджера — открытый вопрос Q24. До его утверждения guard обязан блокировать такую публикацию в production-среде и требовать явного решения владельца; в среде без клиентов guard не применяется.
+3. **Guard последнего выключения.** Q24 разрешает намеренный выпуск без мессенджеров при работающем обратном звонке. Последний мессенджер можно скрыть в production, когда отдельно включён release-профиль callback-only и выполнена его сквозная проверка. В обычном режиме production guard блокирует намеренное снятие последнего доступного варианта. В среде без клиентов guard не применяется.
 4. **Аварийное приостановление.** Остановка подключения из-за компрометации credentials — отдельная операция, которая не блокируется guard’ом последнего канала и может закрыть даже заглушку. Она не переписывает снимки и согласия и создаёт attention.
 5. **Выход и аудит.** После выхода из maintenance прямой вход восстанавливается, канал остаётся скрытым до отдельной публикации; очередь перепроверяет сроки и права, истёкшие попытки закрываются. Каждая команда пишет актора, причину, время UTC, старые и новые идентификаторы версий и затронутую область; credentials и ПД исключены.
+
+**Release-профиль callback-only.** Профиль выбирается явно. В нём отдельный серверный допуск включает совместимый путь P05 `CreateCallback` (`POST /public/callback-requests`) в composition R. Интерфейс требует явного выбора и телефонного согласия клиента. Приёмка до выпуска подтверждает путь от веб-запроса через реальные правила доступа и защиты до обработки в уполномоченной очереди менеджера. Проверяется отказ без согласия и запрет публичного вызова при выключенном допуске. Тестовая composition T сохраняет oracle и replay прежних заявок. Пустой каталог при сбое не меняет профиль и не включает callback. Условия B, C-tech, C-live, D и применимых фаз E для мессенджеров действуют при их последующем подключении и публикации.
 
 ---
 
@@ -185,7 +189,39 @@ export interface ClientRequestView {
 
 ### 5.1. `channel_check_runs` (состав)
 
-Таблица запусков создаётся в 040 первой, потому что на неё ссылается результат проверки. Колонки: `id`, `connection_id` (FK на `channel_connections`), `environment` (`SYNTHETIC`/`LIVE`), `check_kind` (`CONFIG`/`CREDENTIAL`/`WEBHOOK`/`TLS`/`ADAPTER`), `configuration_revision bigint > 0`, `credential_key_version`, `requested_by uuid` (NULL для планировщика), `correlation_id`, `state` (`PENDING`/`RUNNING`/`DONE`/`FAILED`/`OBSOLETE`), `due_at`, `attempt_count >= 0`, `created_at`. Строка запуска не является результатом: `PASS` появляется только в `channel_readiness_checks`.
+Таблица запусков создаётся в 040 первой, потому что на неё ссылается результат проверки. Строка запуска не является результатом: `PASS` появляется только в `channel_readiness_checks`.
+
+```sql
+-- 040: запуск проверки. Не результат: PASS живёт только в channel_readiness_checks.
+CREATE TABLE foundation.channel_check_runs (
+    id                     uuid PRIMARY KEY,
+    connection_id          uuid NOT NULL,
+    environment            varchar(16) NOT NULL,
+    check_kind             varchar(16) NOT NULL,
+    configuration_revision bigint NOT NULL,
+    credential_key_version varchar(64) NOT NULL,
+    requested_by           uuid,
+    correlation_id         uuid NOT NULL,
+    state                  varchar(16) NOT NULL DEFAULT 'PENDING',
+    due_at                 timestamptz NOT NULL,
+    attempt_count          integer NOT NULL DEFAULT 0,
+    created_at             timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT channel_check_runs_connection_fkey FOREIGN KEY (connection_id)
+        REFERENCES foundation.channel_connections(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT channel_check_runs_environment_check CHECK (environment IN ('SYNTHETIC','LIVE')),
+    CONSTRAINT channel_check_runs_kind_check CHECK (
+        check_kind IN ('CONFIG','CREDENTIAL','WEBHOOK','TLS','ADAPTER')),
+    CONSTRAINT channel_check_runs_revision_check CHECK (configuration_revision > 0),
+    CONSTRAINT channel_check_runs_credential_check CHECK (btrim(credential_key_version) <> ''),
+    CONSTRAINT channel_check_runs_state_check CHECK (
+        state IN ('PENDING','RUNNING','DONE','FAILED','OBSOLETE')),
+    CONSTRAINT channel_check_runs_attempt_check CHECK (attempt_count >= 0)
+);
+CREATE INDEX channel_check_runs_due_idx
+    ON foundation.channel_check_runs(state, due_at) WHERE state = 'PENDING';
+```
+
+`requested_by IS NULL` означает плановый запуск; ограничение `NOT NULL` на нём нет намеренно.
 
 ### 5.2. `channel_readiness_checks`
 
@@ -199,7 +235,7 @@ CREATE TABLE foundation.channel_readiness_checks (
     check_kind             varchar(16) NOT NULL,
     result                 varchar(8)  NOT NULL,
     configuration_revision bigint NOT NULL,
-    credential_key_version varchar(64) NOT NULL,
+    credential_key_version varchar(64) NOT NULL CHECK (btrim(credential_key_version) <> ''),
     checked_at             timestamptz NOT NULL,
     valid_until            timestamptz NOT NULL,
     reason_code            varchar(64),
@@ -281,12 +317,98 @@ CREATE UNIQUE INDEX channel_capability_supersedes_key
 
 ### 5.3. Live-приёмка, append-only и ACL
 
-`channel_live_acceptance_runs` и `channel_live_acceptances` создаются в той же миграции 040 после D-таблицы по тому же шаблону; ниже — обязательные колонки и инварианты, которые нельзя ослабить при переносе в SQL.
+`channel_live_acceptance_runs` и `channel_live_acceptances` создаются в той же миграции 040 после D-таблицы. Полный DDL — ниже; инварианты в прозе прежней редакции заменены ограничениями, которые можно применить.
 
-| Таблица | Колонки | Инварианты |
-|---|---|---|
-| `channel_live_acceptance_runs` | `id`, `connection_id`, `environment`, `configuration_revision`, `protocol_ref`, `capability_evidence_id`, `purpose`, `participant_ref`, `authorization_ref`, `requested_by`, `state`, `started_at`, `completed_at`, `created_at` | FK на подключение и на D-evidence; `environment = 'LIVE'`; `purpose = 'REQUEST_CONFIRMATION'`; `state IN ('PENDING','RUNNING','DONE','FAILED','ABORTED')`; `DONE` требует `completed_at` |
-| `channel_live_acceptances` | `id`, `run_id`, `connection_id`, `environment`, `status`, версии config/protocol/capability, `report_ref`, `report_checksum`, `completed_at`, `valid_until`, `reviewer_staff_id`, `revokes_id`, `revoke_reason`, `created_at` | append-only; `status IN ('PASS','FAIL','REVOKED')`; `valid_until > completed_at`; `report_checksum ~ '^[0-9a-f]{64}$'`; `(status='REVOKED') = (revokes_id IS NOT NULL)`; один отзыв на строку (частичный unique по `revokes_id`) |
+```sql
+-- 040: запуск live-приёмки. Версия ключа обязательна (D54).
+CREATE TABLE foundation.channel_live_acceptance_runs (
+    id                     uuid PRIMARY KEY,
+    connection_id          uuid NOT NULL,
+    environment            varchar(16) NOT NULL,
+    configuration_revision bigint NOT NULL,
+    credential_key_version varchar(64) NOT NULL,
+    protocol_ref           varchar(64) NOT NULL,
+    capability_evidence_id uuid NOT NULL,
+    purpose                varchar(32) NOT NULL,
+    participant_ref        varchar(160) NOT NULL,
+    authorization_ref      varchar(160) NOT NULL,
+    requested_by           uuid NOT NULL,
+    state                  varchar(16) NOT NULL DEFAULT 'PENDING',
+    started_at             timestamptz,
+    completed_at           timestamptz,
+    created_at             timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT channel_live_acceptance_runs_connection_fkey FOREIGN KEY (connection_id)
+        REFERENCES foundation.channel_connections(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT channel_live_acceptance_runs_evidence_fkey FOREIGN KEY (capability_evidence_id)
+        REFERENCES foundation.channel_capability_evidence(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT channel_live_acceptance_runs_environment_check CHECK (environment = 'LIVE'),
+    CONSTRAINT channel_live_acceptance_runs_purpose_check CHECK (purpose = 'REQUEST_CONFIRMATION'),
+    CONSTRAINT channel_live_acceptance_runs_state_check CHECK (
+        state IN ('PENDING','RUNNING','DONE','FAILED','ABORTED')),
+    CONSTRAINT channel_live_acceptance_runs_revision_check CHECK (configuration_revision > 0),
+    CONSTRAINT channel_live_acceptance_runs_credential_check CHECK (btrim(credential_key_version) <> ''),
+    CONSTRAINT channel_live_acceptance_runs_done_check CHECK (
+        (state = 'DONE') = (completed_at IS NOT NULL)),
+    CONSTRAINT channel_live_acceptance_runs_started_check CHECK (
+        started_at IS NULL OR completed_at IS NULL OR started_at <= completed_at)
+);
+
+-- 040: результат live-приёмки. Append-only; один обычный результат на запуск (D53).
+CREATE TABLE foundation.channel_live_acceptances (
+    id                     uuid PRIMARY KEY,
+    run_id                 uuid NOT NULL,
+    connection_id          uuid NOT NULL,
+    environment            varchar(16) NOT NULL,
+    status                 varchar(16) NOT NULL,
+    configuration_revision bigint NOT NULL,
+    credential_key_version varchar(64) NOT NULL,
+    protocol_version       varchar(64) NOT NULL,
+    capability_evidence_id uuid NOT NULL,
+    report_ref             varchar(200) NOT NULL,
+    report_checksum        varchar(64) NOT NULL,
+    completed_at           timestamptz NOT NULL,
+    valid_until            timestamptz NOT NULL,
+    reviewer_staff_id      uuid NOT NULL,
+    revokes_id             uuid,
+    revoke_reason          varchar(32),
+    created_at             timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT channel_live_acceptances_run_fkey FOREIGN KEY (run_id)
+        REFERENCES foundation.channel_live_acceptance_runs(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT channel_live_acceptances_connection_fkey FOREIGN KEY (connection_id)
+        REFERENCES foundation.channel_connections(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT channel_live_acceptances_evidence_fkey FOREIGN KEY (capability_evidence_id)
+        REFERENCES foundation.channel_capability_evidence(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT channel_live_acceptances_revokes_fkey FOREIGN KEY (revokes_id)
+        REFERENCES foundation.channel_live_acceptances(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT channel_live_acceptances_reviewer_fkey FOREIGN KEY (reviewer_staff_id)
+        REFERENCES foundation.staff(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT channel_live_acceptances_environment_check CHECK (environment = 'LIVE'),
+    CONSTRAINT channel_live_acceptances_status_check CHECK (status IN ('PASS','FAIL','REVOKED')),
+    CONSTRAINT channel_live_acceptances_checksum_check CHECK (report_checksum ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT channel_live_acceptances_window_check CHECK (valid_until > completed_at),
+    CONSTRAINT channel_live_acceptances_revoke_check CHECK (
+        (status = 'REVOKED') = (revokes_id IS NOT NULL)
+    AND (revokes_id IS NULL OR revoke_reason IS NOT NULL)),
+    CONSTRAINT channel_live_acceptances_revision_check CHECK (configuration_revision > 0),
+    CONSTRAINT channel_live_acceptances_credential_check CHECK (btrim(credential_key_version) <> '')
+);
+
+-- D53: один обычный результат на запуск; отзыв — отдельная строка.
+CREATE UNIQUE INDEX channel_live_acceptances_result_key
+    ON foundation.channel_live_acceptances(run_id) WHERE status IN ('PASS','FAIL');
+-- Один отзыв на строку.
+CREATE UNIQUE INDEX channel_live_acceptances_revokes_key
+    ON foundation.channel_live_acceptances(revokes_id) WHERE revokes_id IS NOT NULL;
+-- D54: поиск действующего свидетельства по версии ключа.
+CREATE INDEX channel_live_acceptances_credential_idx
+    ON foundation.channel_live_acceptances(connection_id, credential_key_version, status);
+```
+
+**Версия учётных данных (D54).** Прежняя схема фиксировала версию конфигурации и протокола, но не версию учётных данных, хотя live-проверка ими пользуется. Свидетельство «проверено на версии ключа 3» и «проверено на версии ключа 7» — разные утверждения; без версии ключа нельзя понять, какое из них действует после ротации.
+
+**Какое свидетельство разрешает публикацию.** Публикация требует результата `PASS`, у которого одновременно: `configuration_revision` равен текущей ревизии конфигурации; `credential_key_version` равен текущей версии учётных данных; `protocol_version` равен действующей версии протокола; `capability_evidence_id` указывает на действующую D-аттестацию; `valid_until > clock_timestamp()` и нет отзыва. Любое расхождение по версиям означает, что свидетельство получено на другой конфигурации, и публикация отклоняется с `CONFIGURATION_CHANGED`. После ротации ключа требуется новый live-прогон; старый `PASS` остаётся историей, но не основанием.
+
+Для C-tech и C-live версия учётных данных хранится как одинаковый непустой идентификатор `varchar(64)`, в DTO — строка. Если применимый `PASS` существует только для прежней версии конфигурации, учётных данных или протокола, публикация возвращает `CHANNEL_EVIDENCE_STALE` по §4.3. После ротации ключа нужен новый live-прогон, прежний результат остаётся в истории.
 
 `RecordLiveAcceptance` пишет только `channel_live_acceptances`; offline fixture и синтетический транспорт не создают строк в этих таблицах ни при каком статусе.
 
@@ -309,12 +431,66 @@ CREATE TRIGGER channel_capability_evidence_immutable BEFORE UPDATE OR DELETE
     FOR EACH ROW EXECUTE FUNCTION foundation.channel_evidence_immutable();
 ```
 
+**`TRUNCATE` строковым триггером не ловится (D66).** `FOR EACH ROW` не срабатывает на `TRUNCATE`: у этой операции нет строк. Поэтому запрет `TRUNCATE` — отдельные statement-триггеры. Без них обещанный запрет существовал только в тексте, а `TRUNCATE` стирал бы всю историю свидетельств одним оператором.
+
+```sql
+-- D66: TRUNCATE запрещён statement-триггером; ROW-триггеры его не видят.
+CREATE FUNCTION foundation.channel_evidence_no_truncate() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+BEGIN
+    RAISE EXCEPTION 'Channel evidence is append-only (TRUNCATE)' USING ERRCODE='23514';
+END $$;
+
+CREATE TRIGGER channel_readiness_checks_no_truncate BEFORE TRUNCATE
+    ON foundation.channel_readiness_checks
+    FOR EACH STATEMENT EXECUTE FUNCTION foundation.channel_evidence_no_truncate();
+CREATE TRIGGER channel_live_acceptances_no_truncate BEFORE TRUNCATE
+    ON foundation.channel_live_acceptances
+    FOR EACH STATEMENT EXECUTE FUNCTION foundation.channel_evidence_no_truncate();
+CREATE TRIGGER channel_capability_evidence_no_truncate BEFORE TRUNCATE
+    ON foundation.channel_capability_evidence
+    FOR EACH STATEMENT EXECUTE FUNCTION foundation.channel_evidence_no_truncate();
+REVOKE ALL ON FUNCTION foundation.channel_evidence_no_truncate() FROM PUBLIC, fixlevelup_runtime;
+```
+
+**Результат принадлежит своему прогону (D67).** Отдельный внешний ключ на `run_id` не мешает записать результат, у которого `connection_id`, `environment` или версии не совпадают с прогоном. Тогда свидетельство выглядело бы выданным для одного подключения, а полученным на другом.
+
+```sql
+-- D67: составной FK заставляет результат наследовать принадлежность прогона.
+ALTER TABLE foundation.channel_live_acceptance_runs
+    ADD CONSTRAINT channel_live_acceptance_runs_belong_key
+    UNIQUE (id, connection_id, environment, configuration_revision, credential_key_version);
+ALTER TABLE foundation.channel_live_acceptances
+    ADD CONSTRAINT channel_live_acceptances_belong_fkey
+    FOREIGN KEY (run_id, connection_id, environment, configuration_revision, credential_key_version)
+    REFERENCES foundation.channel_live_acceptance_runs(id, connection_id, environment,
+        configuration_revision, credential_key_version)
+    ON DELETE RESTRICT ON UPDATE RESTRICT;
+```
+
+Та же проверка для результата обычной проверки:
+
+```sql
+ALTER TABLE foundation.channel_check_runs
+    ADD CONSTRAINT channel_check_runs_belong_key
+    UNIQUE (id, connection_id, environment, check_kind, configuration_revision, credential_key_version);
+ALTER TABLE foundation.channel_readiness_checks
+    ADD CONSTRAINT channel_readiness_belong_fkey
+    FOREIGN KEY (run_id, connection_id, environment, check_kind, configuration_revision, credential_key_version)
+    REFERENCES foundation.channel_check_runs(id, connection_id, environment, check_kind,
+        configuration_revision, credential_key_version)
+    ON DELETE RESTRICT ON UPDATE RESTRICT;
+```
+
+**Критерий приёмки 06a:** попытка записать результат с чужим `connection_id`, `environment`, `configuration_revision` или `credential_key_version` отвергается внешним ключом `23503`; `TRUNCATE` любой evidence-таблицы отвергается `23514`.
+
 ```sql
 -- 041: append-only триггеры и ACL. Runtime пишет только разрешённые колонки.
 REVOKE ALL ON foundation.channel_check_runs, foundation.channel_readiness_checks,
     foundation.channel_live_acceptance_runs, foundation.channel_live_acceptances,
     foundation.channel_capability_evidence FROM PUBLIC,fixlevelup_runtime;
 REVOKE ALL ON FUNCTION foundation.channel_evidence_immutable() FROM PUBLIC,fixlevelup_runtime;
+REVOKE ALL ON FUNCTION foundation.channel_evidence_no_truncate() FROM PUBLIC,fixlevelup_runtime;
 
 GRANT SELECT ON foundation.channel_check_runs, foundation.channel_readiness_checks,
     foundation.channel_capability_evidence, foundation.channel_live_acceptance_runs,
@@ -322,15 +498,36 @@ GRANT SELECT ON foundation.channel_check_runs, foundation.channel_readiness_chec
 
 GRANT INSERT(id,connection_id,environment,check_kind,configuration_revision,credential_key_version,
         requested_by,correlation_id,state,due_at) ON foundation.channel_check_runs TO fixlevelup_runtime;
+-- Переходы состояния запуска: PENDING→RUNNING→DONE/FAILED и PENDING→OBSOLETE.
+-- Без этого права строка запуска создаётся и навсегда остаётся PENDING.
+GRANT UPDATE(state,attempt_count,due_at) ON foundation.channel_check_runs TO fixlevelup_runtime;
+
+-- Создание live-запуска (StartChannelLiveAcceptance). Прежняя редакция не давала права INSERT,
+-- поэтому объявленная команда не могла создать строку.
+-- Колонки — ровно из DDL §5.5, включая credential_key_version (D54).
+GRANT INSERT(id,connection_id,environment,configuration_revision,credential_key_version,
+        protocol_ref,capability_evidence_id,purpose,participant_ref,authorization_ref,
+        requested_by,state)
+    ON foundation.channel_live_acceptance_runs TO fixlevelup_runtime;
+-- Переходы состояния запуска live-приёмки.
+GRANT UPDATE(state,started_at,completed_at) ON foundation.channel_live_acceptance_runs TO fixlevelup_runtime;
+
+-- Запись результата live-приёмки (RecordLiveAcceptance). Прежняя редакция не давала
+-- права INSERT на эту таблицу вовсе, а список колонок не покрывал новую схему:
+-- без credential_key_version, configuration_revision и protocol_version исполнитель
+-- не мог записать предусмотренное контрактом свидетельство.
+GRANT INSERT(id,run_id,connection_id,environment,status,configuration_revision,
+        credential_key_version,protocol_version,capability_evidence_id,
+        report_ref,report_checksum,completed_at,valid_until,reviewer_staff_id,
+        revokes_id,revoke_reason)
+    ON foundation.channel_live_acceptances TO fixlevelup_runtime;
+
 GRANT INSERT(id,run_id,connection_id,environment,check_kind,result,configuration_revision,
         credential_key_version,checked_at,valid_until,reason_code,evidence_ref,checker_kind,checker_identity,algorithm_version)
     ON foundation.channel_readiness_checks TO fixlevelup_runtime;
 GRANT INSERT(id,connection_id,environment,platform,purpose,capability,protocol_ref,source_type,source_ref,
         source_checksum,status,effective_from,valid_until,reviewer_staff_id,reason,supersedes_id)
     ON foundation.channel_capability_evidence TO fixlevelup_runtime;
-GRANT INSERT(id,run_id,connection_id,environment,status,configuration_revision,protocol_ref,capability_version,
-        report_ref,report_checksum,completed_at,valid_until,reviewer_staff_id,revokes_id,revoke_reason)
-    ON foundation.channel_live_acceptances TO fixlevelup_runtime;
 ```
 
 Проверки до приёмки миграций: чистая установка, upgrade со снимка P06, восстановление с сохранением evidence. Все три пути обязаны дать одинаковые инварианты: `corepack pnpm run db:test-migrations`, `corepack pnpm run db:test-constraints`.
@@ -364,7 +561,11 @@ export interface RecordLiveAcceptance {
   readonly runId: string; readonly reportRef: string;
   readonly reportChecksum: string;                           // 64 hex
   readonly outcome: 'PASS' | 'FAIL';
-  readonly configurationRevision: number; readonly protocolRef: string; readonly capabilityVersion: string;
+  /** D54: все три версии обязательны и должны совпадать с текущими при публикации. */
+  readonly configurationRevision: number;
+  readonly credentialKeyVersion: string;
+  readonly protocolVersion: string;
+  readonly capabilityEvidenceId: string;
   readonly completedAt: string; readonly validUntil: string; readonly reviewerStaffId: string;
 }
 
@@ -395,11 +596,11 @@ export type EvidenceOutcome =
 
 | Код | HTTP | Когда |
 |---|---|---|
-| `CHANNEL_EVIDENCE_MISSING` | 409 | publish enabled-версии при отсутствующем или просроченном B/C-tech/C-live/D |
-| `CHANNEL_EVIDENCE_STALE` | 409 | evidence записан для другой пары (`configuration_revision`, `credential_key_version`) |
+| `CHANNEL_EVIDENCE_MISSING` | 409 | отсутствует требуемый применимый результат, включая истечение срока или отзыв |
+| `CHANNEL_EVIDENCE_STALE` | 409 | требуемый результат есть только для прежней конфигурации, версии credentials или протокола |
 | `CHANNEL_EVIDENCE_CONFLICT` | 409 | конкурентная публикация, повтор с другим содержимым по тому же ключу |
 | `CHANNEL_MAINTENANCE_CONFLICT` | 409 | нарушен порядок «A-off до maintenance» |
-| `CHANNEL_LAST_OFFER_GUARD` | 409 | последний канал, Q24 не утверждён |
+| `CHANNEL_LAST_OFFER_GUARD` | 409 | намеренное снятие последнего варианта в production без включённого и сквозным тестом принятого профиля callback-only |
 | `CHANNEL_EVIDENCE_FORBIDDEN` | 403 | `channels.options.publish` без `channels.readiness.record` и т. п. |
 | `CHANNEL_EVIDENCE_NOT_FOUND` | 404 | нет подключения/запуска; существование чужих ресурсов не раскрывается |
 | `CHANNEL_EVIDENCE_INVALID` | 400 | нарушен DTO, `validUntil <= checkedAt`, недопустимый `sourceType` для `VERIFIED` |
@@ -415,11 +616,13 @@ export type EvidenceOutcome =
 | `p07-06-card-timeline-actor.test.ts` | история принимает `'C'` в SQL и в клиенте; неизвестный актор по-прежнему `NOT_READY` |
 | `p07-06-card-call-policy.test.ts` | `DO_NOT_CALL` виден и не выдаётся за согласие; `UNSPECIFIED` не разрешает звонок |
 | `p07-06-dashboard-call-allowed.test.ts` | `callbackRequired` не считает заявку с `DO_NOT_CALL`; версия определений изменена вместе с базисом |
+| Очередь 05b | Задачи доступны только сотруднику с применимым scope. До подтверждения номера общее обращение не попадает в очередь. Письменные обращения и бот-запросы обратного звонка 05b не меняют счётчик P05 `callbackRequired` |
+| Release-профиль callback-only | При включённом допуске composition R явный веб-запрос с телефонным согласием доходит до уполномоченной очереди менеджера. В обычном профиле публичный вызов закрыт и пустой каталог при сбое его не открывает. Публикация мессенджера проходит собственные проверки готовности |
 | `p07-06-search-channel.test.ts` | поиск по публичному номеру и имени находит заявку `C`; телефонный поиск не находит и не раскрывает связь |
 | `p07-06-client-projection.test.ts` | проекция содержит ровно два поля; внутреннее имя статуса не покидает сервер; неизвестный статус → `UNKNOWN` |
 | `p07-06-evidence-append-only-db.test.ts` | `UPDATE`/`DELETE`/`TRUNCATE` отвергаются триггером на всех таблицах evidence |
 | `p07-06-evidence-version-guard-db.test.ts` | PASS для прежней credential version не становится текущим; повтор run идемпотентен |
-| `p07-06-publish-guard.test.ts` | publish без evidence → 409, каталог неизменен; A-off без evidence разрешён |
+| `p07-06-publish-guard.test.ts` | publish без evidence → 409 `CHANNEL_EVIDENCE_MISSING`; PASS только для прежних версий → 409 `CHANNEL_EVIDENCE_STALE`; каталог неизменен. A-off проверяет отдельный guard последнего канала |
 | `p07-06-maintenance-order.test.ts` | пауза опубликованного канала → 409; публикация обслуживаемого → 409; конкурентные команды оставляют допустимое состояние |
 
 Пропуск теста не считается прохождением. Интеграционные тесты требуют отдельной PostgreSQL и явного opt-in, как в действующих проверках ([p05-offer-fixture.test.ts:31-32](../apps/api/tests/p05-offer-fixture.test.ts#L31)).
@@ -430,9 +633,11 @@ export type EvidenceOutcome =
 
 | ID | Вопрос | Почему без ответа нельзя | Что делается до ответа |
 |---|---|---|---|
-| **Q24** | Допустим ли намеренный выпуск без единого доступного мессенджера (callback-only)? | Guard последнего выключения без ответа либо блокирует допустимый сценарий, либо разрешает непринятую политику | Guard блокирует в production; outage-поведение (`items:[]`) безопасно и не считается приёмкой |
 | **Роли** | Кто именно владеет `channels.evidence.attest` и `channels.live.acceptance.record`; допустимо ли совмещение с `channels.options.publish` у одного сотрудника | Разделение прав объявлено, но персональное назначение не определено | Права независимы; совмещение технически возможно, но не по умолчанию |
-| **Срок неактивности** | Значение по умолчанию 6 месяцев подтверждено; механика обновления порога — нет | Порог влияет на Б3, не на P07-ADM | Порог читается как настройка, версия проверяется, изменение аудируется; TTL evidence задаётся той же операционной политикой |
+| **Срок неактивности** | Значение по умолчанию 6 месяцев подтверждено, механика изменения порога остаётся к приёмке | Порог влияет на Б3 | Версионированное и аудируемое изменение записано в SPEC 06 как предложенная механика |
+| **TTL evidence** | Для C-tech, C-live и D требуется утвердить сроки действия и операционный порядок обновления | До этого нельзя принять эксплуатационный допуск к публикации | Проверки истечения, отзыва и смены версий выполняются с явно заданными синтетическими сроками |
+
+Разделение прав и отрицательные проверки выполняются на синтетических ролях. Для live-аттестации и допуска к публикации нужно назначить исполнителей и согласовать TTL evidence. Q24 закрыт как решение о допустимости профиля callback-only. Фактический выпуск требует включённых допусков и принятой сквозной проверки обратного звонка. Аварийный пустой каталог проверяется отдельно.
 
 ---
 

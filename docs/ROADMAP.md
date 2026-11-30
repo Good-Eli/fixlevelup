@@ -404,9 +404,9 @@ HTTPS-браузерный сценарий. Локальный прогон з�
 ### P08B — live и release-приёмка клиентских путей
 
 - **Результат/модули:** реальный callback→CRM и detailed no-call→verified request grant→queue для каждого публикуемого provider; published catalog/admin controls, real content/legal/consents/Avito/контакты.
-- **Зависимости:** P08A/P07 core и release-gate **не менее одного опубликованного готового messenger** (A∧B∧C-tech∧C-live∧D), фактические channel adapters и E. TG/VK/MAX requirements только для включённых способов, MAX→P08B **условно**, если он публикуется; all3 scope ready нельзя заявить без P07-MAX-LIVE. Частичный пилот/Q24 callback-only — отдельное явное business/release approval.
+- **Зависимости:** P08A/P07 core. Для no-call нужен **не менее одного опубликованного готового мессенджера** (A∧B∧C-tech∧C-live∧D), фактический адаптер и применимая E. MAX→P08B обязателен, если публикуется MAX. Для отдельного callback-only выпуска Q24 уже принято бизнес-решение. Нужны явное включение профиля и выпускная проверка пути сайт → CRM → обработка менеджером.
 - **Тесты:** original25/M/X/N применимые к сайту; live linking/confirm/notification, old snapshot after admin-off, screenshot+manual UX approval; нет индексации staging/CRM и ПД в аналитике.
-- **Критерий:** каждый предлагаемый клиенту путь фактически работает, не3 фиктивные кнопки; если approved no-call release нет готового канала — gate не пройден. Общая матрица всех69 остаётся полной, непройденный MAX marked deferred/blocked, не PASS/удалённый scope.
+- **Критерий:** каждый предлагаемый путь работает. No-call проверяется с готовым мессенджером. Callback-only проверяется с пустым каталогом, явным выбором клиента и разрешением на звонок, повтором команды без дубликата, появлением в CRM и обработкой менеджером. Общая матрица из 69 сценариев сохраняется. Каналы, отложенные для выпуска, отмечаются отдельно.
 - **Риски:** admin toggle принимается за live permission; релиз с формально готовой UI, но ни одним usable каналом; ошибочная публикация незавершённого MAX.
 
 ### P10 — Telegram Mini App мастера

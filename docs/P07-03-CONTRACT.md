@@ -61,16 +61,29 @@ Endpoint предъявляет токен и доказательство. Пр
 
 ### 3.4. Фаза F+CLAIMANT: подтверждение
 
-Одна транзакция под `SELECT ... FOR UPDATE` на challenge, затем на заявке:
+Одна транзакция под `SELECT ... FOR UPDATE` на challenge, затем на заявке.
 
-1. Повторно проверить F-доказательство (CSRF, срок, отзыв) — F не подтверждает чужой контекст.
-2. Повторно проверить кандидата: `state='CANDIDATE'`, доказательство не просрочено, привязка кандидата `ACTIVE`, основание 02 всё ещё действует.
-3. `UPDATE channel_link_challenges SET state='CONFIRMED', consumed_at=$T0, event_id=$event`.
-4. Вставить `endpoint_bindings` для кандидата (если 02 ещё не создала) и `request_channel_origins` с `proof_id`, `consent_id` канала, `binding_id`.
-5. `UPDATE requests SET status='MANAGER_REVIEW' WHERE id=$id AND status IN ('WAITING_TELEGRAM_LINK','WAITING_CHANNEL_LINK')` — ровно одна строка, иначе `CONFLICT`; `is_waiting_link` сбрасывается автоматически ([migration.sql:75-76](../prisma/migrations/20261123000100_request_intake_foundation/migration.sql#L75)).
-6. Записать событие и receipt через `writeEffect` ([effects.ts:96-115](../apps/api/src/requests/intake/effects.ts#L96)) с `principal='F:<session>'`, аудит и outbox.
+**Порядок диктуется внешними ключами, а не удобством чтения.** `channel_link_challenges.event_id` и `channel_link_completions.event_id` — обычные (не отложенные) внешние ключи на `request_events`. Поэтому событие создаётся **раньше**, чем на него ссылаются. Прежняя редакция записывала `event_id` шагом 3, а событие создавала шагом 6: вставка падала с `23503`.
 
-**Ровно один переход.** Гарантируется тремя независимыми барьерами: `channel_link_challenges_confirmed_request_key`; условие `WHERE status IN (...)` в п.5; версия заявки в receipt. Вторая попытка видит `MANAGER_REVIEW` и получает `CONFLICT` (409), а не второй эффект.
+| № | Шаг | Почему здесь |
+|---|---|---|
+| 1 | Повторно проверить F-доказательство (CSRF, срок, отзыв) — F не подтверждает чужой контекст | дешёвый отказ до записей |
+| 2 | Повторно проверить кандидата: `state='CANDIDATE'`, `T0 < challenge.expires_at`, доказательство принято по D61 и пригодно для этой команды, привязка кандидата `ACTIVE`, основание 02 действует | то же |
+| 3 | Обеспечить привязку кандидата: `endpoint_bindings` (если 02 ещё не создала) — нужна для `completions.binding_id` и `origins.binding_id` | FK |
+| 4 | `UPDATE requests SET status='MANAGER_REVIEW' WHERE id=$id AND status IN ('WAITING_TELEGRAM_LINK','WAITING_CHANNEL_LINK')` — ровно одна строка, иначе `CONFLICT`; `is_waiting_link` сбрасывается автоматически ([migration.sql:75-76](../prisma/migrations/20261123000100_request_intake_foundation/migration.sql#L75)) | до события: receipt фиксирует состояние после перехода |
+| 5 | `writeEffect` ([effects.ts:96-115](../apps/api/src/requests/intake/effects.ts#L96)) с `principal='F:<session>'` — **создаёт строку `request_events`**, аудит, outbox и receipt | событие должно существовать до ссылок на него |
+| 6 | `UPDATE channel_link_challenges SET state='CONFIRMED', consumed_at=$T0, event_id=$event` | FK на уже созданное событие |
+| 7 | `INSERT channel_link_completions(request_id, challenge_id, event_id, binding_id)` | FK на событие и привязку |
+| 8 | `INSERT request_channel_origins` с `proof_id`, `consent_id` канала, `binding_id` | последним: требует всё предыдущее |
+| 9 | `COMMIT` — отложенный `request_effect_guard` проверяет, что `channel_link_completions` с этим `event_id` существует | единственная точка, где состав транзакции виден целиком |
+
+**Почему `writeEffect` можно звать до `UPDATE requests`.** Нет: receipt пишет `resulting_status` и `version` из строки заявки, поэтому статус меняется шагом 4, а событие пишется шагом 5 — иначе receipt зафиксировал бы прежнее состояние. Обратный порядок (событие, потом статус) дал бы receipt с `WAITING_*` при фактическом `MANAGER_REVIEW`.
+
+**Почему отложенный guard не спасает от перестановки.** `request_effect_guard` объявлен `DEFERRABLE INITIALLY DEFERRED` ([migration.sql:563-564](../prisma/migrations/20261125000100_request_intake_effects/migration.sql#L563)) и проверяет состав на `COMMIT`. Но внешние ключи `event_id` **не** отложены: они проверяются в момент оператора. Поэтому переставить шаги 5 и 6 нельзя, даже если guard это позволяет.
+
+**Ровно один переход.** Гарантируется тремя независимыми барьерами: `channel_link_challenges_confirmed_request_key`; условие `WHERE status IN (...)` в п.4; версия заявки в receipt. Вторая попытка видит `MANAGER_REVIEW` и получает `CONFLICT` (409), а не второй эффект.
+
+**Критерий приёмки 03a:** подтверждение проходит на чистой базе без `23503`; попытка выполнить шаги в прежнем порядке (событие последним) воспроизводит ошибку в тесте и документируется как регрессия.
 
 ### 3.5. Запреты, которые проверяются явно
 
@@ -95,12 +108,49 @@ Endpoint предъявляет токен и доказательство. Пр
 
 | Свойство | Требование | Источник |
 |---|---|---|
+| **Источник создания** | **только с сайта, в контексте действующей F-сессии** (решение D26). Создать черновик из бота, из вебхука или из адаптера нельзя: команда требует `request_sessions` и отвергается без неё | D26, ядро §0 |
+| **Защита от автоматизации** | F-сессия уже ограничена выдачей с сайта и счётчиками `form_throttle_buckets`; дополнительная CAPTCHA в первом срезе **не** вводится. Бот черновиков не создаёт, поэтому единственный путь остаётся за браузером | D26 |
 | Основание обработки | проверяется до сохранения записи и до выпуска кода; запись и код создаются атомарно | [операции §А1.2](P07-OPERATIONS.md#L28) |
-| Номер | в записи отсутствует; тело формы проходит `PII_REJECTED`-скан и не содержит `phone`/`name`/`address` | [contract.ts:98-128](../apps/api/src/form-session/contract.ts#L98), [contract.ts:230-254](../apps/api/src/form-session/contract.ts#L230) |
+| Номер и имя | в записи отсутствуют; тело формы не содержит `phone`/`name`/`contact`. Скан `PII_REJECTED` применяется к этим полям и **не** запрещает адрес — см. ниже | [contract.ts:98-128](../apps/api/src/form-session/contract.ts#L98) |
 | Доступ | только менеджеры с отдельным полномочием и актуальным городским scope; межгородской поиск по коду запрещён | [03-SPEC:23](P07-03-SPEC.md#L23) |
-| Очередь | минимальные сведения: город, время, состояние, служебные идентификаторы | [операции §А1.2](P07-OPERATIONS.md#L30) |
+| Очередь | все обращения А1.2 в городе менеджера, с пагинацией и фильтром по коду. Список содержит город, время, состояние и служебные идентификаторы. Фильтр и конвертация заново проверяют полномочие А1.2 и город | D11, [операции §А1.2](P07-OPERATIONS.md#L30) |
 | Состояния | `OPEN`, `CONSUMED`, `EXPIRED`, `CANCELLED`; переходы только вперёд | [операции §А1.2](P07-OPERATIONS.md#L31) |
-| Очистка | невостребованная запись и её временные материалы удаляются по сроку хранения; срок — решение владельца (§11) | [03-SPEC:25](P07-03-SPEC.md#L25) |
+| Очистка | невостребованная запись и её временные материалы обезличиваются через 7 дней (решение D13): данные удаляются, факт остаётся | D13, [03-SPEC:25](P07-03-SPEC.md#L25) |
+
+**Почему черновик только с сайта.** Черновик без номера и без регистрации — самая дешёвая цель для спама: создать тысячу записей можно скриптом. Привязка к F-сессии не делает спам невозможным, но требует выдачи сессии с ограничениями и счётчиками, а главное — не даёт плодить черновики из бота, где клиент уже аутентифицирован и намерение известно.
+
+Ответ на заявленный в аудите вопрос «обязательность F-сессии»: **обязательна**, и это записано в `CreatePreliminaryInput` — команда принимает `sessionId` из доверенного контекста F-сессии, а не из тела запроса.
+
+### 4.1.2. Что именно запрещает скан `PII_REJECTED`
+
+Здесь было прямое противоречие: DTO черновика включает `address`, а прежняя формулировка запрещала в теле черновика `phone`/`name`/`address`. Одно исключало другое.
+
+Решение владельца (D35): скан запрещает **только те поля, которые дают ложное доказательство личности или способ связаться**, а адрес — разрешает.
+
+| Поле | В черновике | Почему |
+|---|---|---|
+| `phone` | **запрещено** | телефон в черновике без подтверждения платформой нельзя отличить от введённого вручную, а самостоятельный ввод номером не является (сценарий §1.2 п.3) |
+| `name` | **запрещено** | имя в черновике выглядело бы как данные клиента, хотя менеджер всё равно вносит его при звонке |
+| `contact` (любая форма) | **запрещено** | это и есть телефон+имя |
+| `address` | разрешено | адрес нужен для заявки и всё равно попадёт в неё через минуту при звонке. Хранить его отдельно от черновика значило бы усложнять без выигрыша в приватности |
+| `appliance`, `fault`, `preferredWindows`, `noCall` | разрешено | не персональные данные |
+
+Перечень запрещённых ключей фиксируется списком и проверяется рекурсивно по всему телу: `['phone','phoneNumber','name','firstName','lastName','contact','contactPhone']`. Совпадение ключа на любом уровне — `PII_REJECTED`.
+
+Правило остаётся жёстким там, где это важно: черновик не может содержать ничего, что выглядело бы как подтверждённый контакт. И остаётся практичным там, где запрет ничего не защищал: адрес клиент ввёл сам и сам же подтвердил его при звонке.
+
+Обезличивание через 7 дней (D13) удаляет и адрес: срок хранения относится ко всему содержимому черновика.
+
+### 4.1.1. Защита при выдаче кода А1.2
+
+По решению D33 в первой версии сервер требует действующую F-сессию, применяет лимиты и защищает операцию от повторов. Это правило также закреплено в [сценарии А1.2](P07-SCENARIOS.md#L137).
+
+Обоснование, которое принимается вместе с отклонением:
+
+1. Черновик создаётся только в контексте действующей F-сессии, а её выдача уже ограничена по источнику и частоте через `form_throttle_buckets` ([migration.sql](../prisma/migrations/20261124000100_form_session_foundation/migration.sql)).
+2. Путь «черновик из бота» закрыт решением D26, поэтому исчезает самый дешёвый сценарий автоматизации: клиент в боте уже аутентифицирован, и защищаться там не от кого.
+3. Два независимых лимита действуют при выдаче кода: по источнику и глобально. Менеджер использует фильтр очереди своего города по D11.
+
 
 ### 4.2. Код обращения
 
@@ -109,7 +159,7 @@ Endpoint предъявляет токен и доказательство. Пр
 | Одноразовость | потребление переводит `state='CONSUMED'`; частичный уникальный индекс `(preliminary_id) WHERE state='CONSUMED'` исключает второе сопоставление |
 | TTL | `expires_at = issued_at + intakeCallCodeTtl`; сравнение по серверным часам, не по часам хоста ([basis.ts:8](../apps/api/src/requests/intake/basis.ts#L8)) |
 | Хранение | keyed hash с ротацией ключей (`code_key_id`); сам код не хранится, не логируется, не попадает в аудит и URL |
-| Лимиты перебора | три независимых ведра: выпуск по источнику, выпуск глобально, потребление сотрудником; при исчерпании — `QUOTA` (429) |
+| Лимиты выдачи | выпуск по источнику и глобально. При исчерпании — `QUOTA` (429) |
 | Права | код не является паролем и не даёт клиентского доступа к содержимому записи |
 | Сопоставление | только по коду; поиск по адресу, телефону или описанию закрыт |
 
@@ -120,11 +170,26 @@ Endpoint предъявляет токен и доказательство. Пр
 Выполняется одной транзакцией; частичные эффекты недопустимы.
 
 1. Проверить полномочие сотрудника, городской scope, `state='OPEN'`, `T0 < expires_at`, отсутствие `CONSUMED`.
-2. Погасить код: `state='CONSUMED'`, `consumed_at`, `staff_id`, `request_id`.
-3. Создать заявку штатным путём `submitStaff` ([service.ts:280-327](../apps/api/src/requests/intake/service.ts#L280)) — новый путь приёма не вводится.
-4. Записать `request_intake_provenance` ([migration.sql:344-357](../prisma/migrations/20261125000100_request_intake_effects/migration.sql#L344)) и `request_contact_attestations` с `state='MANAGER_ENTERED_UNVERIFIED'`.
-5. Перенести только `READY`-вложения из разрешённого контекста с повторной проверкой прав ([ready-attachment.ts:439-441](../apps/api/src/files/file-access/ready-attachment.ts#L439)).
-6. Записать аудит и outbox; повтор возвращает безопасный результат прежнего оформления после проверки прав.
+2. **Заблокировать** код: `SELECT … FROM foundation.intake_call_codes WHERE code_sha256=$h FOR UPDATE`.
+3. Создать заявку через `submitStaffInTransaction` (§4.3.2) — в уже открытой транзакции.
+4. Погасить код: `state='CONSUMED'`, `consumed_at`, `staff_id`, `request_id = <id шага 3>`.
+5. Записать `request_intake_provenance` ([migration.sql:344-357](../prisma/migrations/20261125000100_request_intake_effects/migration.sql#L344)) и `request_contact_attestations`.
+6. Перенести только `READY`-вложения из разрешённого контекста с повторной проверкой прав ([ready-attachment.ts:439-441](../apps/api/src/files/file-access/ready-attachment.ts#L439)).
+7. Записать аудит и outbox; повтор возвращает безопасный результат прежнего оформления после проверки прав.
+
+**Почему заявка раньше кода (D48).** `intake_call_codes.request_id` — внешний ключ на существующую заявку. Прежняя редакция гасила код шагом 2, ссылаясь на заявку, которой ещё не было: вставка падала на `23503`. Теперь код **блокируется** до создания заявки (чтобы два менеджера не предъявили его одновременно), но **гасится** после, когда `request_id` уже есть.
+
+**Одна транзакция, а не две.** Штатный `submitStaff` открывает собственную транзакцию ([service.ts:280-327](../apps/api/src/requests/intake/service.ts#L280)), поэтому его вызов из середины другой давал бы две независимые транзакции и частичный эффект при сбое второй. Нужен внутренний вариант:
+
+```ts
+/** Внутренний путь приёма: НЕ открывает транзакцию, работает в переданном клиенте. */
+submitStaffInTransaction(client: PoolClient, actor: Actor, input: StaffSubmitInput):
+  Promise<StaffSubmitResult>;
+```
+
+Правила: публичный `submitStaff` становится обёрткой `BEGIN` → `submitStaffInTransaction` → `COMMIT` с неизменным поведением; тело переносится дословно; вызов без открытой транзакции — ошибка программиста, а не тихий `BEGIN` внутри.
+
+**Критерий приёмки 03b:** сбой на любом шаге не оставляет ни заявки, ни погашенного кода; успех даёт ровно одну заявку и один погашенный код со взаимными ссылками.
 
 **Отметка «Не подтверждён клиентом».** Снимается только платформенным доказательством по правилам 02 и 03a; менеджерское внесение номера само по себе клиентской авторизации не создаёт ([сценарии §1.2](P07-SCENARIOS.md#L26), [03-SPEC:31](P07-03-SPEC.md#L31)).
 
@@ -133,6 +198,60 @@ Endpoint предъявляет токен и доказательство. Пр
 ### 4.4. А3 без кода
 
 Без кода или после истечения менеджер оформляет новое обращение тем же `submitStaff`: заявка создаётся сразу с контактом и отметкой `MANAGER_ENTERED_UNVERIFIED`, обслуживается по телефону независимо от подключения бота ([сценарии А3](P07-SCENARIOS.md#L174)). Совпадения описания, адреса или телефона недостаточны для сопоставления с черновиком.
+
+### 4.5. Одноразовое подтверждение менеджера (А3)
+
+**Проблема.** D49 ввёл состояние `MANAGER_CONFIRMED_CALLBACK`, но не описал, как именно оно создаётся и почему его нельзя применить дважды к одной заявке. Без атомарного потребления менеджер мог бы подтвердить контакт повторно — уже после того, как ревизия контакта сменилась.
+
+**Порядок в одной транзакции:**
+
+```text
+1. SELECT … FROM foundation.request_contact_attestations
+     WHERE request_id=$R AND contact_revision_id=$V AND state='MANAGER_CONFIRMED_CALLBACK'
+     FOR UPDATE                      -- блокировка на конкретную ревизию
+2. ЕСЛИ строка уже есть:             -- повтор, а не новое подтверждение
+     вернуть прежний результат, ничего не создавать
+3. Проверить, что $V — ТЕКУЩАЯ ревизия контакта заявки:
+     EXISTS (SELECT FROM foundation.request_contact_revisions
+             WHERE request_id=$R AND id=$V AND superseded_at IS NULL)
+   иначе PRECONDITION_FAILED
+4. INSERT request_contact_attestations(..., state='MANAGER_CONFIRMED_CALLBACK', call_ref=$ref)
+5. Аудит + outbox
+COMMIT
+```
+
+Правила:
+
+1. **Подтверждение привязано к ревизии контакта.** Смена контакта создаёт новую ревизию, и прежнее подтверждение к ней не относится — его нельзя «переиспользовать».
+2. **Повтор идемпотентен.** Частичный уникальный индекс по `(request_id, contact_revision_id, state)` делает вторую строку невозможной; повтор возвращает прежний результат.
+3. **Устаревшая ревизия отвергается** до вставки: `PRECONDITION_FAILED`, а не тихое подтверждение несуществующего контакта.
+4. **`call_ref` обязателен** — ограничение D49 это уже держит.
+5. **`CLIENT_CONFIRMED` этим путём недостижим:** ограничение требует `source='CHANNEL'` и `proof_id`, а команда менеджера их не передаёт.
+
+```sql
+-- D62: одно подтверждение на ревизию контакта.
+CREATE UNIQUE INDEX request_contact_attestations_callback_key
+    ON foundation.request_contact_attestations(request_id, contact_revision_id)
+    WHERE state='MANAGER_CONFIRMED_CALLBACK';
+```
+
+**Критерий приёмки 03b:** два параллельных подтверждения одной ревизии дают ровно одну строку; подтверждение после смены контакта отвергается `PRECONDITION_FAILED`.
+
+### 4.6. Второй запрос после ожидания блокировки кода (А1.2)
+
+**Проблема.** Два менеджера одновременно предъявляют один код. Второй ждёт на `FOR UPDATE` шага 2 §4.3.1, первый погашает код и коммитит. Что видит второй после снятия блокировки — не было определено.
+
+| Ситуация после снятия блокировки | Результат | Почему |
+|---|---|---|
+| Код погашен **тем же** сотрудником | безопасный результат прежнего оформления, `200` | это повтор его же команды |
+| Код погашен **другим** сотрудником | `NOT_FOUND`, `404` | не раскрываем, кто и когда погасил |
+| Код истёк, пока ждали | `INVITATION_INVALID`, `404` | код непригоден; поиск по коду закрыт |
+| Код отменён владельцем | `NOT_FOUND`, `404` | отмена не афишируется |
+| Код ещё `OPEN` | продолжить с шага 3 §4.3.1 | штатный путь |
+
+Правило: после ожидания блокировки строка **перечитывается** и решение принимается по её новому состоянию, а не по снимку, прочитанному до ожидания. Снимок до блокировки используется только для быстрого отказа, но никогда — для создания заявки.
+
+**Критерий приёмки 03b:** два параллельных запроса с одним кодом дают ровно одну заявку и один погашенный код; второй отвечает по таблице выше.
 
 ## 5. DDL
 
@@ -257,10 +376,10 @@ CREATE UNIQUE INDEX intake_call_codes_consumed_key
     ON foundation.intake_call_codes(preliminary_id) WHERE state='CONSUMED';
 CREATE INDEX intake_call_codes_open_idx ON foundation.intake_call_codes(expires_at) WHERE state='ISSUED';
 
--- Лимиты выпуска и перебора: отдельные ведра, форма 024 без её изменения.
+-- Лимиты выдачи кода.
 CREATE TABLE foundation.intake_call_throttle_buckets (
     id uuid PRIMARY KEY,
-    kind varchar(16) NOT NULL CHECK (kind IN ('ISSUE_SOURCE','ISSUE_GLOBAL','REDEEM_STAFF')),
+    kind varchar(16) NOT NULL CHECK (kind IN ('ISSUE_SOURCE','ISSUE_GLOBAL')),
     key_hash varchar(64) NOT NULL CHECK (key_hash COLLATE "C" ~ '^[0-9a-f]{64}$'),
     window_started_at timestamptz NOT NULL,
     window_seconds integer NOT NULL CHECK (window_seconds BETWEEN 1 AND 86400),
@@ -273,23 +392,61 @@ CREATE TABLE foundation.request_contact_attestations (
     id uuid PRIMARY KEY,
     request_id uuid NOT NULL REFERENCES foundation.requests(id),
     contact_revision_id uuid NOT NULL,
-    state varchar(32) NOT NULL CHECK (state IN ('MANAGER_ENTERED_UNVERIFIED','CLIENT_CONFIRMED')),
+    state varchar(32) NOT NULL CHECK (state IN (
+        'MANAGER_ENTERED_UNVERIFIED','MANAGER_CONFIRMED_CALLBACK','CLIENT_CONFIRMED')),
     source varchar(16) NOT NULL CHECK (source IN ('STAFF','CHANNEL')),
     event_id uuid REFERENCES foundation.request_events(id),
     proof_id uuid REFERENCES foundation.channel_proofs(id),
     staff_id uuid REFERENCES foundation.staff(id),
+    -- D49: ссылка на разговор, в котором менеджер подтвердил контакт.
+    call_ref varchar(128),
     occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     CONSTRAINT request_contact_attestations_revision_fkey FOREIGN KEY (request_id, contact_revision_id)
         REFERENCES foundation.request_contact_revisions(request_id, id) ON DELETE RESTRICT,
-    CHECK ((source='STAFF') = (staff_id IS NOT NULL)),
-    CHECK ((source='CHANNEL') = (proof_id IS NOT NULL))
+    -- D49: три состояния различаются источником и наличием доказательства.
+    CONSTRAINT request_contact_attestations_state_check CHECK (
+        (state = 'CLIENT_CONFIRMED'
+            AND source = 'CHANNEL' AND proof_id IS NOT NULL
+            AND staff_id IS NULL AND call_ref IS NULL)
+     OR (state = 'MANAGER_CONFIRMED_CALLBACK'
+            AND source = 'STAFF' AND staff_id IS NOT NULL
+            AND proof_id IS NULL AND call_ref IS NOT NULL)
+     OR (state = 'MANAGER_ENTERED_UNVERIFIED'
+            AND source = 'STAFF' AND staff_id IS NOT NULL
+            AND proof_id IS NULL AND call_ref IS NULL))
 );
 CREATE UNIQUE INDEX request_contact_attestations_unverified_key
     ON foundation.request_contact_attestations(request_id, contact_revision_id)
     WHERE state='MANAGER_ENTERED_UNVERIFIED';
+-- D62: одно подтверждение менеджера на ревизию контакта.
+CREATE UNIQUE INDEX request_contact_attestations_callback_key
+    ON foundation.request_contact_attestations(request_id, contact_revision_id)
+    WHERE state='MANAGER_CONFIRMED_CALLBACK';
 CREATE UNIQUE INDEX request_contact_attestations_confirmed_key
     ON foundation.request_contact_attestations(request_id, contact_revision_id)
     WHERE state='CLIENT_CONFIRMED';
+
+### 5.1. Три состояния отметки контакта (D49)
+
+**Проблема.** Прежняя схема разрешала `CLIENT_CONFIRMED` с `source='STAFF'`: менеджер мог сам поставить отметку «клиент подтвердил», не имея доказательства. Сценарий А3 требует для подтверждения свежего платформенного доказательства ([03-SPEC:30](P07-03-SPEC.md#L30)).
+
+**Решение владельца.** Менеджер слышит клиента в разговоре и вводит номер, который видит на телефоне. Это реальное подтверждение разговора, но **не** платформенное доказательство. Поэтому вводится отдельное состояние, а не размывается существующее:
+
+| Состояние | Кто ставит | Что означает | Доказательство |
+|---|---|---|---|
+| `MANAGER_ENTERED_UNVERIFIED` | менеджер | номер внесён, клиент его не подтверждал | нет |
+| `MANAGER_CONFIRMED_CALLBACK` | менеджер | номер внесён и подтверждён в разговоре; есть ссылка на разговор | нет, но есть `call_ref` |
+| `CLIENT_CONFIRMED` | только канал | номер подтверждён платформой за клиента | `proof_id` обязателен |
+
+Правила:
+
+1. **`CLIENT_CONFIRMED` недостижим для сотрудника.** Ограничение требует `source='CHANNEL'`, `proof_id IS NOT NULL`, `staff_id IS NULL`. Менеджерский путь физически не может создать это состояние — ни через API, ни прямым INSERT.
+2. **`MANAGER_CONFIRMED_CALLBACK` требует `call_ref`** — идентификатор разговора в телефонии или записи звонка. Без него остаётся `MANAGER_ENTERED_UNVERIFIED`: «подтверждено» без ссылки на разговор ничем не отличается от «введено».
+3. **Номер вводится вручную** — телефония в первом срезе номер не передаёт, поэтому `call_ref` фиксирует разговор, а не источник номера. Это ограничение честно отражено в состоянии.
+4. **Снятие отметки.** `MANAGER_CONFIRMED_CALLBACK` заменяется на `CLIENT_CONFIRMED`, когда появляется платформенное доказательство: строка не обновляется, добавляется новая (append-only), прежняя остаётся историей.
+5. **Отклонение от сценария А3.** Сценарий требует платформенного доказательства для «подтверждён клиентом». Это состояние по-прежнему требует доказательство — отклонение только в том, что менеджер получил отдельное, более слабое состояние вместо запрета отмечать. Расхождение фиксируется в [P07-03 §12](#12-расхождения-с-ядром-и-текущим-кодом).
+
+**Критерий приёмки 03b:** попытка записать `CLIENT_CONFIRMED` от сотрудника отвергается ограничением БД; `MANAGER_CONFIRMED_CALLBACK` без `call_ref` отвергается.
 
 REVOKE ALL ON foundation.intake_preliminary_requests, foundation.intake_preliminary_payloads,
     foundation.intake_call_codes, foundation.intake_call_throttle_buckets,
@@ -335,10 +492,23 @@ export interface ConfirmChallengeResult {
 }
 
 export type PreliminaryState = 'OPEN' | 'CONSUMED' | 'EXPIRED' | 'CANCELLED';
+
+/** Содержимое черновика. Д26: только с сайта; D32: всё, кроме телефона и имени. */
+export interface PreliminaryDraft {
+  readonly appliance: P05Appliance;              // тип техники, бренд, модель
+  readonly fault: P05Fault;                      // неисправность и описание
+  readonly address: P05Address;                  // адрес, город берётся из F-сессии
+  readonly preferredWindows: readonly P07VisitWindow[];
+  readonly noCall: boolean;
+}
+
 export interface CreatePreliminaryInput {
   readonly cityId: string; readonly sourceEntryId: string;
+  // F-сессия берётся из доверенного контекста (D26), не из тела запроса.
+  // Создание из бота, вебхука или адаптера отклоняется.
   readonly consent: { readonly evidenceId: string; readonly documentVersionId: string };
-  readonly draft: Readonly<Record<string, never>>;   // PII запрещены на этом шаге
+  /** Заполненная форма без телефона и имени: их менеджер вносит при звонке (D32). */
+  readonly draft: PreliminaryDraft;
   readonly key: string;
 }
 export interface CreatePreliminaryResult {
@@ -347,14 +517,30 @@ export interface CreatePreliminaryResult {
 }
 export interface RedeemCallCodeInput {
   readonly code: string; readonly key: string;
+  /** Телефон и имя вносит менеджер; клиент их не передавал, поэтому не подтверждены. */
   readonly contact: { readonly name: string; readonly phone: string };
+  /** Необязательные правки содержимого черновика менеджером по ходу разговора. */
+  readonly draftOverrides?: Partial<PreliminaryDraft>;
   readonly attachments?: readonly string[];   // только READY
 }
 export interface RedeemCallCodeResult {
   readonly requestId: string; readonly publicNumber: string; readonly status: string;
   readonly contactAttestation: 'MANAGER_ENTERED_UNVERIFIED'; readonly replayed: boolean;
 }
+```
 
+**Почему черновик не пустой.** Прежняя редакция объявляла `draft: Record<string, never>` — то есть клиент заполнял форму на сайте, а в черновике не сохранялось ничего. Менеджер при звонке спрашивал всё заново, что бессмысленно и раздражает клиента.
+
+По решению D32 сохраняется всё содержимое формы, **кроме** телефона и имени: они остаются пустыми до звонка, потому что самостоятельный ввод номера не является доказательством (сценарий §1.2 п.3). При звонке менеджер вносит их сам, и заявка получает отметку «Не подтверждён клиентом» — так же, как при обычной телефонной заявке А3 (§1.2 п.4).
+
+Ограничения, которые сохраняются:
+
+1. `draft` не содержит `phone`, `name`, `contact` — скан `PII_REJECTED` остаётся ([contract.ts:98-128](../apps/api/src/form-session/contract.ts#L98)).
+2. `draft` обязателен: черновик без содержимого не создаётся. Иначе «Я сейчас позвоню сам» давало бы пустую запись без пользы.
+3. `draftOverrides` применяются до создания заявки и попадают в аудит как изменение менеджером.
+4. Адрес и техника берутся из черновика, а не запрашиваются заново; менеджер подтверждает или правит.
+
+```ts
 /** Единственный порт 03: HTTP, адаптеры и CRM вызывают только его. */
 export interface ChannelLinkApi {
   issueChallenge(actor: Actor, input: IssueChallengeInput): Promise<IssueChallengeResult>;
@@ -377,7 +563,7 @@ export interface CallIntakeApi {
 | Код | HTTP | Когда в 03 |
 |---|---|---|
 | `CHANNEL_PROOF_REQUIRED` | 403 | кандидат без доказательства номера или с недопустимым методом |
-| `CHANNEL_PROOF_STALE` | 409 | доказательство кандидата просрочено к моменту подтверждения |
+| `CHANNEL_PROOF_STALE` | 409 | доказательство кандидата просрочено при первичном серверном приёме (D61) |
 | `IDENTITY_CONFLICT` | 409 | правила 02 не дают продолжения либо номер занят другой идентичностью |
 | `BINDING_REVOKED` | 404 | привязка кандидата отозвана до подтверждения |
 | `HISTORY_NOT_AVAILABLE` | 404 | продолжение прежней истории недоступно по 02 |
@@ -385,7 +571,7 @@ export interface CallIntakeApi {
 | `CONFLICT` | 409 | заявка уже не в waiting-статусе; код уже потреблён другой операцией |
 | `IDEMPOTENCY_KEY_REUSED` | 409 | тот же ключ с другим содержимым |
 | `PRECONDITION_FAILED` | 412 | устаревший `if-match` заявки при подтверждении |
-| `QUOTA` | 429 | исчерпан лимит выпуска или перебора кода |
+| `QUOTA` | 429 | исчерпан лимит выдачи кода |
 | `FORBIDDEN` | 403 | нет полномочия менеджера или городского scope |
 | `PII_REJECTED` | 400 | персональные поля в теле предварительного обращения |
 | `NOT_READY` | 503 | незавершённый исход транзакции |
@@ -414,7 +600,7 @@ export interface CallIntakeApi {
 | `apps/api/tests/p07-channel-link-unit.test.ts` | Допустимые переходы `state`, запрет второго `CONFIRMED` на заявку, запрет второго открытого challenge у сессии |
 | `apps/api/tests/p07-channel-link-db.test.ts` | Успешное подтверждение даёт ровно один переход в `MANAGER_REVIEW`; кандидат без подтверждения F не открывает заявку; `endpoint_bindings` и `request_channel_origins` создаются один раз |
 | `apps/api/tests/p07-channel-link-isolation.test.ts` | Пересланный deep link, чужой F-селектор, истёкший и потреблённый токен не завершают привязку; перевыпуск ссылки гасит прежнюю |
-| `apps/api/tests/p07-call-code-db.test.ts` | Код одноразовый, TTL по серверным часам, лимиты выпуска и перебора дают `QUOTA`, номер отсутствует в записи до внесения менеджером |
+| `apps/api/tests/p07-call-code-db.test.ts` | Код одноразовый, TTL по серверным часам, лимиты выдачи дают `QUOTA`. Менеджер видит и фильтрует всю очередь своего города. Межгородское сопоставление отклоняется. Номер отсутствует до внесения менеджером |
 | `apps/api/tests/p07-phone-intake-db.test.ts` | Конвертация только из `OPEN`, только `READY`-вложения, отметка `MANAGER_ENTERED_UNVERIFIED`, служебный номер не создаёт `channel_endpoints` и клиентского доступа, повтор не создаёт вторую заявку |
 
 ```powershell
@@ -440,9 +626,8 @@ corepack pnpm exec vitest run apps/api/tests/form-session-http.test.ts apps/api/
 
 ## 11. Открытые вопросы к владельцу
 
-1. **TTL кода, квоты и обработка повтора** ([P07-PLAN:60](P07-PLAN.md#L60)): значения `intakeCallCodeTtl`, размеры вёдер `ISSUE_SOURCE`/`ISSUE_GLOBAL`/`REDEEM_STAFF`, окно и поведение при исчерпании.
-2. **Источники полномочий сотрудника** для очереди недооформленных обращений и для сопоставления по коду: новая capability или действующие `requests.create`/`requests.read`.
-3. **Срок хранения и механизм очистки** невостребованных записей и временных материалов ([03-SPEC:25](P07-03-SPEC.md#L25)).
+1. **Численные параметры выдачи.** TTL кода, период и объём квот `ISSUE_SOURCE` и `ISSUE_GLOBAL` задаёт операционная политика. Изолированные тесты задают значения в fixtures.
+2. **Городское полномочие А1.2.** Одна capability открывает очередь и фильтр в разрешённом городе. Конвертация дополнительно требует действующего права на менеджерское оформление заявки.
+3. **Механизм очистки** невостребованных записей и временных материалов. Срок обезличивания закреплён D13 и составляет 7 дней.
 4. **Восстановление утраченной F-сессии**, если оно войдёт в scope: сейчас его нет, и клиент начинает новое оформление ([IDENTITY §MUST Q03/Q17](P07-IDENTITY.md#L20)).
 5. **Владелец загрузки для недооформленного обращения**: собственный upload-контекст записи или запрет вложений до конвертации.
-6. **Судьба заявок, созданных новым аккаунтом до Б3.1**, и их проекция после подтверждения прежней истории ([02-SPEC:39](P07-02-SPEC.md#L39)).

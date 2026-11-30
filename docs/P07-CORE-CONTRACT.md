@@ -24,7 +24,7 @@
 | **D8** | **утверждено** | Номер хранится и как digest для поиска, и как шифротекст на уровне идентичности, новый `PayloadKind='IDENTITY_PHONE'` |
 | **D9** | **утверждено** | Отказ в доступе к чужой истории всегда `404 NOT_FOUND`, никогда `403` |
 | **D10** | **утверждено** | Срок свежести доказательства — 15 минут. Сейчас значение в конфиге; переезд в админку — P07-06 |
-| **D11** | **утверждено** | Код обращения А1.2: одна буква + три цифры, случайный, уникален среди действующих черновиков. Лимита попыток нет: менеджер видит очередь своего города и фильтрует её сам, код — средство поиска, а не секрет |
+| **D11** | **утверждено, уточнено 01.12.2026** | Код обращения А1.2: одна буква + три цифры, случайный, уникален среди действующих черновиков. Менеджер видит всю очередь А1.2 своего города и ищет по фильтру. Квоты действуют при выдаче кода. Сопоставление требует действующего кода, городского права и одноразовой операции |
 | **D12** | **утверждено** | Очередь черновиков самозвонка не скрывается от менеджеров: видна в пределах города/зоны менеджера |
 | **D13** | **утверждено** | Невостребованный черновик через 7 дней обезличивается: данные удаляются, факт остаётся |
 | **D14** | **утверждено** | Один сквозной `public_number` для всех заявок; клиент видит его и в истории, и при создании |
@@ -37,6 +37,53 @@
 | **D21** | **утверждено фактом** | VK: `VK_MINIAPP_CONTACT` зарезервирован схемой, но отклоняется ограничением БД |
 | **D22** | **утверждено** | VK не участвует в оформлении заявки из бота в первой версии. Заявка от VK-пользователя создаётся только через сайт, как обычная веб-заявка с F-сессией. Оформление в VK-боте — отдельный подэтап после живого теста признака верификации |
 | **D23** | **утверждено** | Порядок работ: сначала завершаются документы, код не начинается. P07-01a стартует только после отдельного разрешения владельца |
+| **D24** | **утверждено, риск принят** | MAX: собственного согласия клиента считается достаточным для межканального использования номера. Официальные источники MAX такого основания **не подтверждают**, но владелец принял риск. Приватный режим `LOCAL_ONLY` остаётся значением по умолчанию; общая история включается только при явном согласии |
+| **D25** | **утверждено** | Б3.1: заявка, созданная в новом аккаунте до подтверждения связи, остаётся видимой для нового аккаунта и одновременно появляется в истории прежней идентичности. Переносить `identity_id` у неё нельзя — исходная принадлежность неизменна |
+| **D26** | **утверждено** | Черновик самозвонка (А1.2) создаётся только с сайта, в контексте F-сессии. Создание черновика из бота не поддерживается |
+| **D27** | **утверждено** | Любое клиентское сообщение привязано к заявке. Обращение без заявки создаёт задачу менеджеру, а не «сообщение без заявки» |
+| **D28** | **утверждено** | Приглашение в группу истории действует **3 дня** от создания. Просроченное не продлевается, создаётся новое |
+| **D29** | **утверждено** | Не более **5 активных** приглашений одновременно на группу-источник. Исчерпание — `QUOTA` |
+| **D30** | **утверждено** | Отозвать приглашение может **любой действующий участник группы**, не только инициатор. Исполнитель и инициатор различаются в аудите |
+| **D31** | **утверждено, риск принят** | Об удалении из группы уведомляют, если канал доступен. Удаление и его факт записываются всегда; недоставка не отменяет удаление |
+| **D32** | **утверждено** | Черновик самозвонка сохраняет содержимое формы целиком — технику, неисправность, адрес, пожелание по визиту, запрет звонка, — **кроме телефона и имени**. Телефон и имя вносит менеджер при звонке; заявка получает отметку «Не подтверждён клиентом» |
+| **D33** | **утверждено** | CAPTCHA отложена. По [сценарию А1.2](P07-SCENARIOS.md#L130) выдача кода требует действующей F-сессии, лимита по источнику, общего лимита и защиты от повторов. Черновики создаются на сайте (D26) |
+| **D34** | **утверждено** | Неизвестный исход отправки: если платформа умеет сообщать статус доставки, обработчик перепроверяет его через паузу; если не умеет — повтор не выполняется, попытка остаётся `UNKNOWN` и видна менеджеру |
+| **D35** | **утверждено** | Скан `PII_REJECTED` в черновике запрещает только `phone`, `name`, `contact` и их варианты; **адрес разрешён**, потому что он всё равно попадает в заявку при звонке. Снимает противоречие между DTO черновика и правилом проверки |
+| **D36** | **утверждено** | Уведомление об удалении из группы всегда имеет получателя: удаление не лишает человека его собственного канала. Состояние `SKIPPED` не вводится |
+| **D37** | **утверждено** | Попытка доставки получает признак `in_flight`, записываемый до сетевого вызова. Без него сбой до отправки и после отправки неразличимы, хотя действия противоположны |
+| **D38** | **утверждено** | Текст общего обращения без заявки хранится в `inquiry_payloads` с тем же шифрованием, что ячейки заявки: `request_payload_cells` требует `request_id`, которого ещё нет |
+| **D39** | **утверждено** | У попытки доставки есть `reconciliation_key` — детерминированный ключ, известный до отправки. По нему уточняется исход, когда внешний идентификатор не вернулся. Уточнение выполняется только если платформа принимает ключ и умеет отвечать; иначе исход честно остаётся `UNKNOWN` |
+| **D40** | **утверждено** | У уведомления об удалении всегда есть конечный исход: `SENT`, `FAILED` или `UNDELIVERABLE` (канал отозван до отправки). Состояния «висит в ожидании вечно» нет |
+| **D41** | **утверждено** | Членство в группе относится к номеру, а не к каналу. Отзыв привязки, блокировка бота и долгое отсутствие **не** завершают членство: при возврате клиента доступ восстанавливается без нового приглашения |
+| **D42** | **утверждено** | Шестая настройка видимости `notify_others`: получать уведомления по заявкам других участников группы. По умолчанию `false` — уведомления приходят только владельцу заявки |
+| **D43** | **утверждено, граница уточнена 01.12.2026** | В изолированном P07-01 новый номер создаёт идентичность. Подтверждённый известный номер с нового аккаунта позволяет привязку к открытой идентичности и чтение её истории в пределах режима канала, независимо от давности и статуса заявок. При известной перевыдаче действует `IDENTITY_CONFLICT`. С P07-02 новый аккаунт проходит правила Б2/Б3/Б4, включая проверку порога неактивности. Доступ через действующую прежнюю привязку регулируется Б1 |
+| **D44** | **утверждено** | `channel_endpoints` создаёт сервис приёма лениво при первом обращении от неизвестного аккаунта. Запись выполняется в транзакции после проверки доказательства и блокировки номера |
+| **D45** | **утверждено** | Кандидатами на продолжение истории (Б2) считаются только держатели **открытого** периода номера. Закрытые периоды `SUPERSEDED`/`ADMIN` исключены: иначе новый держатель старого номера получил бы историю прежнего владельца. Цена — возврат на прежний номер после смены не восстанавливает историю автоматически |
+| **D46** | **утверждено** | Исход `B3`/`UNKNOWN_ACTIVITY` — законный результат, а не ошибка: `activity_at` при нём пуст, `threshold_at` заполнен. Прежнее ограничение запрещало этот исход |
+| **D47** | **утверждено** | Повторная смена номера на том же endpoint разрешена: уникальный индекс «одно продолжение на endpoint» снят, вместо него обычный индекс по `(endpoint_id, decided_at)`. Ограничение одной активной привязки уже держит `endpoint_bindings_active_endpoint_key` |
+| **D48** | **утверждено** | При обращении по коду заявка создаётся **до** погашения кода: `intake_call_codes.request_id` — внешний ключ на существующую заявку. Код блокируется до создания и гасится после, всё в одной транзакции. Для этого `submitStaff` получает внутренний вариант `submitStaffInTransaction` |
+| **D49** | **утверждено** | Отметка контакта имеет три состояния: `MANAGER_ENTERED_UNVERIFIED`, `MANAGER_CONFIRMED_CALLBACK` (требует `call_ref`) и `CLIENT_CONFIRMED` (только `source='CHANNEL'` с `proof_id`). Менеджер не может поставить `CLIENT_CONFIRMED` |
+| **D50** | **утверждено** | После перевыдачи номера членство в группе **не наследуется**: новый держатель получает новую идентичность. Восстановление — только новое приглашение, а не совпадение номера |
+| **D51** | **утверждено** | Ключ попытки доставки — `(correlation_id, attempt_kind, endpoint_id, purpose)`. Исход хранится отдельно для каждого получателя и назначения; иначе часть получателей не получила бы сообщение, а исходы затирали бы друг друга |
+| **D52** | **утверждено** | Обратный звонок и письменное обращение — разные виды задачи и не блокируют друг друга: уникальность открытой задачи считается по `(identity_id, kind)` |
+| **D53** | **утверждено** | На один live-запуск допускается не более одного обычного результата (`PASS`/`FAIL`); отзыв — отдельная строка |
+| **D54** | **утверждено** | Live-свидетельство фиксирует версию учётных данных. Публикация требует совпадения версии конфигурации, ключа и протокола с текущими; после ротации нужен новый прогон |
+| **D55** | **утверждено** | Доказательство номера извлекается **до** записи в inbox и сохраняется зашифрованным вместе с событием: после ACK сырое тело недоступно, и без этого событие нечем обработать после перезапуска |
+| **D56** | **утверждено** | Вход в группу — **только по ссылке-токену**; кода входа не существует. Приглашающий видит факт «номер уже в этой группе» и получает отказ без создания приглашения — это не раскрытие, потому что он и так видит состав группы. Для неизвестного номера и приглашения в новую группу ответ остаётся нейтральным |
+| **D57** | **утверждено** | Факт перевыдачи номера читается по `phone_identity_numbers.ended_reason='REISSUED'`, а не по `number_reissue_events`: таблица событий создаётся только в 031 и содержит другие колонки. Первый срез не зависит от будущей миграции. P07-02 при перевыдаче обязан закрыть период **и** записать событие в одной транзакции |
+| **D58** | **утверждено** | Отзыв приглашения в существующую группу — любой действующий участник (D30); отзыв приглашения в **новую** группу — только инициатор, потому что группы и её участников ещё нет |
+| **D59** | **утверждено** | Ключ сверки доставки обязан совпадать по составу с ключом попытки в БД: `correlation_id + attempt_kind + endpoint_id + purpose`. Иначе две доставки одного события разным получателям получают один ключ и уточнение адресует не то сообщение |
+| **D60** | **утверждено** | Inbox сохраняет не только вид связи номера, но и её поля: для Telegram — `contact_user_id` и `from_id`, для MAX Mini App — `user_id`. Без них проверка «номер принадлежит отправителю» после перезапуска невозможна |
+| **D61** | **утверждено** | Свежесть доказательства проверяется **один раз, при приёме**, и записывается вердиктом. При обработке вердикт используется, а не пересчитывается: доказательство, свежее при приёме, обрабатывается даже с задержкой |
+| **D62** | **утверждено** | Подтверждение контакта менеджером привязано к ревизии контакта и потребляется атомарно: одно подтверждение на ревизию, повтор идемпотентен, устаревшая ревизия отвергается |
+| **D63** | **утверждено** | Guard происхождения заявки сверяет `proof.number_digest` с **открытым** периодом владения исходной идентичности. Без этой проверки заявка на номер A могла ссылаться на доказательство номера B при совпадении всех остальных звеньев |
+| **D64** | **утверждено** | Связь сообщения с задачей менеджера хранится в отдельной таблице `request_message_tasks`, а не колонкой: задача может собрать несколько сообщений, сообщение может породить новую задачу после закрытия прежней |
+| **D65** | **утверждено** | Текст подтверждённого обращения сохраняется в inbox зашифрованным **до** ACK, иначе падение процесса теряет обращение. Текст неподтверждённого обращения не сохраняется: бот сначала предлагает подтвердить номер |
+| **D66** | **утверждено** | Запрет `TRUNCATE` на evidence-таблицах реализуется statement-триггером: строковый `FOR EACH ROW` на `TRUNCATE` не срабатывает, поэтому прежняя формулировка запрета была невыполнимой |
+| **D67** | **утверждено** | Результат проверки обязан принадлежать своему прогону: составной внешний ключ `(run_id, connection_id, environment, версии)` не даёт записать свидетельство с чужим подключением или чужой версией ключа |
+| **D68** | **утверждено** | Таблица `channel_inbox` создаётся миграцией **042**. Контракт адаптеров ссылался на неё и добавлял в неё колонки, но самой таблицы не было ни в одной миграции: шаг «записать событие в inbox» было некуда выполнить |
+
+**Уточнение Б4 от 01.12.2026.** Менеджер своего города фиксирует перевыдачу после обращения нового владельца и ручной проверки. Платформенное подтверждение номера устанавливает контроль новым аккаунтом. Результат ручной проверки устанавливает основание перевыдачи. Транзакция сохраняет проверенное основание, разделяет принадлежность и отзывает прежний доступ по [P07-02](P07-02-CONTRACT.md#34-б4--известная-перевыдача).
 
 ---
 
@@ -153,7 +200,17 @@ CREATE UNIQUE INDEX phone_identity_numbers_open_number_key
 
 **Инвариант Б4.** Повторная выдача не изменяет старую строку: она закрывается (`valid_to`, `ended_reason='REISSUED'`), а для нового владельца создаётся новая идентичность и новый открытый период. Частичный уникальный индекс `phone_identity_numbers_open_number_key` делает одновременное открытие двух периодов на одно значение невозможным.
 
-**Занятый номер при первом обращении.** Индекс разрешает только один открытый период на значение, поэтому новая идентичность не может открыть второй. Если номер уже занят другой идентичностью и это не Б2/Б3-продолжение, сервер **не создаёт** ни идентичность, ни период, ни привязку, и отвечает `IDENTITY_CONFLICT`. Новая изолированная история без периода владения не создаётся: это правило Б4 и предмет P07-02, а в P07-01 такой исход — отказ. Заявить номер повторно можно только после доказательного закрытия прежнего периода.
+**Занятый номер при первом обращении в изолированном P07-01 (D43).** Индекс разрешает только один открытый период на значение. Дальше три случая:
+
+| Случай | Условие | Результат |
+|---|---|---|
+| Новый номер | открытого периода нет, перевыдачи не было | новая идентичность и новый период |
+| Свой номер с нового аккаунта | открытый период есть, перевыдачи не было | привязка к **существующей** идентичности; история по режиму канала |
+| Номер перевыдан | есть закрытый период с `ended_reason='REISSUED'` | `IDENTITY_CONFLICT`; ни идентичности, ни периода, ни привязки |
+
+После внедрения P07-02 любое новое связывание с существующей историей, включая вход через оформление заявки, использует одно решение Б2/Б3/Б4. Изолированная Б3-история сохраняется по правилам P07-02. Синтетическая приёмка 01 использует свою БД, поэтому её упрощённые привязки не переходят в live. В P07-02 сценарий с известной перевыдачей изолирует прежнюю историю и допускает обслуживание подтверждённого нового владельца по открытой новой принадлежности.
+
+Новая изолированная история без периода владения по-прежнему не создаётся: это правило Б4 и предмет P07-02. Заявить номер повторно можно только после доказательного закрытия прежнего периода.
 
 #### `foundation.endpoint_bindings`
 
@@ -198,7 +255,8 @@ CREATE TABLE foundation.channel_proofs (
     number_digest  bytea NOT NULL,
     payload_sha256 varchar(64) NOT NULL,
     sender_link_kind varchar(24) NOT NULL,
-    issued_at      timestamptz NOT NULL DEFAULT clock_timestamp(),
+    issued_at      timestamptz NOT NULL,
+    received_at    timestamptz NOT NULL,
     valid_until    timestamptz NOT NULL,
     state          varchar(16) NOT NULL DEFAULT 'FRESH',
     consumed_by_request_id uuid,
@@ -212,6 +270,8 @@ CREATE TABLE foundation.channel_proofs (
     CONSTRAINT channel_proofs_vk_disabled_check CHECK (method <> 'VK_MINIAPP_CONTACT'),
     CONSTRAINT channel_proofs_digest_check CHECK (octet_length(number_digest) = 32),
     CONSTRAINT channel_proofs_sha_check CHECK (payload_sha256 ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT channel_proofs_admission_window_check CHECK (
+        issued_at <= received_at AND received_at <= valid_until AND issued_at < valid_until),
     -- Связь номера с отправителем обязательна: без неё доказательства нет (§2.4).
     CONSTRAINT channel_proofs_sender_link_check CHECK (
         (method='TG_CONTACT_REQUEST'  AND sender_link_kind='TG_USER_ID_MATCH')
@@ -225,6 +285,18 @@ CREATE TABLE foundation.channel_proofs (
 ```
 
 `method='SYNTHETIC_TEST'` разрешён только в композиции `environment='SYNTHETIC'` и отклоняется триггером в `LIVE`.
+
+**Однократность относится к событию, а не к строке.** Прежняя редакция защищала от повтора только состояние строки (`FRESH→CONSUMED`), но повторная доставка того же платформенного события создавала **новую** строку доказательства: у неё новый `id`, состояние `FRESH`, и она снова годилась для создания заявки. Одного `state` для этого мало.
+
+```sql
+-- Одно доказательство на одно платформенное событие.
+CREATE UNIQUE INDEX channel_proofs_event_key
+    ON foundation.channel_proofs(connection_id, endpoint_id, payload_sha256);
+```
+
+Правило: если событие доставлено повторно, вставка конфликтует по этому индексу. Обработчик читает существующую строку и работает с ней, а не создаёт новую. `CONSUMED` у неё означает «это доказательство уже израсходовано» → `CHANNEL_PROOF_REQUIRED` по правилу R5.
+
+`payload_sha256` — digest сырого события, поэтому два разных события одного пользователя с одинаковым номером дают разные digest и по-прежнему создают две независимые строки. Индекс не мешает законным повторным обращениям, он запрещает именно переиспользование одного события.
 
 #### `foundation.identity_activity`
 
@@ -305,6 +377,7 @@ export interface ChannelProof {
   readonly number: string;          // E.164, нормализован адаптером
   readonly payloadSha256: string;   // 64 hex
   readonly issuedAt: string;        // ISO-8601 UTC
+  readonly admission: Readonly<{ receivedAt: string; validUntil: string; fresh: boolean }>;
   /** Подтверждение связи номера с отправителем. Обязательно, см. §2.4. */
   readonly senderLink: SenderLinkEvidence;
 }
@@ -317,19 +390,21 @@ export type SenderLinkEvidence =
   | { readonly kind: 'SYNTHETIC'; readonly synthetic: true };
 ```
 
-Проверка выполняется сервером, а не адаптером:
+Сервер приёма принимает решение о свежести до ACK. Доменный сервис проверяет доказательство из доверенного порта, а БД проверяет согласованность сохранённых дат и однократное потребление:
 
 | Проверка | Отказ |
 |---|---|
 | `method` допустим для `provider` и не зарезервирован | `CHANNEL_PROOF_REQUIRED` |
 | `senderLink.kind` соответствует `method` | `CHANNEL_PROOF_REQUIRED` |
 | `environment='SYNTHETIC'` обязателен для `SYNTHETIC_TEST` | `CHANNEL_PROOF_REQUIRED` |
-| Свежесть: `issued_at >= dbClock() - proofTtl` (15 минут, решение D10) | `CHANNEL_PROOF_STALE` |
+| Вердикт приёма `admission.fresh=true` и `issuedAt <= receivedAt <= validUntil` (D10/D61) | `CHANNEL_PROOF_STALE` |
 | Подключение в состоянии `ACTIVE` | `CHANNEL_NOT_READY` |
 | Endpoint принадлежит этому подключению | `CHANNEL_PROOF_REQUIRED` |
 | `number` нормализуется в E.164 | `INVALID_REQUEST` |
 
 Срок свежести — 15 минут (решение D10). Сейчас значение живёт в конфиге композиции (`P07_PROOF_TTL_SECONDS`, по умолчанию `900`); перенос в админку каналов — P07-06. Жёстко зашивать значение в код запрещено: срок меняется без релиза.
+
+`receivedAt` берётся из серверных часов на входе. `validUntil = issuedAt + proofTtl` фиксируется с той же версией политики приёма. Повторная доставка и обработка после ACK используют сохранённый результат. В P07-01 синтетический порт формирует такой же вердикт с управляемыми часами приёма. Данные команды клиента не могут задавать `admission`. `valid_until` ограничивает момент первичного приёма: очередь и доменная транзакция не сравнивают его с текущими часами. Сроки отдельных challenge, отзыв привязки и расход доказательства проверяются по их собственным правилам.
 
 **Это наша политика, а не требование платформы.** Ни Telegram, ни VK, ни MAX не публикуют срок годности подтверждения контакта. 15 минут — решение владельца, принятое как компромисс между удобством заполнения формы и окном подмены.
 
@@ -387,38 +462,68 @@ MAX прямо устанавливает: полученные номер и к
 Привязка описывает, насколько широко номер связывает историю. Это свойство **привязки**, а не идентичности: один номер может быть межканальным в Telegram и локальным в MAX одновременно.
 
 ```sql
-ALTER TABLE foundation.endpoint_bindings ADD COLUMN cross_channel_mode varchar(24) NOT NULL DEFAULT 'LOCAL_ONLY';
+-- mode объявлен NOT NULL: отсутствие режима — ошибка вставки, а не «локальный по умолчанию».
+ALTER TABLE foundation.endpoint_bindings ADD COLUMN cross_channel_mode varchar(24) NOT NULL;
+-- На каком основании режим получен. Различает платформу, которая не ограничивает
+-- использование номера (Telegram), и клиента, который дал отдельное согласие (MAX).
+ALTER TABLE foundation.endpoint_bindings ADD COLUMN cross_channel_basis varchar(24);
+ALTER TABLE foundation.endpoint_bindings ADD COLUMN cross_channel_consent_id uuid;
 ALTER TABLE foundation.endpoint_bindings ADD CONSTRAINT endpoint_bindings_cross_channel_check
     CHECK (cross_channel_mode IN ('ALLOWED','CONSENT_REQUIRED','LOCAL_ONLY'));
-ALTER TABLE foundation.endpoint_bindings ADD COLUMN cross_channel_consent_id uuid;
+ALTER TABLE foundation.endpoint_bindings ADD CONSTRAINT endpoint_bindings_cross_basis_check
+    CHECK (cross_channel_basis IS NULL
+        OR cross_channel_basis IN ('PLATFORM_UNRESTRICTED','CUSTOMER_CONSENT'));
 ALTER TABLE foundation.endpoint_bindings ADD CONSTRAINT endpoint_bindings_cross_consent_fkey
     FOREIGN KEY (cross_channel_consent_id)
     REFERENCES foundation.consent_records(id) ON DELETE RESTRICT ON UPDATE RESTRICT;
--- Согласие обязательно ровно тогда, когда режим ALLOWED пришёл через согласие.
+
+-- Единственное правило: режим, основание и согласие согласованы и не оставляют лазеек.
+-- coalesce обязателен: без него сравнение basis=NULL даёт UNKNOWN, а PostgreSQL
+-- принимает UNKNOWN как «ограничение выполнено».
 ALTER TABLE foundation.endpoint_bindings ADD CONSTRAINT endpoint_bindings_consent_pair_check CHECK (
-    (cross_channel_mode = 'LOCAL_ONLY'      AND cross_channel_consent_id IS NULL)
- OR (cross_channel_mode = 'CONSENT_REQUIRED' AND cross_channel_consent_id IS NULL)
- OR (cross_channel_mode = 'ALLOWED'         AND cross_channel_consent_id IS NOT NULL
-     AND EXISTS (SELECT 1 FROM foundation.consent_records c
-                 WHERE c.id = cross_channel_consent_id
-                   AND c.purpose = 'CROSS_CHANNEL_IDENTITY' AND c.action = 'GIVEN')));
+    (cross_channel_mode IN ('LOCAL_ONLY','CONSENT_REQUIRED')
+        AND cross_channel_basis IS NULL AND cross_channel_consent_id IS NULL)
+ OR (cross_channel_mode = 'ALLOWED'
+        AND coalesce(cross_channel_basis,'') = 'PLATFORM_UNRESTRICTED'
+        AND cross_channel_consent_id IS NULL)
+ OR (cross_channel_mode = 'ALLOWED'
+        AND coalesce(cross_channel_basis,'') = 'CUSTOMER_CONSENT'
+        AND cross_channel_consent_id IS NOT NULL));
 ```
 
-| Канал | Режим по умолчанию | Как становится `ALLOWED` |
-|---|---|---|
-| Telegram | `ALLOWED` (без согласия) | Изначально: платформа не ограничивает использование |
-| MAX | `CONSENT_REQUIRED` | Только после действующего `CROSS_CHANNEL_IDENTITY` |
-| VK | не участвует в первой версии | — |
+**О `NULL` в `CHECK`.** Ограничение `CHECK` отвергает строку только при результате `FALSE`; результат `UNKNOWN` считается выполнением. Поэтому `cross_channel_basis = 'PLATFORM_UNRESTRICTED'` при пустом основании пропускало бы `ALLOWED` без основания — ровно тот дефект, который здесь закрыт. Все сравнения необязательных колонок обёрнуты в `coalesce`, а `cross_channel_mode` объявлен `NOT NULL`, поэтому `UNKNOWN` в этом ограничении невозможен ни в одной ветви.
 
-Ограничение `endpoint_bindings_consent_pair_check` с подзапросом PostgreSQL не принимает в CHECK. Поэтому проверка выполняется в триггере `endpoint_bindings_guard`, а в схеме остаётся только парное условие «режим ↔ наличие ссылки»:
+| Канал | Режим при создании привязки | Основание `ALLOWED` | Согласие |
+|---|---|---|---|
+| Telegram | `ALLOWED` | `PLATFORM_UNRESTRICTED` | не требуется и запрещено |
+| MAX | `CONSENT_REQUIRED` | `CUSTOMER_CONSENT` | обязательно, `CROSS_CHANNEL_IDENTITY` |
+| VK | не участвует в первой версии | — | — |
+
+Режим и основание **не имеют `DEFAULT`** и обязаны передаваться при вставке. Значение по умолчанию `LOCAL_ONLY` было дефектом: оно делало Telegram-привязку локальной, если вставка не указала режим явно, — то есть Telegram-пользователь не видел историю из других каналов, хотя таблица выше обещает обратное. Отсутствие значения теперь ловится ограничением `NOT NULL`, а не молчаливым `LOCAL_ONLY`.
+
+Связь основания с провайдером проверяет триггер `endpoint_bindings_guard`, потому что в `CHECK` нельзя обратиться к `channel_connections`:
 
 ```sql
-ALTER TABLE foundation.endpoint_bindings ADD CONSTRAINT endpoint_bindings_consent_pair_check CHECK (
-    (cross_channel_mode IN ('LOCAL_ONLY','CONSENT_REQUIRED') AND cross_channel_consent_id IS NULL)
- OR (cross_channel_mode = 'ALLOWED' AND cross_channel_consent_id IS NOT NULL));
+-- PLATFORM_UNRESTRICTED допустим только для Telegram: это единственная платформа
+-- первой версии, которая не ограничивает использование подтверждённого номера.
+IF NEW.cross_channel_basis = 'PLATFORM_UNRESTRICTED' THEN
+    IF NOT EXISTS (SELECT FROM foundation.channel_endpoints e
+        JOIN foundation.channel_connections c ON c.id = e.connection_id
+        WHERE e.id = NEW.endpoint_id AND c.provider = 'TG') THEN
+        RAISE EXCEPTION 'Platform-unrestricted basis only for Telegram' USING ERRCODE='23514';
+    END IF;
+END IF;
+-- CUSTOMER_CONSENT обязан ссылаться на действующее согласие того же аккаунта.
+IF NEW.cross_channel_basis = 'CUSTOMER_CONSENT' THEN
+    IF NOT EXISTS (SELECT FROM foundation.consent_records c
+        WHERE c.id = NEW.cross_channel_consent_id
+          AND c.channel_endpoint_id = NEW.endpoint_id
+          AND c.purpose = 'CROSS_CHANNEL_IDENTITY' AND c.action = 'GIVEN'
+          AND NOT EXISTS (SELECT FROM foundation.consent_records r WHERE r.supersedes_id = c.id)) THEN
+        RAISE EXCEPTION 'Cross-channel consent is not valid' USING ERRCODE='23514';
+    END IF;
+END IF;
 ```
-
-Триггер дополнительно требует, чтобы `cross_channel_consent_id` указывал на `GIVEN` с `purpose='CROSS_CHANNEL_IDENTITY'`, не отозванный и принадлежащий тому же endpoint.
 
 ### 2.8. Что видит клиент при локальной привязке
 
@@ -490,14 +595,60 @@ ALTER TABLE foundation.consent_records ADD CONSTRAINT consent_records_owner_exac
  OR (source = 'CHANNEL' AND channel_endpoint_id IS NOT NULL AND session_id IS NULL));
 
 -- Уникальность доказательства остаётся в пространстве своего владельца.
-DROP INDEX foundation.consent_records_session_evidence_key;
-CREATE UNIQUE INDEX consent_records_session_evidence_key
-    ON foundation.consent_records(session_id, evidence_ref) WHERE session_id IS NOT NULL;
+-- Существующий индекс НЕ пересоздаётся: readiness P05 сверяет его точное определение
+-- (CREATE UNIQUE INDEX ... USING btree (session_id, evidence_ref)) и упадёт на частичном.
+-- Пересоздание не требуется: NULL в session_id не конфликтуют между собой,
+-- поэтому канальные строки не мешают индексу веб-ветви.
 CREATE UNIQUE INDEX consent_records_channel_evidence_key
     ON foundation.consent_records(channel_endpoint_id, evidence_ref) WHERE channel_endpoint_id IS NOT NULL;
 ```
 
-### 3.2. Изменение `consent_records_guard`
+**Индекс веб-согласий остаётся нетронутым.** Здесь была ошибка предыдущей редакции: она пересоздавала `consent_records_session_evidence_key` как частичный `WHERE session_id IS NOT NULL`. Это ломало две вещи сразу:
+
+1. **Readiness P05** сверяет точное определение индекса по каталогу ([legacy-readiness.ts:121](../apps/api/src/infrastructure/database/legacy-readiness.ts#L121)) и на частичном индексе не находит совпадения — стенд объявляет схему неготовой.
+2. **`ON CONFLICT`** в P05-пути начинает требовать повторения предиката, чего существующий код не делает.
+
+Пересоздавать индекс не нужно и по существу: PostgreSQL считает `NULL` значения различными, поэтому строки канальной ветви (`session_id IS NULL`) не участвуют в уникальности веб-индекса. Достаточно добавить отдельный частичный индекс для канальной ветви.
+
+### 3.1.1. Что именно проверяет стенд
+
+| Проверка | Объект | Ожидание после 026 |
+|---|---|---|
+| Readiness P05 | `consent_records_session_evidence_key` | определение **не изменилось** — индекс не пересоздавался |
+| Readiness P05 | `consent_records` CHECK `source` | расширен до `FORM`/`CHANNEL`; проверка P05 требует наличия `'FORM'`, а не точного равенства списка, поэтому проходит |
+| Новый профиль `P07` | `consent_records_owner_exactly_one_check`, `consent_records_channel_evidence_key` | обязаны существовать; отсутствие — провал профиля |
+| Новый профиль `P07` | `session_id` nullable | обязано быть `YES` в `information_schema.columns` |
+
+Профиль `P07` явно описывает эти четыре пункта. Он не заявляет «схема правильная вообще», а проверяет конкретный список объектов с ожидаемыми свойствами — в том числе то, что индекс веб-согласий сохранил исходное определение.
+
+### 3.2. Назначение `CROSS_CHANNEL_IDENTITY`
+
+Второй вид согласия — разрешение использовать подтверждённый номер для доступа к истории в других каналах (D19, ветка MAX). Он закладывается в схему **сейчас**, хотя используется позже: миграция на живой базе дороже, чем заранее объявленное значение перечисления.
+
+```sql
+-- Миграция 026: новое назначение в трёх таблицах справочника.
+ALTER TABLE foundation.legal_documents DROP CONSTRAINT legal_documents_purpose_check;
+ALTER TABLE foundation.legal_documents ADD CONSTRAINT legal_documents_purpose_check
+    CHECK (purpose IN ('REQUEST_PROCESSING','ADDRESS_COVERAGE','MARKETING','CROSS_CHANNEL_IDENTITY'));
+ALTER TABLE foundation.legal_document_versions DROP CONSTRAINT legal_document_versions_purpose_check;
+ALTER TABLE foundation.legal_document_versions ADD CONSTRAINT legal_document_versions_purpose_check
+    CHECK (purpose IN ('REQUEST_PROCESSING','ADDRESS_COVERAGE','MARKETING','CROSS_CHANNEL_IDENTITY'));
+ALTER TABLE foundation.consent_records DROP CONSTRAINT consent_records_purpose_check;
+ALTER TABLE foundation.consent_records ADD CONSTRAINT consent_records_purpose_check
+    CHECK (purpose IN ('REQUEST_PROCESSING','ADDRESS_COVERAGE','MARKETING','CROSS_CHANNEL_IDENTITY'));
+```
+
+**Границы объёма миграции 026.** Чтобы не осталось двусмысленности:
+
+| Что | В 026 | Комментарий |
+|---|---|---|
+| Значение `CROSS_CHANNEL_IDENTITY` в перечислениях | **да** | иначе ветку MAX нельзя включить без новой миграции |
+| Текст документа и его версия | **нет** | юридический текст готовит владелец; миграция только разрешает значение |
+| Ветвь в `consent_records_guard` для этого назначения | **да** | проверка владельца и версии — та же, что у `REQUEST_PROCESSING` |
+| Создание канального согласия с этим назначением в P07-01 | **нет** | P07-01 выдаёт только `REQUEST_PROCESSING`; межканальное — P07-02 |
+| Привязка с `cross_channel_basis='CUSTOMER_CONSENT'` | **нет** | появляется вместе с веткой MAX в P07-02 |
+
+### 3.3. Изменение `consent_records_guard`
 
 Guard перестаёт быть формовым и становится двухветвевым. Ветвь `FORM` остаётся дословно прежней — это и есть сохранение инварианта P05.
 
@@ -514,14 +665,46 @@ IF NEW.action = 'GIVEN' THEN
                 WHERE e.id = NEW.channel_endpoint_id AND e.state = 'ACTIVE' AND c.state = 'ACTIVE')
             OR NOT EXISTS (SELECT FROM foundation.legal_documents d
                 WHERE d.id = NEW.document_id AND d.current_version_id = NEW.document_version_id
-                  AND d.purpose = 'REQUEST_PROCESSING' AND d.kind = 'CONSENT_FORM') THEN
+                  AND d.purpose = NEW.purpose AND d.kind = 'CONSENT_FORM') THEN
             RAISE EXCEPTION 'Incomplete channel consent' USING ERRCODE='23514';
         END IF;
+    END IF;
+ELSE  -- REVOKED
+    SELECT c.action, c.session_id, c.channel_endpoint_id, c.purpose,
+           c.document_id, c.document_version_id
+      INTO given_action, given_session, given_endpoint, given_purpose,
+           given_document, given_version
+      FROM foundation.consent_records c WHERE c.id = NEW.supersedes_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'REVOKED must reference an existing GIVEN event' USING ERRCODE='23503';
+    END IF;
+    IF given_action <> 'GIVEN' THEN
+        RAISE EXCEPTION 'REVOKED must reference a GIVEN event' USING ERRCODE='23514';
+    END IF;
+    -- Владелец сверяется по своей ветви: для канала session_id пуст,
+    -- поэтому прежняя проверка одного session_id пропускала бы чужой отзыв.
+    IF given_endpoint IS DISTINCT FROM NEW.channel_endpoint_id
+        OR given_session IS DISTINCT FROM NEW.session_id
+        OR given_purpose IS DISTINCT FROM NEW.purpose
+        OR given_document IS DISTINCT FROM NEW.document_id
+        OR given_version IS DISTINCT FROM NEW.document_version_id THEN
+        RAISE EXCEPTION 'REVOKED must reference the GIVEN of the same owner, purpose, document and version'
+            USING ERRCODE='23514';
+    END IF;
+    IF NEW.source = 'CHANNEL' AND given_endpoint IS NULL THEN
+        RAISE EXCEPTION 'Channel REVOKED must name a channel GIVEN' USING ERRCODE='23514';
+    END IF;
+    IF NEW.source = 'FORM' AND given_session IS NULL THEN
+        RAISE EXCEPTION 'Form REVOKED must name a form GIVEN' USING ERRCODE='23514';
     END IF;
 END IF;
 ```
 
-### 3.3. Правила
+**Почему прежней проверки было недостаточно.** Действующий guard ([migration.sql:683](../prisma/migrations/20261121000400_settings_legal_references/migration.sql#L683)) сравнивает в ветви `REVOKED` только `session_id`. У канальных записей `session_id IS NULL`, поэтому сравнение `NULL IS DISTINCT FROM NULL` даёт «совпало»: отозвать канальное согласие мог любой аккаунт, указав чужой `GIVEN`. Теперь владельцем считается пара «сессия либо аккаунт», и обе ветви проверяются явно.
+
+**Про назначение в ветви `GIVEN`.** Прежняя редакция жёстко требовала `purpose='REQUEST_PROCESSING'`. Теперь проверяется `d.purpose = NEW.purpose`: правило «документ соответствует назначению согласия» сохраняется, но не запрещает второе назначение. Для `REQUEST_PROCESSING` поведение не меняется; `CROSS_CHANNEL_IDENTITY` получает ту же защиту, а не обходит её.
+
+### 3.4. Правила
 
 1. `GIVEN` требует текущей версии `CONSENT_FORM` для `purpose='REQUEST_PROCESSING'` — в обеих ветвях. Устаревший текст отвергается, а не принимается молча.
 2. `GIVEN` из канала требует действующей привязки аккаунта и активного подключения: доказательство номера и согласие относятся к одному аккаунту.
@@ -530,7 +713,7 @@ END IF;
 5. Действующее согласие = `GIVEN`, не отозванное, с текущей версией документа на момент проверки.
 6. **Согласие нельзя перенести.** Ветви не пересекаются: согласие с `source='CHANNEL'` не может быть привязано к веб-заявке, и наоборот — это гарантировано ограничением `consent_records_owner_exactly_one_check` и раздельными уникальными индексами.
 
-### 3.4. Последствия для P05
+### 3.5. Последствия для P05
 
 | Что | Изменение |
 |---|---|
@@ -662,6 +845,88 @@ END IF;
 
 Форма требует: происхождение канала от того же endpoint, который указан актором; ноль телефонных строк; ноль записей `request_channel_choices`; ровно одну запись политики звонка.
 
+### 5.2.1. Связь доказательства с заявкой
+
+Проверка «происхождение существует» слишком слабая: она не доказывает, что доказательство погашено **именно этой** заявкой и относится к её endpoint, подключению и привязке. Без этой проверки строка происхождения могла бы ссылаться на чужой proof, а `channel_proofs.consumed_by_request_id` оставался бы непроверенным.
+
+Полная проверка согласованности в той же ветви:
+
+```sql
+IF NOT EXISTS (
+    SELECT FROM foundation.request_channel_origins o
+    JOIN foundation.channel_proofs     proof    ON proof.id = o.proof_id
+    JOIN foundation.channel_endpoints  ep       ON ep.id = o.endpoint_id
+    JOIN foundation.endpoint_bindings  binding  ON binding.id = o.binding_id
+    JOIN foundation.consent_records    consent  ON consent.id = o.consent_id
+    JOIN foundation.channel_connections conn    ON conn.id = o.connection_id
+    JOIN foundation.legal_documents     doc      ON doc.id = consent.document_id
+    WHERE o.request_id = NEW.request_id
+      -- актор и происхождение указывают на один и тот же аккаунт
+      AND o.endpoint_id = NEW.actor_channel_endpoint_id
+      -- доказательство погашено этой заявкой, а не другой
+      AND proof.consumed_by_request_id = NEW.request_id
+      AND proof.state = 'CONSUMED'
+      -- доказательство относится к тому же аккаунту и подключению
+      AND proof.endpoint_id = o.endpoint_id
+      AND proof.connection_id = o.connection_id
+      AND ep.connection_id = conn.id
+      -- провайдер происхождения совпадает с провайдером подключения
+      AND o.provider = conn.provider
+      -- ДОКАЗАННЫЙ НОМЕР принадлежит исходной идентичности заявки
+      AND EXISTS (SELECT FROM foundation.phone_identity_numbers n
+                  WHERE n.identity_id = o.identity_id
+                    AND n.number_digest = proof.number_digest
+                    AND n.valid_to IS NULL)
+      -- привязка действует и ведёт к той же идентичности
+      AND binding.endpoint_id = o.endpoint_id
+      AND binding.identity_id = o.identity_id
+      AND binding.state = 'ACTIVE'
+      -- согласие принадлежит тому же аккаунту, дано, актуально и не отозвано
+      AND consent.channel_endpoint_id = o.endpoint_id
+      AND consent.source = 'CHANNEL' AND consent.action = 'GIVEN'
+      AND consent.purpose = 'REQUEST_PROCESSING'
+      -- редакция текста должна быть текущей на момент создания заявки
+      AND doc.purpose = 'REQUEST_PROCESSING' AND doc.kind = 'CONSENT_FORM'
+      AND doc.current_version_id = consent.document_version_id
+      AND NOT EXISTS (SELECT FROM foundation.consent_records rev WHERE rev.supersedes_id = consent.id)
+) THEN
+    RAISE EXCEPTION 'Channel origin is not bound to this request' USING ERRCODE='23514';
+END IF;
+```
+
+Правило: `request_channel_origins` — это **замкнутая цепочка**, а не четыре независимых ссылки. Каждое звено проверяется на совпадение с остальными:
+
+| Звено | Что обязано совпасть |
+|---|---|
+| Актор | `request_events.actor_channel_endpoint_id` = `origin.endpoint_id` |
+| Доказательство | `consumed_by_request_id` = эта заявка; `state='CONSUMED'`; тот же `endpoint_id` и `connection_id` |
+| **Номер** | `proof.number_digest` = digest **открытого** периода владения исходной идентичности `origin.identity_id` |
+| Провайдер | `origin.provider` = `channel_connections.provider` подключения |
+| Привязка | `endpoint_id` = аккаунт; `state='ACTIVE'`; `identity_id` = исходная принадлежность заявки |
+| Согласие | `channel_endpoint_id` = аккаунт; `source='CHANNEL'`; `purpose='REQUEST_PROCESSING'`; `GIVEN`; не отозвано |
+| Редакция текста | `legal_documents.current_version_id` = `consent.document_version_id` |
+
+Погашение — обязательное условие: если `consumed_by_request_id` не проставлен, заявка отвергается. Это делает невозможным «переиспользовать» доказательство, оставив его формально `FRESH`.
+
+**Почему проверка `state='ACTIVE'` обязательна.** Без неё заявку можно было бы создать по привязке, которую уже отозвали: строка `endpoint_bindings` остаётся в базе после отзыва (меняется только `state`), поэтому ссылка по `id` продолжает находиться. Отозванная привязка должна давать отказ, а не проходить проверку «строка существует».
+
+**Почему нужна текущая редакция согласия.** Версия документа в строке согласия — это снимок на момент согласия. Если текст с тех пор обновился, заявка создаётся на основании редакции, которую клиент не видел. Проверка `current_version_id` закрывает это на уровне БД, а не только в приложении.
+
+**Почему нужна сверка номера (D63).** Прежняя проверка связывала доказательство с аккаунтом, подключением и привязкой, но **не с номером**. Все остальные звенья при этом могли совпадать: тот же endpoint, то же подключение, действующая привязка к идентичности — а `proof.number_digest` относился к другому номеру. Тогда заявка на номер A ссылалась бы на доказательство номера B, и происхождение переставало быть доказательством.
+
+Проверка требует, чтобы доказанный номер был **открытым периодом владения** именно исходной идентичности заявки:
+
+```sql
+AND EXISTS (SELECT FROM foundation.phone_identity_numbers n
+            WHERE n.identity_id = o.identity_id
+              AND n.number_digest = proof.number_digest
+              AND n.valid_to IS NULL)
+```
+
+`valid_to IS NULL` — не украшение: закрытый период означает, что номер больше не принадлежит этой идентичности, и доказательство, выпущенное на него, не подтверждает текущую принадлежность.
+
+**Тест, который это доказывает:** аккаунт и подключение совпадают, привязка активна, согласие действует — но `proof.number_digest` относится к другому номеру. Ожидается отказ `23514`, и ни одной новой строки в базе. Без этой проверки тест проходит успешно, то есть дефект невидим.
+
 ### 5.3. Доказательство создания для `C`
 
 Существующий блок проверки формы ([migration.sql:399-411](../prisma/migrations/20261125000100_request_intake_effects/migration.sql#L399)) построен как `IF NEW.actor_type='F' THEN … ELSE …`, где `ELSE` означает `STAFF`. Добавление отдельного блока ниже **не сработает**: `C` попадёт в `ELSE` и потребует `MANUAL_INTAKE` сотрудника. Поэтому ветвь перестраивается на явные `ELSIF`:
@@ -760,21 +1025,24 @@ export interface Actor { readonly kind: 'F' | 'STAFF' | 'C'; readonly id: string
 
 `intentOf` хэширует проводное тело ([effects.ts:22](../apps/api/src/requests/intake/effects.ts#L22)). Для `C` проводной DTO содержит `issuedAt` и `payloadSha256` доказательства, которые меняются при каждом новом подтверждении номера. Если хэшировать их, законный повтор после истечения срока доказательства вернул бы ложный `IDEMPOTENCY_KEY_REUSED`.
 
-Поэтому для актора `C` канонический интент строится из **стабильного доменного объекта**, а не из тела запроса:
+Поэтому для актора `C` канонический интент строится из **стабильного доменного объекта**, а не из тела запроса. Единственный источник истины по составу — [P07-01 §4.5](P07-01-CONTRACT.md#45-таблица-полей-отпечатка); здесь он повторяется дословно, чтобы расхождение было видно при чтении:
 
 ```ts
 interface ChannelIntentBody {
-  readonly appliance: P07ApplianceInput;
-  readonly fault: P07FaultInput;
+  readonly appliance: P07ApplianceInput;   // тип, бренд, модель
+  readonly fault: P07FaultInput;           // неисправность; description живёт ВНУТРИ fault
   readonly address: P07AddressInput;
-  readonly description: string;
   readonly preferredWindows: readonly { readonly from: string; readonly to: string }[];
   readonly noCall: boolean;
-  readonly consent: { readonly documentVersionId: string; readonly evidenceRef: string };
+  readonly consent: { readonly documentVersionId: string };   // evidenceRef НЕ входит
 }
 ```
 
-`provider`, `connectionId`, `subject`, `issuedAt`, `payloadSha256` в интент не входят: они принадлежат доказательству, а не содержимому заявки. Изменение содержимого по-прежнему даёт `IDEMPOTENCY_KEY_REUSED`; повтор с новым доказательством того же содержимого — исходный receipt.
+`provider`, `connectionId`, `subject`, `endpointId` в интент не входят: они принадлежат проверенному контексту и пространству ключа. `issuedAt`, `payloadSha256`, `senderLink` не входят: они принадлежат доказательству. `consent.evidenceRef` не входит по той же причине — это идентификатор конкретного акта, он меняется при повторном подтверждении согласия.
+
+**Проверка повтора после нового подтверждения согласия.** Обязательный тест: создать заявку, отозвать согласие, подтвердить согласие заново (новый `evidenceRef`, тот же `documentVersionId`), повторить отправку с тем же ключом и тем же содержимым. Ожидается `replayed:true` и исходный результат, а не `IDEMPOTENCY_KEY_REUSED`. Если `evidenceRef` попадёт в отпечаток, этот тест упадёт — он и есть защита от возврата дефекта.
+
+Изменение содержимого по-прежнему даёт `IDEMPOTENCY_KEY_REUSED`; повтор с новым доказательством того же содержимого — исходный receipt.
 
 ### 7.3. Исходы
 
@@ -923,19 +1191,20 @@ OR EXISTS (
 
 | Код | HTTP | Когда |
 |---|---|---|
-| `CHANNEL_PROOF_REQUIRED` | 403 | Нет доказательства номера, метод недопустим, endpoint чужой |
+| `CHANNEL_PROOF_REQUIRED` | 403 | Нет доказательства номера, метод недопустим, endpoint чужой, доказательство уже израсходовано |
 | `CHANNEL_PROOF_STALE` | 409 | Доказательство просрочено |
-| `CHANNEL_PROOF_REQUIRED` | 403 | Доказательство уже израсходовано другим запросом |
+| `CHANNEL_ORIGIN_REQUIRED` | 403 | Нет происхождения канала для команды `C` |
+| `IDENTITY_CONFLICT` | 409 | Номер перевыдан другой идентичности или совпадение неоднозначно |
+| `BINDING_REVOKED` | 404 | Привязка отозвана; исход не раскрывается |
+| `HISTORY_NOT_AVAILABLE` | 404 | История недоступна по правилам Б3/Б4 |
 
 Расход доказательства не вводит отдельного кода: израсходованное доказательство — это отсутствие доказательства, поэтому ответ `CHANNEL_PROOF_REQUIRED`. Отдельный код стал бы оракулом «этим номером уже создавали заявку».
 
 ### 11.1. Правило раскрытия
-| `CHANNEL_ORIGIN_REQUIRED` | 403 | Нет происхождения канала для команды `C` |
-| `IDENTITY_CONFLICT` | 409 | Номер занят другой идентичностью, совпадение неоднозначно |
-| `BINDING_REVOKED` | 404 | Привязка отозвана; исход не раскрывается |
-| `HISTORY_NOT_AVAILABLE` | 404 | История недоступна по правилам Б3/Б4 |
 
-Правило: отсутствие доступа к чужой истории всегда `404`, никогда `403`. `403` означает «аутентифицирован, но действие запрещено для собственного ресурса».
+Отсутствие доступа к чужой истории всегда `404`, никогда `403`. `403` означает «аутентифицирован, но действие запрещено для собственного ресурса».
+
+**Про `IDENTITY_CONFLICT` (D43).** Код возвращается в двух случаях: номер **перевыдан** (есть закрытый период с `ended_reason='REISSUED'`) и совпадение неоднозначно. Занятый номер **без** перевыдачи — не конфликт: новый аккаунт привязывается к существующей идентичности (P07-01 случай 2). Прежняя формулировка «номер занят другой идентичностью» этому противоречила и давала два разных результата на один вход.
 
 ---
 
@@ -946,7 +1215,7 @@ OR EXISTS (
 | № | Содержание | Совместимость |
 |---|---|---|
 | 025 | `channel_connections`, `channel_endpoints`, `channel_proofs`, `phone_identities`, `phone_identity_numbers`, `endpoint_bindings`, `identity_activity` + гранты | Только новые таблицы; P05 не затронут |
-| 026 | `consent_records`: `session_id` nullable, `channel_endpoint_id`, `source` + `CHANNEL`, `owner_exactly_one`, раздельные уникальные индексы, двухветвевой guard | Исторические строки `FORM` проходят прежнюю ветвь без изменений |
+| 026 | `consent_records`: `session_id` nullable, `channel_endpoint_id`, `source` + `CHANNEL`, `owner_exactly_one`, раздельный канальный уникальный индекс, двухветвевой guard с проверкой владельца в `REVOKED`, назначение `CROSS_CHANNEL_IDENTITY` в трёх перечислениях. После них добавляются FK и guard межканального согласия для `endpoint_bindings` | Исторические строки `FORM` проходят прежнюю ветвь без изменений. Индекс веб-согласий сохраняется |
 | 027 | `request_channel_origins`, `request_call_policies` | Только новые таблицы |
 | 028 | `request_events`: колонка `actor_channel_endpoint_id`, `actor_type` + `C`, `exactly_one`, новая формула `principal` в `request_effect_guard`, третья форма `CreateRepair` | Исторические строки F/STAFF проходят прежние ветви без изменений |
 | 029 | `REQUEST_SOURCE` entries `CHANNEL_TG`, `CHANNEL_VK`, `CHANNEL_MAX` (провижининг, не DDL бизнес-данных) | Новые версии справочника |
@@ -955,18 +1224,127 @@ OR EXISTS (
 | 032 | `channel_link_confirmations`, `identity_number_changes` (P07-02b) | Только новые таблицы |
 | 033 | `channel_link_challenges`, `channel_link_completions` (P07-03) | Только новые таблицы |
 | 034 | `intake_preliminary_requests`, `intake_preliminary_payloads`, `intake_call_codes`, `intake_call_throttle_buckets`, `request_contact_attestations` (P07-03) | Только новые таблицы |
-| 035 | `history_groups`, `history_group_memberships`, `history_group_invitations`, `identity_visibility_settings`, `identity_visibility_setting_events` (P07-04) | Только новые таблицы |
-| 037 | `request_notification_routes`, `notification_attempts` (P07-05) | Только новые таблицы |
-| 038 | `request_messages`, `callback_requests` (P07-05) | Только новые таблицы |
+| 035 | `history_groups`, `history_group_memberships`, `history_group_invitations` (+ `slot_no`), `history_group_invitation_revocations`, `membership_notices`, `identity_visibility_settings` (+ `notify_others`), `identity_visibility_setting_events` (P07-04) | Только новые таблицы |
+| 037 | `request_notification_routes`, `notification_attempts` (+ `in_flight`, `reconciliation_key`) (P07-05) | Только новые таблицы |
+| 038 | `request_messages`, `callback_requests` (+ `kind`, `payload_cell_id`), `inquiry_payloads`, `request_message_tasks` (P07-05) | Только новые таблицы |
 | 039 | `channel_capability_evidence` (P07-06) | Только новая таблица |
 | 040 | `channel_check_runs`, `channel_readiness_checks`, `channel_live_acceptance_runs`, `channel_live_acceptances` (P07-06) | Только новые таблицы |
-| 041 | Append-only триггеры и ACL контура P07-ADM (P07-06) | — |
+| 041 | Append-only триггеры (row и statement, включая `TRUNCATE`), составные FK принадлежности результата прогону, ACL контура P07-ADM (P07-06) | — |
+| 042 | `channel_inbox`: durable приём входящего события, поля доказательства и текста обращения ([контракт адаптеров §5.0](P07-ADAPTER-CONTRACT.md#50-таблица-channel_inbox-d68)) | Только новая таблица; адаптеры без неё не работают |
 
 Номер **036** зарезервирован и не используется: он остаётся свободным для среза, который потребует изменения между 04 и 05 (например, контур вложений P07-04b при выделении его в отдельную миграцию). Нумерация внутри контрактов подэтапов согласована с этой таблицей; при изменении порядка обязательна синхронная правка всех документов.
 
 **Проверки до приёмки миграций:** чистая установка, upgrade со снимка P05/P06, восстановление с сохранением доказательств, версий и отзывов. Все три пути обязаны дать одинаковые инварианты. Команды: `corepack pnpm run db:test-migrations`, `corepack pnpm run db:test-constraints`, `corepack pnpm run db:deploy`.
 
-**Счётчики миграций.** Тест истории миграций фиксирует число миграций по профилям ([p05-migration-history-integrity.test.ts:20](../apps/api/tests/p05-migration-history-integrity.test.ts#L20)). Добавление 025–030 требует поднять ожидаемые значения в том же срезе 01a; иначе регрессия P05 упадёт на ровном месте.
+**Счётчики миграций и профили допуска.** Тест истории миграций фиксирует число миграций по профилям S0–S3 как исторические значения P05: 21, 22, 23, 24 ([p05-migration-history-integrity.test.ts:20](../apps/api/tests/p05-migration-history-integrity.test.ts#L20)).
+
+### 12.1. Права runtime на таблицы миграций 025–030
+
+Миграция 030 описана как «индексы и ACL для новых таблиц», но до этой правки не содержала ни одного `GRANT`. Это блокировало реализацию: runtime работает под `fixlevelup_runtime` и по правилу проекта **никогда** не получает табличных прав ([migration.sql:540-560](../prisma/migrations/20261123000100_request_intake_foundation/migration.sql#L540)), поэтому без явных колоночных прав первый срез не мог бы ни прочитать, ни записать ни одной строки.
+
+```sql
+-- 030 · ACL контура P07-01. Стиль — колоночные права, как в P05.
+REVOKE ALL ON foundation.channel_connections, foundation.channel_endpoints,
+    foundation.channel_proofs, foundation.phone_identities, foundation.phone_identity_numbers,
+    foundation.endpoint_bindings, foundation.identity_activity,
+    foundation.request_channel_origins, foundation.request_call_policies
+    FROM PUBLIC, fixlevelup_runtime;
+
+GRANT SELECT(id,provider,external_connection_id,environment,state,created_at)
+    ON foundation.channel_connections TO fixlevelup_runtime;
+
+GRANT SELECT(id,connection_id,subject,first_seen_at,last_seen_at,state),
+      INSERT(id,connection_id,subject,state),
+      UPDATE(last_seen_at,state)
+    ON foundation.channel_endpoints TO fixlevelup_runtime;
+
+GRANT SELECT(id,connection_id,endpoint_id,method,number_digest,payload_sha256,sender_link_kind,
+        issued_at,received_at,valid_until,state,consumed_by_request_id),
+      INSERT(id,connection_id,endpoint_id,method,number_digest,payload_sha256,sender_link_kind,
+        issued_at,received_at,valid_until,state),
+      UPDATE(state,consumed_by_request_id)
+    ON foundation.channel_proofs TO fixlevelup_runtime;
+
+GRANT SELECT(id,created_at), INSERT(id) ON foundation.phone_identities TO fixlevelup_runtime;
+
+GRANT SELECT(id,identity_id,number_digest,digest_key_id,valid_from,valid_to,ended_reason),
+      INSERT(id,identity_id,number_digest,digest_key_id,number_key_id,number_nonce,
+        number_cipher,number_tag,aad_context),
+      UPDATE(valid_to,ended_reason)
+    ON foundation.phone_identity_numbers TO fixlevelup_runtime;
+
+GRANT SELECT(id,endpoint_id,identity_id,binding_version,state,bound_at,revoked_at,revoke_reason,
+        cross_channel_mode,cross_channel_basis,cross_channel_consent_id),
+      INSERT(id,endpoint_id,identity_id,binding_version,state,
+        cross_channel_mode,cross_channel_basis,cross_channel_consent_id),
+      UPDATE(binding_version,state,revoked_at,revoke_reason,
+        cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
+    ON foundation.endpoint_bindings TO fixlevelup_runtime;
+
+GRANT SELECT(identity_id,last_qualified_at),
+      INSERT(identity_id,last_qualified_at),
+      UPDATE(last_qualified_at)
+    ON foundation.identity_activity TO fixlevelup_runtime;
+
+GRANT SELECT(request_id,provider,connection_id,endpoint_id,identity_id,proof_id,consent_id,binding_id,created_at),
+      INSERT(request_id,provider,connection_id,endpoint_id,identity_id,proof_id,consent_id,binding_id)
+    ON foundation.request_channel_origins TO fixlevelup_runtime;
+
+GRANT SELECT(request_id,mode,source,event_id,created_at),
+      INSERT(request_id,mode,source,event_id)
+    ON foundation.request_call_policies TO fixlevelup_runtime;
+```
+
+Правила, которые эти права выражают:
+
+| Таблица | Что runtime **не может** | Почему |
+|---|---|---|
+| `channel_proofs` | вставить строку сразу `CONSUMED` | `INSERT` не включает `consumed_by_request_id`; погашение только через `UPDATE` |
+| `phone_identity_numbers` | удалить период или изменить digest | `DELETE` не выдан; `UPDATE` ограничен закрытием периода |
+| `endpoint_bindings` | удалить привязку | отзыв — `UPDATE state`, а не `DELETE` (append-only история) |
+| `request_channel_origins` | изменить происхождение | только `SELECT`/`INSERT` |
+| `request_call_policies` | изменить политику звонка | только `SELECT`/`INSERT` |
+| все | `TRUNCATE` | не выдан ни одной таблице |
+
+**Про `channel_endpoints.subject`.** `UPDATE` не включает `subject`: неизменяемый ID аккаунта платформы не может быть переписан после создания. Смена `subject` — это новый endpoint, а не правка существующего.
+
+**Про `channel_proofs.received_at`.** Колонка входит в `INSERT` и в `SELECT`, но не в `UPDATE`: время приёма — факт, а не состояние.
+
+### 12.2. Права на новые колонки существующих таблиц
+
+Миграции 026 и 028 добавляют колонки в таблицы P05, у которых права уже выданы **поимённо**. Колоночный грант не расширяется сам по себе: `GRANT INSERT(a,b,c)` не даёт права вставлять `d`. Без отдельного гранта штатная запись канального согласия и события актора `C` падает на `42501`.
+
+```sql
+-- 026 · новые колонки согласий.
+GRANT SELECT(channel_endpoint_id), INSERT(channel_endpoint_id)
+    ON foundation.consent_records TO fixlevelup_runtime;
+
+-- 028 · новые колонки событий.
+GRANT SELECT(actor_channel_endpoint_id), INSERT(actor_channel_endpoint_id)
+    ON foundation.request_events TO fixlevelup_runtime;
+```
+
+Почему `UPDATE` не выдаётся ни там, ни там:
+
+| Колонка | Почему только `SELECT`/`INSERT` |
+|---|---|
+| `consent_records.channel_endpoint_id` | согласие append-only: отзыв — новая строка, а не правка владельца |
+| `request_events.actor_channel_endpoint_id` | событие неизменяемо после записи; смена актора переписала бы историю |
+
+Проверка: тест под ролью `fixlevelup_runtime` (не под владельцем схемы) вставляет канальное согласие и событие `C` — оба обязаны пройти. Отдельный тест пытается обновить эти колонки и ожидает `42501`. Проверка под владельцем схемы здесь бесполезна: владелец обходит гранты.
+
+**Эти же права нужны профилю допуска P07.** Профиль проверяет не только наличие таблиц, но и отсутствие табличных прав у runtime; тест `db:test-constraints` обязан это подтверждать.
+
+**Эти значения не меняются.** Поднимать 21→27 и так далее нельзя: профили S0–S3 описывают состояние P05 на момент его приёмки, и их изменение означало бы переписывание исторического доказательства. Вместо этого вводится отдельный профиль допуска P07:
+
+| Профиль | Что означает | Ожидаемое число миграций |
+|---|---|---|
+| `S0`–`S3` | Исторические профили P05, не меняются | 21 / 22 / 23 / 24 |
+| `P07` | Схема после срезов P07, продолжает S3 | 24 + число миграций P07, добавленных к моменту прогона |
+
+1. Исторический прогон S0–S3 разворачивает каждый профиль на его точном срезе и сохраняет прежние списки, отпечатки структуры и определения функций. Цепочка P07 включает точный префикс S3 и явный список добавленных миграций.
+2. Для схемы P07 добавить отдельную физическую проверку, по образцу `probeP05Layer`. Она проверяет ожидаемые таблицы, ограничения, ACL, триггеры и определения функций P07, включая новые версии `consent_records_guard` и `request_effect_guard`. Проверка migration history и проверка физической схемы обязательны вместе. Файлы текущих точек подключения — [runtime readiness](../apps/api/src/infrastructure/database/runtime-database.ts#L100) и [migration harness](../packages/database-tooling/scripts/test-migrations.mjs#L497).
+3. Изолированная композиция T на схеме P07 использует новый профиль при допуске штатных маршрутов P05 и чтений P06. На базе точного S3 продолжает использоваться прежний S3. Неизвестная история или несовпадение физической схемы закрывают допуск. CI прогоняет чистую установку P07, upgrade точного S3 и restore в изолированной БД. Для чистой и обновлённой схемы проверяются запуск приложения, совместимость F/S и P06, а также отказ допуска при дрейфе guard или ACL.
 
 ---
 
@@ -979,7 +1357,7 @@ OR EXISTS (
 | [p05.ts:765](../packages/p03-contracts/src/p05.ts#L765) | `decodeP05PreferredVisit` допускает одно окно длиной до 14 суток, а канал — до 7 окон по ≤ 8 часов. Это разные политики одного поля `preferred_windows` | P05 не менять. Ограничения канала проверяются в `p07.ts` и в сервисе; различие фиксируется в [P05-WIRE](P05-WIRE.md) |
 | [registry/store.ts:47](../apps/api/src/requests/registry/store.ts#L47) | В ветви F есть `r.version <= request.row_version`; в третьей ветви он избыточен, но нужен для паритета | Включить в третью ветвь, см. §9.5 |
 | [effects.ts:22](../apps/api/src/requests/intake/effects.ts#L22) | Канонический интент строится из проводного тела, что ломает законный повтор `C` после смены доказательства | Отдельный стабильный интент для `C`, см. §7.2 |
-| `consent_records` | Платформенное согласие невыразимо в P05-таблице | Отдельная таблица, см. §3.3; `consent_records` не меняется |
+| `consent_records` | Платформенное согласие не выражается прежней формой строки: `session_id NOT NULL` и `source IN ('FORM')` | **Одна таблица, две ветви** — см. §3.1–§3.4. Отдельная таблица отклонена решением D4. `session_id` становится nullable, добавляются `channel_endpoint_id` и `source='CHANNEL'` |
 
 ---
 
@@ -997,7 +1375,7 @@ OR EXISTS (
 |---|---|
 | `p07-identity-unit.test.ts` | Нормализация номера, digest, различение пяти сущностей, запрет вывода права из принадлежности |
 | `p07-identity-db.test.ts` | Частичные уникальные индексы: один открытый период на номер и на идентичность; отказ второго открытия |
-| `p07-proof-db.test.ts` | Свежесть, чужой endpoint, `SYNTHETIC_TEST` вне синтетики, расход доказательства |
+| `p07-proof-db.test.ts` | Время приёма внутри зафиксированного окна, чужой endpoint, `SYNTHETIC_TEST` вне синтетики, расход доказательства. Отдельный сценарий проверяет обработку принятого доказательства после окончания окна и отказ для просроченного при первом приёме |
 | `p07-consent-db.test.ts` | `GIVEN` только на текущей версии документа; ветвь `FORM` ведёт себя как прежде; ветвь `CHANNEL` требует активной привязки; согласие нельзя перенести между владельцами (`owner_exactly_one`); отзыв и отсутствие двойного отзыва |
 | `p07-effect-guard-db.test.ts` | Третья форма `CreateRepair`: отсутствие происхождения, телефонной строки, лишней политики звонка, несовпадение платформы — каждая по отдельности отвергается |
 | `p07-workflow-compat.test.ts` | Защитный тест вместо версионирования (решение D5): `decide()` не выдаёт строку `C` для актора `F`/`S` ни при каком статусе; добавление строки `C` не меняет классификацию существующих ячеек. Тест падает, если кто-то расширит `actors` строки P05 |
