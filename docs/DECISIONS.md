@@ -208,7 +208,7 @@ pwsh -NoProfile -File 'C:\LocalAI\fixlevelup-permission-recovery\acl-backup-2b7b
 
 ### 12.2. Git author identity
 
-Наблюдение 19.11.2026: `user.name` и `user.email` настроены **локально** в репозитории, effective identity доступна; конкретный личный email удалён из документации и не повторяется в evidence/logs. Global Git не изменялся; конфигурация Git этой корректировкой не меняется. Техническая разрешимость GIT_AUTHOR_IDENT/GIT_COMMITTER_IDENT **не равна согласию публиковать личный email**. Публичные author/committer address, remote/visibility и первый commit остаются OPEN Q01. Без отдельного approval коммит не создавать даже локально с личным адресом (он может попасть в будущую публичную историю). Предлагается точный no-reply, предоставленный хостингом выбранному аккаунту, либо согласованный служебный адрес. Не выдумывать no-reply ID и не рассчитывать, что Mailmap/настройка профиля скроет уже записанный email. Перед первым разрешённым commit проверить обе effective identities/переменные GIT_AUTHOR_EMAIL/GIT_COMMITTER_EMAIL приватно, без печати адреса; проверить Git index/рабочие docs на личные данные. Текущая работа не создаёт commit, push или изменения `.git/config`. См. [Preflight P01 §E](PREFLIGHT_P01.md#e-безопасные-git-author-и-committer).
+Наблюдение 19.11.2026: `user.name` и `user.email` настроены **локально** в репозитории, effective identity доступна; конкретный личный email удалён из документации и не повторяется в evidence/logs. Global Git не изменялся; конфигурация Git этой корректировкой не меняется. Техническая разрешимость GIT_AUTHOR_IDENT/GIT_COMMITTER_IDENT **не равна согласию публиковать личный email**. Публичные author/committer address, remote/visibility и первый commit остаются OPEN Q01. Без отдельного approval коммит не создавать даже локально с личным адресом (он может попасть в будущую публичную историю). Предлагается точный no-reply, предоставленный хостингом выбранному аккаунту, либо согласованный служебный адрес. Не выдумывать no-reply ID и не рассчитывать, что Mailmap/настройка профиля скроет уже записанный email. Перед первым разрешённым commit проверить обе effective identities/переменные GIT_AUTHOR_EMAIL/GIT_COMMITTER_EMAIL приватно, без печати адреса; проверить Git index/рабочие docs на личные данные. Текущая работа не создаёт commit, push или изменения `.git/config`. См. [Preflight P01 §E](P01-PREFLIGHT.md#e-безопасные-git-author-и-committer).
 
 ## 13. Текущая модель capability и операций R2
 
@@ -308,7 +308,7 @@ Policy change: для новой draft/review/send применяется curren
 
 ### Поддерживаемые версии стека: перепроверка спорного вывода аудита
 
-[Node.js release policy](https://nodejs.org/en/about/previous-releases) [О] на дату проверки относит Node24 к LTS (first release06.05.2025); это не «только что вышедший runtime». [PostgreSQL versioning](https://www.postgresql.org/support/versioning/) [О] показывает PostgreSQL18 поддерживаемым до2030 (first release25.09.2025), текущий minor18.7. Утверждение аудита, что оба обязательно слишком свежие, не доказано. R3.2 заново проверила Node24/26,PG18/19 и весь dependency набор: baseline Node24.22.3/PG18.7 сохранён по support/compatibility, TS6.0.3/pnpm12.21/Vitest5.1.1 обновлены. Полные exact direct runtime/dev versions/источники/альтернативы в [PreflightB](PREFLIGHT_P01.md#b-стек-и-версии--полный-exact-baseline-r32). Это не сохранение старых пакетов по инерции/не максимальные majors ради latest. Prisma support/extension availability пока не испытаны.
+[Node.js release policy](https://nodejs.org/en/about/previous-releases) [О] на дату проверки относит Node24 к LTS (first release06.05.2025); это не «только что вышедший runtime». [PostgreSQL versioning](https://www.postgresql.org/support/versioning/) [О] показывает PostgreSQL18 поддерживаемым до2030 (first release25.09.2025), текущий minor18.7. Утверждение аудита, что оба обязательно слишком свежие, не доказано. R3.2 заново проверила Node24/26,PG18/19 и весь dependency набор: baseline Node24.22.3/PG18.7 сохранён по support/compatibility, TS6.0.3/pnpm12.21/Vitest5.1.1 обновлены. Полные exact direct runtime/dev versions/источники/альтернативы в [PreflightB](P01-PREFLIGHT.md#b-исторический-exact-baseline-r32-и-действующий-контракт-версий). Это не сохранение старых пакетов по инерции/не максимальные majors ради latest. Prisma support/extension availability пока не испытаны.
 
 ## 15. Последовательная перепроверка аудита Claude A-01–L-03
 
@@ -421,7 +421,7 @@ Acceptance: полная матрица **69 сценариев =25 исходн
 
 ## 19. Ограниченные исправления после заключительного аудита R3
 
-Заключение Claude принято владельцем: **критических замечаний нет, повторный полный аудит не требуется**. Текущая ревизияR3.1 устраняет S2–S5/m1–m12 документально; S1 — только будущие требования P07-ADM, не реализация. P01 не разрешён. Отдельный [Preflight P01](PREFLIGHT_P01.md) содержит scope/acceptance/кандидаты версий/Docker/CI/Git privacy/команды/approval decisions.
+Заключение Claude принято владельцем: **критических замечаний нет, повторный полный аудит не требуется**. Текущая ревизияR3.1 устраняет S2–S5/m1–m12 документально; S1 — только будущие требования P07-ADM, не реализация. P01 не разрешён. Отдельный [Preflight P01](P01-PREFLIGHT.md) содержит scope/acceptance/кандидаты версий/Docker/CI/Git privacy/команды/approval decisions.
 
 | ID | Решение текущей корректировки / затронутые документы | Точный этап и критерий |
 |---|---|---|
@@ -466,7 +466,7 @@ G01–G07 — вложенные geography assertions соответствующ
 
 ### Технологический пересмотр19.11.2026
 
-Все компоненты перечитаны по официальным releases/docs/exact registry metadata; полный конечный runtime/dev direct inventory+sources/date/engines/peers — [PreflightB](PREFLIGHT_P01.md#b-стек-и-версии--полный-exact-baseline-r32). Сборки/установки не было, **все комбинации — кандидаты до proofP01**.
+Все компоненты перечитаны по официальным releases/docs/exact registry metadata; полный конечный runtime/dev direct inventory+sources/date/engines/peers — [PreflightB](P01-PREFLIGHT.md#b-исторический-exact-baseline-r32-и-действующий-контракт-версий). Сборки/установки не было, **все комбинации — кандидаты до proofP01**.
 
 - Node24.22.3 LTS/PG18.7 сохранены после сравнения с26LTS/PG19 и поддержки, не «старый список по привычке».
 - pnpm10.34.9→**12.21.0 default stable channel**;12.22.0 non-prerelease опубликован в next-channel и рассмотрен, не назван RC и не выбран автоматически.

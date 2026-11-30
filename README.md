@@ -18,7 +18,7 @@ C/D/E добавляют внутреннюю публикацию READY и по
 
 ## Статус этапов и приёмки
 
-- **P01 — принят владельцем как технический closeout с ограничениями.** Техническая реализация завершена; F01–F05 и F07 — PASS, F06 — PARTIAL. Это не production approval. Открытые F06 gates перечислены в [Preflight P01](docs/PREFLIGHT_P01.md).
+- **P01 — принят владельцем как технический closeout с ограничениями.** Техническая реализация завершена; F01–F05 и F07 — PASS, F06 — PARTIAL. Это не production approval. Открытые F06 gates перечислены в [Preflight P01](docs/P01-PREFLIGHT.md).
 - **P02 — реализация P02-01—P02-06 закоммичена.** P02 принят владельцем в согласованных границах; все шесть подэтапов закоммичены. Приёмка не означает production readiness. Telegram exchange работает только при заранее созданной активной связи; первичная привязка сотрудника и выпуск web credential новому сотруднику ещё не реализованы.
 - **P03 — приняты P03-01…P03-05, прогресс 100% (5 из 5).** Владелец принял P03-05 22.11.2026 в synthetic scope. Полный аудит Astra P03-01…P03-05 — PASS; два межсрезовых expiry-замечания исправлены, актуальный E933/933 и повторный HTTPS1/1 пройдены. Commit и push разрешены после этого PASS и выполнены: `7799b86` опубликован, CI успешен. В P03-05 реализованы staff-формы для городов/зон, семи полей компании, пяти справочников, FAQ/FACT/SEO, документов REQUEST_PROCESSING/MARKETING и безопасной readiness. Gate 1 — PASS; E927/927, browser150/150 и real HTTPS1/1 прошли, окончательный Astra Gate 2 — PASS, открытых MUST нет ([доказательства и статус](docs/P03-05-CONTRACT.md#4-итоговые-доказательства-22112026)). Публичного выбора города, клиентского intake/F, файловых HTTP и `ADDRESS_COVERAGE` HTTP нет.
 - **P04 — приняты все четыре подэтапа, 100% (4 из 4).** P04-01 (`d04758c`) — typed каталог, справочники и версии фиксированной цены города; P04-02 (`2a29c79`) — правила, диапазоны и детерминированный `BigInt`-расчёт с воспроизводимым snapshot; P04-03 (`39d1c72`) — закрытый staff API, права по городам, квитанции, ручные данные Авито, OpenAPI и typed client; P04-04 (`30079d3`) — CRM-раздел каталога и цен, полнота 14 групп. Межсрезовые исправления — `7a60d4c`; итоговый [FULL ASTRA P04](docs/P04-AUDIT.md) — **PASS** 22.11.2026. Реальный прайс не импортируется, доменных сидов нет, Q06/Q09/Q10 открыты, production/live не разрешены.
@@ -167,7 +167,7 @@ Workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Он запу�
 - [Roadmap](docs/ROADMAP.md)
 - [Подэтапы: прогресс и трудоёмкость](docs/SUBTASKS.md)
 - [Доказательства приёмок](docs/SUBTASKS-EVIDENCE.md)
-- [P01 Preflight](docs/PREFLIGHT_P01.md)
+- [P01 Preflight](docs/P01-PREFLIGHT.md)
 - [Changelog](CHANGELOG.md)
 - [Third-party license review](docs/THIRD_PARTY_LICENSE_REVIEW.md)
 
