@@ -318,7 +318,7 @@ export function normalizeAudit(value, exitStatus = 0) {
       ? advisory.module_name : null;
     const severity = levels.includes(advisory?.severity) ? advisory.severity : null;
     const url = typeof advisory?.url === 'string' ? advisory.url : '';
-    const identifier = /\b(?:GHSA-[0-9A-Z-]+|CVE-\d{4}-\d{4,})\b/u.exec(url)?.[0]
+    const identifier = /\b(?:GHSA-[0-9A-Za-z-]+|CVE-\d{4}-\d{4,})\b/u.exec(url)?.[0]
       ?? (Number.isSafeInteger(advisory?.id) ? String(advisory.id)
         : (/^\d+$/u.test(key) ? key : null));
     const vulnerableRange = [advisory?.vulnerable_versions, advisory?.range]
