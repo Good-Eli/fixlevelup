@@ -363,6 +363,7 @@ export function decodeP07ChannelProof(value: unknown, path = '$.proof'): P07Chan
     return fail('SEMANTIC', 'BAD_VALUE', `${path}.admission`);
   }
   const senderLink = decodeSenderLink(record['senderLink'], `${path}.senderLink`);
+  const subject = text(record['subject'], `${path}.subject`, 1, 160);
   // `VK_MINIAPP_CONTACT` was already refused above, so the map is total over the
   // methods that can reach this point.
   if (METHOD_SENDER_LINK[method] !== senderLink.kind) {
@@ -374,13 +375,16 @@ export function decodeP07ChannelProof(value: unknown, path = '$.proof'): P07Chan
   if (senderLink.kind === 'TG_USER_ID_MATCH' && senderLink.contactUserId !== senderLink.fromId) {
     return fail('SEMANTIC', 'BAD_VALUE', `${path}.senderLink`);
   }
-  if (senderLink.kind === 'TG_USER_ID_MATCH' && senderLink.fromId !== record['subject']) {
+  if (senderLink.kind === 'TG_USER_ID_MATCH' && senderLink.fromId !== subject) {
     return fail('SEMANTIC', 'BAD_VALUE', `${path}.senderLink.fromId`);
+  }
+  if (senderLink.kind === 'MAX_MINIAPP_HMAC' && senderLink.userId !== subject) {
+    return fail('SEMANTIC', 'BAD_VALUE', `${path}.senderLink.userId`);
   }
   return freeze({
     provider,
     connectionId: uuid(record['connectionId'], `${path}.connectionId`),
-    subject: text(record['subject'], `${path}.subject`, 1, 160),
+    subject,
     method, number, payloadSha256: sha, issuedAt,
     admission: freeze({ receivedAt, validUntil, fresh }),
     senderLink,
@@ -409,6 +413,10 @@ export function checkP07ProofBinding(context: P07ChannelContext, proof: P07Chann
  */
 export function proofMethodAdmitted(context: P07ChannelContext, proof: P07ChannelProof): boolean {
   if (proof.provider !== context.provider) { return false; }
+  if (proof.method === 'MAX_MINIAPP_CONTACT' && (proof.senderLink.kind !== 'MAX_MINIAPP_HMAC'
+    || proof.senderLink.userId !== proof.subject || proof.subject !== context.subject)) {
+    return false;
+  }
   if (proof.method === 'SYNTHETIC_TEST') {
     return context.environment === 'SYNTHETIC' && context.provider === 'TG';
   }

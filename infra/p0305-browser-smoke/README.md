@@ -4,11 +4,11 @@ Two independent proofs use the matching Chromium/Firefox/WebKit installation fro
 
 ## Schema profile and launch contract
 
-The current migration chain has 30 directories. This proof applies exactly the **reviewed pinned 21-migration prefix (S0)** and reports the excluded suffix:
+The current migration chain has 31 directories. This proof applies exactly the **reviewed pinned 21-migration prefix (S0)** and reports the excluded suffix:
 
 - applied: `20261120000100_technical_audit_outbox` … `20261122000700_catalog_management` (21, byte-verified against `infra/p0404-browser-smoke/SHA256SUMS`);
 - excluded and reported: `20261123000100_request_intake_foundation`, `20261124000100_form_session_foundation`, `20261125000100_request_intake_effects` (the P05 022–024 layers).
-- excluded and reported: the reviewed P07 chain from `20261201000100_p07_channel_identity` through `20261201000600_p07_acl` (025–030).
+- excluded and reported: the reviewed P07 chain from `20261201000100_p07_channel_identity` through `20261201000700_p07_request_effect_actor_guard`.
 
 The inventory validates the names and order of each supported chain and verifies the checksums of the applied prefix before touching a database. The harness applies the pinned scripts directly to enforce the S0 cap.
 

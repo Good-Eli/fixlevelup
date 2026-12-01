@@ -43,6 +43,7 @@ import { deny } from './errors.js';
 import type { EffectReceipt } from './effects.js';
 import { writeEffect } from './effects.js';
 import type { RequestRow } from './store.js';
+import { lockConsent } from './basis.js';
 
 /** Space of the command lock; the number lock has its own (`734307`). */
 export const CHANNEL_COMMAND_LOCK_SPACE = 705024;
@@ -370,26 +371,29 @@ export async function recordProof(client: PoolClient, input: {
 export async function recordChannelConsent(client: PoolClient, input: {
   readonly id: string; readonly endpointId: string; readonly documentVersionId: string; readonly evidenceRef: string;
 }): Promise<{ readonly id: string; readonly document_id: string; readonly document_version_id: string }> {
+  const documentId = await lockConsent(client);
+  if (!documentId) { return deny('CONSENT_REQUIRED'); }
   const existing = await client.query<{ id: string; document_id: string; document_version_id: string }>(
-    `SELECT id,document_id,document_version_id FROM foundation.consent_records
-      WHERE channel_endpoint_id=$1 AND purpose='REQUEST_PROCESSING' AND action='GIVEN' AND source='CHANNEL'
-        AND NOT EXISTS (SELECT FROM foundation.consent_records r WHERE r.supersedes_id=consent_records.id)`,
-  [input.endpointId]);
+    `SELECT c.id,c.document_id,c.document_version_id FROM foundation.consent_records c
+      JOIN foundation.legal_documents d ON d.id=c.document_id AND d.current_version_id=c.document_version_id
+      WHERE c.channel_endpoint_id=$1 AND c.document_version_id=$2 AND c.document_id=$3
+        AND c.purpose='REQUEST_PROCESSING' AND c.action='GIVEN' AND c.source='CHANNEL'
+        AND NOT EXISTS (SELECT FROM foundation.consent_records r WHERE r.supersedes_id=c.id)`,
+  [input.endpointId, input.documentVersionId, documentId]);
   const found = existing.rows[0];
-  if (found) {
-    // A consent for a DIFFERENT edition is not evidence for this one.
-    if (found.document_version_id !== input.documentVersionId) { return deny('CONSENT_REQUIRED'); }
-    return found;
-  }
+  if (found) { return found; }
   // The row is written from the version itself, so the legal basis and the document
   // id cannot disagree with the version the customer was shown.
   const inserted = await client.query<{ id: string; document_id: string; document_version_id: string }>(
     `INSERT INTO foundation.consent_records
         (id,session_id,channel_endpoint_id,document_id,document_version_id,purpose,action,legal_basis,source,evidence_ref)
       SELECT $1,NULL,$2,v.document_id,v.id,'REQUEST_PROCESSING','GIVEN',v.legal_basis,'CHANNEL',$3
-      FROM foundation.legal_document_versions v WHERE v.id=$4 AND v.purpose='REQUEST_PROCESSING'
+      FROM foundation.legal_document_versions v
+      JOIN foundation.legal_documents d ON d.id=v.document_id AND d.current_version_id=v.id
+      WHERE v.id=$4 AND d.id=$5 AND v.purpose='REQUEST_PROCESSING' AND v.kind='CONSENT_FORM'
+      ON CONFLICT (channel_endpoint_id,evidence_ref) WHERE channel_endpoint_id IS NOT NULL DO NOTHING
       RETURNING id,document_id,document_version_id`,
-  [input.id, input.endpointId, input.evidenceRef, input.documentVersionId]);
+  [input.id, input.endpointId, input.evidenceRef, input.documentVersionId, documentId]);
   const row = inserted.rows[0];
   if (!row) { return deny('CONSENT_REQUIRED'); }
   return row;

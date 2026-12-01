@@ -2,7 +2,7 @@ name: P01 technical CI
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -373,7 +373,7 @@ jobs:
             sh -ec '
               corepack pnpm exec vitest run p07- --maxWorkers 1 \
                 --reporter=default --reporter=json --outputFile.json=/tmp/p07-db.json
-              node infra/ci/p06-results.mjs /tmp/p07-db.json 178 --skipped 0
+              node infra/ci/p06-results.mjs /tmp/p07-db.json 180 --total 180 --skipped 0
               corepack pnpm exec vitest run apps/api/tests/p05-intake-http.test.ts \
                 --maxWorkers 1 --reporter=default --reporter=json --outputFile.json=/tmp/p07-https.json
               node infra/ci/p06-results.mjs /tmp/p07-https.json 41 --total 43 --skipped 2 \

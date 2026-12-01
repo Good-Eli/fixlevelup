@@ -27,6 +27,7 @@ import { writeAddress, writeAppliance, writeChannelPreference, writeContact } fr
 import { decide } from '../src/requests/workflow/registry.js';
 import { currentCity } from '../src/requests/intake/basis.js';
 import { RequestFailure } from '../src/requests/intake/errors.js';
+import { publishLegalDocumentVersion } from '../src/settings/legal/index.js';
 import type { P07ChannelContext, P07ChannelForm, P07ChannelProof } from '@fixlevelup/p03-contracts/p07';
 
 function ring(): KeyringConfig {
@@ -311,5 +312,31 @@ p07DatabaseIntegration('P07 channel submit sequence', () => {
               (SELECT count(*) FROM foundation.request_channel_origins o JOIN foundation.channel_endpoints e
           ON e.id=o.endpoint_id WHERE e.subject=$1)::int AS origins`, [subject]);
     expect(counts).toEqual({ requests: 0, origins: 0 });
+  });
+
+  it('creates a new request with the current consent edition after legal publication', async () => {
+    const subject = randomUUID();
+    const raw = number();
+    const oldForm = formFor();
+    await submit(subject,{ key:randomUUID(), form:oldForm, raw });
+    const published = await fixture.basis(async (client) => {
+      const { rows:[document] } = await client.query<{ row_version:number }>(
+        'SELECT row_version FROM foundation.legal_documents WHERE id=$1',[fixture.consentDocumentId]);
+      if (!document) { throw new Error('Missing fixture consent document'); }
+      return await publishLegalDocumentVersion(client,{
+        documentId:fixture.consentDocumentId, expectedVersion:document.row_version, reviewedBy:fixture.staffId,
+        title:'Synthetic revised consent', body:'Synthetic revised processing consent.',
+        legalBasis:'Synthetic revised basis', sourceRef:'synthetic:p07-consent-edition',
+      });
+    });
+    const revised = { ...oldForm, consent:{ documentVersionId:published.versionId, evidenceRef:randomUUID() } };
+    expect(await refusalOf(() => submit(subject,{ key:randomUUID(), raw,
+      form:{ ...revised, consent:{ ...revised.consent, evidenceRef:oldForm.consent.evidenceRef } } }))).toBe('CONSENT_REQUIRED');
+    const { receipt } = await submit(subject,{ key:randomUUID(), form:revised, raw });
+    const { rows } = await fixture.migrator.query<{ document_version_id:string }>(`SELECT c.document_version_id
+      FROM foundation.request_channel_origins o JOIN foundation.consent_records c ON c.id=o.consent_id
+      WHERE o.request_id=$1`,[receipt.requestId]);
+    expect(rows).toEqual([{ document_version_id:published.versionId }]);
+    expect(await refusalOf(() => submit(subject,{ key:randomUUID(), form:oldForm, raw }))).toBe('CONSENT_REQUIRED');
   });
 });

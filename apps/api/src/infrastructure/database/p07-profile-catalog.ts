@@ -24,7 +24,7 @@ import { P05_CHAIN_FUNCTIONS, P05_CHAIN_TABLES, S3_CODES } from './p05-profile-c
 
 type CatalogClient = Pick<Client, 'query'>;
 
-export const P07_HEAD = '20261201000600_p07_acl';
+export const P07_HEAD = '20261201000700_p07_request_effect_actor_guard';
 
 /** Tables created by migrations 025–030. */
 export const P07_TABLES = Object.freeze([
@@ -101,6 +101,7 @@ export const P07_MIGRATIONS = Object.freeze([
   '20261201000400_p07_actor_channel',
   '20261201000500_p07_channel_sources',
   '20261201000600_p07_acl',
+  P07_HEAD,
 ]);
 
 /**
@@ -110,8 +111,8 @@ export const P07_MIGRATIONS = Object.freeze([
  */
 export const P07_EXPECTED_MIGRATION_COUNT = 24 + P07_MIGRATIONS.length;
 
-/** SHA-256 of the reviewed 001–030 name:checksum entries, sorted by name and joined by LF. */
-export const P07_HISTORY_MANIFEST_DIGEST = '5716caee289ac60dc31e07119d09ddfe88cf8050bbb94e008fcf0de6e1611d35';
+/** SHA-256 of the reviewed migration name:checksum entries, sorted by name and joined by LF. */
+export const P07_HISTORY_MANIFEST_DIGEST = 'e6b71a700e6e64f63c90e301708b84b7b12b93f8c7123f073f6126e4eca4479b';
 
 const P07_SQL = `WITH tables AS (
     SELECT * FROM pg_class WHERE relnamespace='foundation'::regnamespace AND relname=ANY($1::text[])
@@ -500,13 +501,13 @@ const P07_ENFORCEMENT_SQL = `WITH tables AS (
       ORDER BY section COLLATE "C",name COLLATE "C",value::text COLLATE "C")::text FROM facts),'UTF8')),'hex') AS enforcement`;
 
 /**
- * Pins measured on a clean PostgreSQL 18.7 chain 001…030 (`P07_HEAD`), on a
+ * Pins measured on a clean PostgreSQL 18.7 chain through `P07_HEAD`, on a
  * disposable database with the reviewed database ACL (PUBLIC revoked, CONNECT
  * granted to the two roles). An empty pin is a refusal, not a pass.
  */
 const P07_PINS = Object.freeze({
-  metadata: '7e2ae26218e5022f4b58f0c4f8e2490f6a1f851d1bfa31c1a75f04eca04933c9',
-  enforcement: 'ba5da169b8498f23db78417c0edd31bbb45d907788edf4e9b6cb9b1ff0fa01a4',
+  metadata: '4a30cede603c4e4b2df3b1636da063d23b2e731dc598c4fb02e3edef2eeaad16',
+  enforcement: 'd85fa9b3bed99944ffc9a4873202d331153e98ecc366ff932a54ce82a7990d18',
 });
 
 export const P07_PHYSICAL_CONTRACT_DIGEST = createHash('sha256')

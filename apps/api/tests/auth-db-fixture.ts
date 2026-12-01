@@ -41,6 +41,7 @@ const expectedP07Steps = [
   '20261201000400_p07_actor_channel',
   '20261201000500_p07_channel_sources',
   '20261201000600_p07_acl',
+  '20261201000700_p07_request_effect_actor_guard',
 ];
 function discoverAllMigrations(): readonly string[] {
   return readdirSync(migrationRoot, { withFileTypes: true })

@@ -87,6 +87,17 @@ describe('P07 proof binding', () => {
     expect(proofMethodAdmitted(context, decoded)).toBe(true);
   });
 
+  it('requires MAX Mini App evidence to name the same account as the proof', () => {
+    const max: P07ChannelContext = { ...context, provider:'MAX', environment:'LIVE' };
+    const senderLink = { kind:'MAX_MINIAPP_HMAC', hmacVerified:true, userId:max.subject } as const;
+    const input = proof({ provider:'MAX', method:'MAX_MINIAPP_CONTACT', senderLink });
+    const decoded = decodeP07ChannelProof(input);
+    expect(proofMethodAdmitted(max, decoded)).toBe(true);
+    const differentAccount = { ...senderLink, userId:'700000002' };
+    expect(decodeError(() => decodeP07ChannelProof({ ...input, senderLink:differentAccount })).code).toBe('BAD_VALUE');
+    expect(proofMethodAdmitted(max, { ...decoded, senderLink:differentAccount })).toBe(false);
+  });
+
   it('refuses a reserved VK method and a mismatched sender link', () => {
     expect(decodeError(() => decodeP07ChannelProof(proof({ method: 'VK_MINIAPP_CONTACT' }))).code).toBe('BAD_VALUE');
     expect(decodeError(() => decodeP07ChannelProof(proof({

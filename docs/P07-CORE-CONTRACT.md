@@ -1255,6 +1255,7 @@ OR EXISTS (
 | 028 | `request_events`: колонка `actor_channel_endpoint_id`, `actor_type` + `C`, `exactly_one`, новая формула `principal` в `request_effect_guard`, третья форма `CreateRepair` | Исторические строки F/STAFF проходят прежние ветви без изменений |
 | 029 | `REQUEST_SOURCE` entries `CHANNEL_TG`, `CHANNEL_VK`, `CHANNEL_MAX`: системные записи справочника без проверяющего (§9.6, D70). Идемпотентно | Новые версии справочника; существующие записи не меняются |
 | 030 | Индексы и ACL для новых таблиц | — |
+| 030a | [Уточнение `request_effect_guard`](../prisma/migrations/20261201000700_p07_request_effect_actor_guard/migration.sql). Ветки ожидания привязки доступны F/STAFF, актор C проходит отдельную проверку `REPAIR / MESSENGER / NEW` | Миграция 028 сохранена. Профиль P07 включает исправление |
 | 031 | Календарная арифметика, `identity_continuations`, `number_reissue_events` и дополнительное основание в guard для изолированной истории Б3 (P07-02a) | Прежний путь по открытому периоду и ветви F/S сохраняются |
 | 032 | `channel_link_confirmations`, `identity_number_changes` (P07-02b) | Только новые таблицы |
 | 033 | `channel_link_challenges`, `channel_link_completions` (P07-03) | Только новые таблицы |

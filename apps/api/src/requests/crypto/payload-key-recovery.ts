@@ -33,7 +33,7 @@ const WRAP_BYTES = 60;
 const KEK_BYTES = 32;
 const SHA256_HEX_LENGTH = 64;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const PAYLOAD_KINDS: ReadonlySet<string> = new Set(['CONTACT', 'ADDRESS', 'DETAILS']);
+const PAYLOAD_KINDS: ReadonlySet<string> = new Set(['CONTACT', 'ADDRESS', 'DETAILS', 'IDENTITY_PHONE']);
 
 type BackupRecord = readonly [
   cellId: string, requestId: string, kind: PayloadKeySlotRef['kind'], revision: number,

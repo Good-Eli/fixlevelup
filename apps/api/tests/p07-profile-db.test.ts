@@ -40,7 +40,7 @@ p07DatabaseIntegration('P07 physical profile', () => {
     // The history question belongs to the migrator connection: the runtime has no
     // privilege on `_prisma_migrations`, and that refusal is part of the contract.
     expect(await p07HistoryHeadMatches(fixture.migrator)).toBe(true);
-    expect(P07_HEAD).toBe('20261201000600_p07_acl');
+    expect(P07_HEAD).toBe('20261201000700_p07_request_effect_actor_guard');
     // The expected count is derived from the chain list, not written twice.
     expect(P07_EXPECTED_MIGRATION_COUNT).toBe(24 + P07_MIGRATIONS.length);
     // The physical question is answered on the runtime connection.
@@ -125,9 +125,7 @@ p07DatabaseIntegration('P07 physical profile', () => {
 
   it('keeps the pins equal to a fresh measurement, not to a stale constant', async () => {
     const measured = await asRuntime((client) => readP07Metadata(client));
-    expect(measured.compatible).toBe(true);
-    expect(measured.metadata).toBe(P07_PROFILE_PINS.metadata);
-    expect(measured.enforcement).toBe(P07_PROFILE_PINS.enforcement);
+    expect(measured).toEqual({ compatible: true, ...P07_PROFILE_PINS });
     expect(P07_PROFILE_PINS.metadata).toMatch(/^[0-9a-f]{64}$/);
     expect(P07_PROFILE_PINS.enforcement).toMatch(/^[0-9a-f]{64}$/);
   });
@@ -169,12 +167,14 @@ END $$`);
     expect(await asRuntime((client) => probeP07Catalog(client))).toBe(true);
   });
 
-  it('refuses a schema that is one migration short', async () => {
-    // A chain that stops at 029 has the P07 tables but is not the reviewed head.
+  it('admits the previous P07 schema only after the actor guard upgrade', async () => {
     const capped = await startP07Database({ stopBefore: P07_HEAD });
     try {
       expect(await p07HistoryHeadMatches(capped.migrator)).toBe(false);
       expect(await capped.asRuntime((client) => probeP07Catalog(client))).toBe(false);
+      expect(await capped.continueChain()).toEqual([P07_HEAD]);
+      expect(await p07HistoryHeadMatches(capped.migrator)).toBe(true);
+      expect(await capped.asRuntime((client) => probeP07Catalog(client))).toBe(true);
     } finally { await capped.close(); }
   });
 

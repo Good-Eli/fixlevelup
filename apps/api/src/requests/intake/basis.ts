@@ -193,8 +193,17 @@ export async function manualBasisOf(client: PoolClient, row: { readonly id: stri
  * The same predicate the registry uses, asked again on the same connection: a channel
  * request is live exactly as long as its evidence is, so there is no separate expiry to
  * compare against a clock.
+ *
+ * The flag is a parameter rather than a hard-coded `true` so the "the profile decides
+ * whether the channel branch exists" invariant holds in every reader. Callers reach this
+ * function only after `resolveStaffBasis` has already confirmed a channel origin exists,
+ * so the value is always true in practice — but a literal would let a future caller emit
+ * the channel branch against an S3 schema, which is the one failure this whole flag
+ * exists to prevent.
  */
-export async function channelBasisLive(client: PoolClient, requestId: string): Promise<boolean> {
+export async function channelBasisLive(client: PoolClient, requestId: string,
+  hasChannelRequests: boolean): Promise<boolean> {
+  if (!hasChannelRequests) { return false; }
   const { rows: [row] } = await client.query<{ live: boolean }>(
     `SELECT ${requestBasisSql(false, true)} AS live FROM foundation.requests AS request
       LEFT JOIN foundation.request_session_submits AS submit ON submit.request_id = request.id
@@ -234,7 +243,7 @@ export async function resolveStaffBasis(client: PoolClient, row: { readonly id: 
     if (origin) {
       // The registry predicate rechecks consent and its evidence. Stale evidence
       // yields a restricted projection for a request with a reviewed origin.
-      const live = async () => await channelBasisLive(client, row.id);
+      const live = async () => await channelBasisLive(client, row.id, hasChannelRequests);
       const allowed = await live();
       return { historical: allowed, current: allowed, expiresAtMs: null, historicalLive: live, recheck: live };
     }

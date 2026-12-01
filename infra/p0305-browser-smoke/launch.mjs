@@ -65,6 +65,7 @@ export const EXCLUDED_P07_MIGRATIONS = Object.freeze([
   '20261201000400_p07_actor_channel',
   '20261201000500_p07_channel_sources',
   '20261201000600_p07_acl',
+  '20261201000700_p07_request_effect_actor_guard',
 ]);
 const P05_CHAIN_LENGTH = PINNED_COUNT + EXCLUDED_P05_MIGRATIONS.length;
 const P07_CHAIN_LENGTH = P05_CHAIN_LENGTH + EXCLUDED_P07_MIGRATIONS.length;

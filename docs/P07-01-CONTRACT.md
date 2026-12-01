@@ -14,7 +14,7 @@
 
 | Область | Содержание | Источник |
 |---|---|---|
-| Схема БД | Миграции 025–030, включая системные метки источников в 029 и отдельный физический профиль P07 | [Ядро §12](P07-CORE-CONTRACT.md#12-порядок-миграций) |
+| Схема БД | Миграции 025–030 и уточнение guard 030a. Системные метки источников в 029, отдельный физический профиль P07 | [Ядро §12](P07-CORE-CONTRACT.md#12-порядок-миграций) |
 | Workflow | Строка `CreateRepair` для актора `C`, без версионирования (D5) | ядро §5.1, D5 |
 | Создание заявки | Одна транзакция: доказательство → идентичность → согласие → заявка → эффекты | спека §17–19 |
 | Идемпотентность | Ключ в пространстве `C:<endpoint_id>`, повтор, конфликт содержимого | ядро §7 |
@@ -202,7 +202,7 @@ export interface P07HistoryPage {
 | 8 | Разрешить идентичность | §5 этого документа | `IDENTITY_CONFLICT` |
 | 9 | Разрешить привязку endpoint→идентичность | §5 | `IDENTITY_CONFLICT` |
 | 10 | Зафиксировать доказательство | `INSERT INTO foundation.channel_proofs(id,connection_id,endpoint_id,method,sender_link_kind,number_digest,payload_sha256,issued_at,received_at,valid_until,state) VALUES (…,'FRESH') ON CONFLICT (connection_id,endpoint_id,payload_sha256) DO NOTHING`, затем `SELECT … WHERE connection_id=$1 AND endpoint_id=$2 AND payload_sha256=$3`. `sender_link_kind` берётся из `senderLink.kind`. Даты приёма берутся из доверенного вердикта | `CHANNEL_PROOF_REQUIRED` |
-| 11 | Зафиксировать согласие | `lockConsent(client)` ([basis.ts:40](../apps/api/src/requests/intake/basis.ts#L40)), затем `INSERT INTO foundation.consent_records(…, session_id=NULL, channel_endpoint_id=$endpoint, source='CHANNEL', action='GIVEN') ON CONFLICT (channel_endpoint_id, evidence_ref) WHERE channel_endpoint_id IS NOT NULL DO NOTHING`, затем перечитать строку | `CONSENT_REQUIRED` |
+| 11 | Зафиксировать согласие | `lockConsent(client)` ([basis.ts:40](../apps/api/src/requests/intake/basis.ts#L40)), затем найти неотозванное `GIVEN` этого endpoint для переданной текущей редакции. Если его нет, записать `CHANNEL / GIVEN` для текущей редакции с `ON CONFLICT (channel_endpoint_id, evidence_ref) WHERE channel_endpoint_id IS NOT NULL DO NOTHING RETURNING id` | `CONSENT_REQUIRED` |
 | 12 | Город | `currentCity(client)` ([basis.ts:18](../apps/api/src/requests/intake/basis.ts#L18)) — город только серверный, в DTO его нет | `NOT_READY` |
 | 13 | Источник | По доверенному провайдеру выбрать код `CHANNEL_TG`/`CHANNEL_VK`/`CHANNEL_MAX`, найти ID по `REQUEST_SOURCE + COMPANY + code` и проверить версию через [activeReference](../apps/api/src/requests/intake/basis.ts#L71). Метки создаёт миграция 029, фактические ID берутся из БД | `CONFLICT` (внутренняя причина `SOURCE_NOT_PROVISIONED`) |
 | 14 | Версия workflow | `this.rules(client, this.config.channelPolicyId)` ([service.ts:197](../apps/api/src/requests/intake/service.ts#L197)); `decide({workflowVersion, command:'CreateRepair', actor:'C', status:null, type:null, branch:'MESSENGER'})` | `REQUEST_RULES_UNAVAILABLE`, `CONFLICT` |
@@ -225,7 +225,7 @@ export interface P07HistoryPage {
 
 **Про `ON CONFLICT`.** Уникальность канального согласия задана **частичным** индексом `consent_records_channel_evidence_key … WHERE channel_endpoint_id IS NOT NULL` ([ядро §3.1](P07-CORE-CONTRACT.md#31-одна-таблица-два-вида-привязки)). PostgreSQL требует, чтобы цель конфликта повторяла предикат индекса; без `WHERE` запрос падает с `42P10: there is no unique or exclusion constraint matching the ON CONFLICT specification`. Это не деталь оформления: без предиката срез 01b не запускается.
 
-**Про повтор внутри шага 11.** `DO NOTHING` применяется только к повтору того же доказательства с тем же `evidence_ref`. Перечитать строку обязательно: `DO NOTHING` не возвращает строку, а шаги 12–15 требуют `consent.id` для `request_channel_origins.consent_id`. Если после вставки строка не найдена — `NOT_READY`, а не продолжение с пустым идентификатором.
+**Про повтор внутри шага 11.** Под блокировкой документа сервер проверяет, что `documentVersionId` указывает на текущую редакцию. Если у endpoint есть неотозванное согласие на эту редакцию, сервер использует его `id`. Иначе записывает новый акт. Историческое согласие остаётся в БД для существующей заявки и не разрешает новую отправку. Если `ON CONFLICT DO NOTHING` не вернул строку, сервер отказывает с `CONSENT_REQUIRED`.
 
 Шаги 21–24 в этом порядке не случайны: `request_call_policies.event_id` и `request_channel_origins.proof_id` ссылаются на уже вставленные строки, а третья форма guard ([migration.sql:453](../prisma/migrations/20261125000100_request_intake_effects/migration.sql#L453)) проверяется отложенно, поэтому порядок внутри транзакции свободен, но состав — нет.
 
