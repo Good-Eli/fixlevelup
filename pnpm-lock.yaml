@@ -173,6 +173,7 @@ settings:
 
 overrides:
   '@rolldown/binding-wasm32-wasi:optional': '-'
+  cross-spawn: 7.1.2
   '@prisma/config@7.10.1>effect': 3.22.1
 
 importers:
