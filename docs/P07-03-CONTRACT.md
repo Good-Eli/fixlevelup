@@ -24,8 +24,8 @@
 
 | Срез | Результат | Файлы | Зависимости | Критерий готовности |
 |---|---|---|---|---|
-| **03a** | `CompleteChannelLink` исполним для `F+CLAIMANT`: challenge из исходной F, кандидат от подтверждённого endpoint, подтверждение в исходной форме, атомарное потребление и grant, ровно один переход в `MANAGER_REVIEW` | `apps/api/src/requests/channel-link/` (новый модуль), `apps/api/src/requests/{intake,workflow}`, `prisma/migrations/033_p07_channel_link/`, `apps/api/tests/p07-channel-link-*.test.ts` | 02, P05 | Пересланный deep link, чужой F, истёкший и потреблённый токен не дают доступа; повтор не расширяет права; вторая попытка перехода отвергается |
-| **03b** | Самозвонок по коду (А1.2) и телефонная заявка (А3): изолированная очередь недооформленных обращений, одноразовый код с TTL и лимитами, отметка «Не подтверждён клиентом», конвертация только из `READY` | `apps/api/src/{requests,files}`, `prisma/migrations/034_p07_intake_call_codes/`, `apps/api/tests/p07-call-code-*.test.ts`, `apps/api/tests/p07-phone-intake-*.test.ts` | 03a, P05 | Код расходуется один раз; номер отсутствует в записи до внесения менеджером; очередь видна только уполномоченным менеджерам; переносит только `READY`; служебный номер не создаёт клиентского доступа |
+| **03a** | `CompleteChannelLink` исполним для `F+CLAIMANT`: challenge из исходной F, кандидат от подтверждённого endpoint, подтверждение в исходной форме, атомарное потребление и grant, ровно один переход в `MANAGER_REVIEW` | `apps/api/src/requests/channel-link/` (новый модуль), `apps/api/src/requests/{intake,workflow}`, `prisma/migrations/034_p07_channel_link/`, `apps/api/tests/p07-channel-link-*.test.ts` | 02, P05 | Пересланный deep link, чужой F, истёкший и потреблённый токен не дают доступа; повтор не расширяет права; вторая попытка перехода отвергается |
+| **03b** | Самозвонок по коду (А1.2) и телефонная заявка (А3): изолированная очередь недооформленных обращений, одноразовый код с TTL и лимитами, отметка «Не подтверждён клиентом», конвертация только из `READY` | `apps/api/src/{requests,files}`, `prisma/migrations/035_p07_intake_call_codes/`, `apps/api/tests/p07-call-code-*.test.ts`, `apps/api/tests/p07-phone-intake-*.test.ts` | 03a, P05 | Код расходуется один раз; номер отсутствует в записи до внесения менеджером; очередь видна только уполномоченным менеджерам; переносит только `READY`; служебный номер не создаёт клиентского доступа |
 
 **03a не включает:** initial intake из бота (P07-01b), групповое чтение (P07-04), доставку уведомлений (P07-05), интерфейсы QR (P07-06).
 **03b не включает:** обратный звонок А1.1 (P07-05), доказательное восстановление утраченной F-сессии, реальные адаптеры.
@@ -266,10 +266,10 @@ CREATE UNIQUE INDEX request_contact_attestations_callback_key
 
 ## 5. DDL
 
-Полный SQL срезов 03: 033 (03a) и 034 (03b), продолжают 031–032 [контракта 02](P07-02-CONTRACT.md#6-ddl).
+Полный SQL срезов 03: 034 (03a) и 035 (03b), продолжают 032–033 [контракта 02](P07-02-CONTRACT.md#6-ddl).
 
 ```sql
--- 033 · 03a: challenge привязки поданной заявки.
+-- 034 · 03a: challenge привязки поданной заявки.
 BEGIN;
 SET LOCAL search_path = pg_catalog;
 CREATE TABLE foundation.channel_link_challenges (
@@ -330,7 +330,7 @@ COMMIT;
 ```
 
 ```sql
--- 034 · 03b: недооформленное обращение, код и отметка контакта.
+-- 035 · 03b: недооформленное обращение, код и отметка контакта.
 BEGIN;
 SET LOCAL search_path = pg_catalog;
 CREATE TABLE foundation.intake_preliminary_requests (
@@ -633,9 +633,9 @@ corepack pnpm exec vitest run apps/api/tests/form-session-http.test.ts apps/api/
 
 | № | Наблюдение | Что предлагается |
 |---|---|---|
-| Р1 | Ядро §4.4 перечисляет для `C` только `CreateRepair`; класс `F+CLAIMANT` и команда `CompleteChannelLink` в ядре не описаны, а в коде объявлены лишь как поздние ([registry.ts:382-385](../apps/api/src/requests/workflow/registry.ts#L382)). Таблицы challenge и правил его потребления в ядре нет | Ввести `channel_link_challenges` и `channel_link_completions` (033) и описать класс `F+CLAIMANT` в §3; ядру это не противоречит, но ядро эту ветвь не покрывает |
+| Р1 | Ядро §4.4 перечисляет для `C` только `CreateRepair`; класс `F+CLAIMANT` и команда `CompleteChannelLink` в ядре не описаны, а в коде объявлены лишь как поздние ([registry.ts:382-385](../apps/api/src/requests/workflow/registry.ts#L382)). Таблицы challenge и правил его потребления в ядре нет | Ввести `channel_link_challenges` и `channel_link_completions` (034) и описать класс `F+CLAIMANT` в §3; ядру это не противоречит, но ядро эту ветвь не покрывает |
 | Р2 | Ядро §11 не содержит кода для истёкшего или потреблённого challenge | Использовать `NOT_FOUND` (404) без раскрытия существования заявки; словарь не расширять |
-| Р3 | В P05 нет носителя отметки «Не подтверждён клиентом»: `request_contact_revisions` знает только `mode` (`PHONE`/`MESSENGER`) ([migration.sql:169-185](../prisma/migrations/20261123000100_request_intake_foundation/migration.sql#L169)) | Ввести `request_contact_attestations` (034) как отдельную append-only сущность вместо изменения контактных ревизий |
+| Р3 | В P05 нет носителя отметки «Не подтверждён клиентом»: `request_contact_revisions` знает только `mode` (`PHONE`/`MESSENGER`) ([migration.sql:169-185](../prisma/migrations/20261123000100_request_intake_foundation/migration.sql#L169)) | Ввести `request_contact_attestations` (035) как отдельную append-only сущность вместо изменения контактных ревизий |
 | Р4 | `request_staff_evidence.purpose` закрыт четырьмя значениями ([migration.sql:96](../prisma/migrations/20261125000100_request_intake_effects/migration.sql#L96)); отдельного основания для телефонного приёма по коду нет | Использовать действующий `MANUAL_INTAKE`; при требовании раздельного основания — отдельное решение владельца, а не молчаливое расширение CHECK |
 | Р5 | `request_files` требует F-сессию владельца ([migration.sql:262](../prisma/migrations/20261125000100_request_intake_effects/migration.sql#L262)), поэтому вложения недооформленного обращения без F перенести нельзя | Ограничить перенос контекстом записи и вынести расширение владельца в открытые вопросы (§11) |
 

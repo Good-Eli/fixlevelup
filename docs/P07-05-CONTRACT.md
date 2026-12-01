@@ -27,8 +27,8 @@
 
 | Срез | Результат | Файлы | Зависимости | Критерий готовности |
 |---|---|---|---|---|
-| **05a** | Основной маршрут, резерв, неоднозначный исход, видимость недоставки менеджеру | `apps/api/src/infrastructure/outbox/`, `apps/api/src/worker.module.ts`, `apps/api/src/notifications/` (новый модуль), `prisma/migrations/037_p07_notifications/` | 01; полная матрица — после 02/03 | Один intent на событие и цель; одна допустимая резервная попытка; отзыв права между попытками проверяется; `UNKNOWN` не повторяется автоматически |
-| **05b** | Переписка CLIENT/INTERNAL, создание задач менеджеру, обратный звонок | `apps/api/src/requests/{intake,card}`, `prisma/migrations/038_p07_messages_callback/` | 05a, 04 для групп | Задачи создаются атомарно и доступны серверной проекции с проверкой прав. Внутренние комментарии клиенту не видны, повтор P05 совместим. Интерфейс очереди относится к 06 |
+| **05a** | Основной маршрут, резерв, неоднозначный исход, видимость недоставки менеджеру | `apps/api/src/infrastructure/outbox/`, `apps/api/src/worker.module.ts`, `apps/api/src/notifications/` (новый модуль), `prisma/migrations/038_p07_notifications/` | 01; полная матрица — после 02/03 | Один intent на событие и цель; одна допустимая резервная попытка; отзыв права между попытками проверяется; `UNKNOWN` не повторяется автоматически |
+| **05b** | Переписка CLIENT/INTERNAL, создание задач менеджеру, обратный звонок | `apps/api/src/requests/{intake,card}`, `prisma/migrations/039_p07_messages_callback/` | 05a, 04 для групп | Задачи создаются атомарно и доступны серверной проекции с проверкой прав. Внутренние комментарии клиенту не видны, повтор P05 совместим. Интерфейс очереди относится к 06 |
 
 **Текущее состояние кода, важное для планирования.**
 
@@ -287,7 +287,7 @@ GRANT SELECT, INSERT ON foundation.request_message_tasks TO fixlevelup_runtime;
 ## 6. DDL
 
 ```sql
--- 037_p07_notifications
+-- 038_p07_notifications
 
 CREATE TABLE foundation.request_notification_routes (
     request_id            uuid PRIMARY KEY REFERENCES foundation.requests(id) ON DELETE RESTRICT,
@@ -364,7 +364,7 @@ CREATE INDEX notification_attempts_undelivered_idx
 
 
 ```sql
--- 038_p07_messages_callback
+-- 039_p07_messages_callback
 
 CREATE TABLE foundation.request_messages (
     id                 uuid PRIMARY KEY,
@@ -443,7 +443,7 @@ CREATE UNIQUE INDEX callback_requests_open_request_inquiry_key
 CREATE INDEX callback_requests_rate_idx
     ON foundation.callback_requests(identity_id, created_at DESC);
 
--- 038 · D64: связь «сообщение ↔ задача». Многие-ко-многим по необходимости.
+-- 039 · D64: связь «сообщение ↔ задача». Многие-ко-многим по необходимости.
 -- Создаётся после request_messages и callback_requests в той же миграции.
 CREATE TABLE foundation.request_message_tasks (
     id                  uuid PRIMARY KEY,

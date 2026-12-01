@@ -14,7 +14,7 @@
 
 | Область | Содержание | Источник |
 |---|---|---|
-| Схема БД | Миграции 025–030 и уточнение guard 030a. Системные метки источников в 029, отдельный физический профиль P07 | [Ядро §12](P07-CORE-CONTRACT.md#12-порядок-миграций) |
+| Схема БД | Миграции 025–031, включая уточнение guard в 031. Системные метки источников в 029, отдельный физический профиль P07 | [Ядро §12](P07-CORE-CONTRACT.md#12-порядок-миграций) |
 | Workflow | Строка `CreateRepair` для актора `C`, без версионирования (D5) | ядро §5.1, D5 |
 | Создание заявки | Одна транзакция: доказательство → идентичность → согласие → заявка → эффекты | спека §17–19 |
 | Идемпотентность | Ключ в пространстве `C:<endpoint_id>`, повтор, конфликт содержимого | ядро §7 |
@@ -42,7 +42,7 @@
 
 | Срез | Результат | Файлы | Зависимости | Критерий готовности |
 |---|---|---|---|---|
-| **01a** | Схема, строка workflow для `C`, словарь статусов, DTO-типы, провижининг меток источника `CHANNEL_TG`/`CHANNEL_VK`/`CHANNEL_MAX` | `prisma/migrations/…` (025–030), `apps/api/src/requests/workflow/registry.ts`, `apps/api/src/requests/history/status.ts`, `packages/p03-contracts/src/p07.ts` + подпуть `./p07` в `packages/p03-contracts/package.json`, `apps/api/src/requests/intake/errors.ts`, `apps/api/src/requests/crypto/payload-cipher.ts`, `apps/api/src/requests/crypto/payload-key-directory.ts` | P03, P05/P06 | БД допускает только допустимое сочетание доказательств; чистая установка и upgrade со снимка P05/P06 дают одинаковые инварианты; `p07-workflow-compat` подтверждает, что строка `C` не выбирается для F/S |
+| **01a** | Схема, строка workflow для `C`, словарь статусов, DTO-типы, провижининг меток источника `CHANNEL_TG`/`CHANNEL_VK`/`CHANNEL_MAX` | `prisma/migrations/…` (025–031), `apps/api/src/requests/workflow/registry.ts`, `apps/api/src/requests/history/status.ts`, `packages/p03-contracts/src/p07.ts` + подпуть `./p07` в `packages/p03-contracts/package.json`, `apps/api/src/requests/intake/errors.ts`, `apps/api/src/requests/crypto/payload-cipher.ts`, `apps/api/src/requests/crypto/payload-key-directory.ts` | P03, P05/P06 | БД допускает только допустимое сочетание доказательств; чистая установка и upgrade со снимка P05/P06 дают одинаковые инварианты; `p07-workflow-compat` подтверждает, что строка `C` не выбирается для F/S |
 | **01b** | `submitChannel()` и `readChannelHistory()` в одном application service, синтетический порт доказательства | `apps/api/src/requests/intake/service.ts`, `apps/api/src/requests/intake/channel.ts` (новый), `apps/api/src/requests/intake/effects.ts`, `apps/api/src/requests/intake/store.ts`, `apps/api/src/requests/history/store.ts` (новый), `apps/api/tests/p05-composition.ts` | 01a | Повтор даёт одну заявку; сбой откатывает все эффекты; чужой или отозванный endpoint не видит ничего и получает `404` |
 | **01c** | Заявка `C` видна сотруднику: реестр, поиск, карточка, дашборд, `StartReview` | `apps/api/src/requests/registry/store.ts`, `apps/api/src/requests/registry/basis.ts` (новый), `apps/api/src/requests/search/index.ts`, `apps/api/src/requests/card/store.ts`, `apps/api/src/requests/dashboard/store.ts`, `apps/api/src/requests/intake/service.ts` | 01b | Один snapshot: реестр, поиск, счётчик; `StartReview` из `NEW` в `MANAGER_REVIEW` в разрешённом городе; F/S проходят регрессии |
 
@@ -346,7 +346,7 @@ period = SELECT id, identity_id FROM foundation.phone_identity_numbers
 
 **Почему случай 3 отделён.** Единственная ситуация, где подтверждение номера не равно прежнему владельцу, — перевыдача номера оператором связи. Здесь контроль над номером перешёл к другому человеку, и прежняя история ему не принадлежит.
 
-**Источник факта перевыдачи — сама таблица периодов владения (D57).** Прежняя редакция читала `number_reissue_events`, которая создаётся только миграцией 031 (P07-02a), да ещё и по колонкам, которых в её схеме нет (`digest_key_id`, `effective_at`). Первый срез на своей схеме такую проверку выполнить не мог.
+**Источник факта перевыдачи — сама таблица периодов владения (D57).** Прежняя редакция читала `number_reissue_events`, которая создаётся только миграцией 032 (P07-02a), да ещё и по колонкам, которых в её схеме нет (`digest_key_id`, `effective_at`). Первый срез на своей схеме такую проверку выполнить не мог.
 
 Факт перевыдачи уже выражен в `phone_identity_numbers`: когда номер уходит к другому абоненту, прежний период закрывается с `ended_reason='REISSUED'` ([ядро §1.2](P07-CORE-CONTRACT.md#12-таблицы), инвариант Б4). Этого достаточно, и таблица доступна с миграции 025.
 

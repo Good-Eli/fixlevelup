@@ -40,7 +40,7 @@
 | Видимость P06 | [§9](P07-CORE-CONTRACT.md#9-видимость-заявки-в-p06) | реестр, карточка, поиск, дашборд |
 | Активность | [§10](P07-CORE-CONTRACT.md#10-активность) | настройка срока в CRM |
 | Коды отказа | [§11](P07-CORE-CONTRACT.md#11-коды-отказа) | §7 этого документа |
-| Миграции | [§12](P07-CORE-CONTRACT.md#12-порядок-миграций) | миграции 039–041 (§5) |
+| Миграции | [§12](P07-CORE-CONTRACT.md#12-порядок-миграций) | миграции 040–042 (§5) |
 
 Слои A–E (A — административное предложение, B — фактическое подключение, C-tech — технические проверки, C-live — фактическая live-приёмка, D — операционная допустимость назначения, E — право коммуникации) определены в [API §11.7](API.md#117-управление-способами-подтверждения) и [DB §3.6](DATABASE.md#36-каталог-способов-подтверждения-ae). Ядро их не определяет; §4 этого документа их использует, но не переопределяет.
 
@@ -185,14 +185,14 @@ export interface ClientRequestView {
 
 ## 5. DDL
 
-Миграции добавочные: **039** — D-аттестация (`channel_capability_evidence`), **040** — запуски и результаты проверок и live-приёмки (порядок внутри: `channel_check_runs` → `channel_readiness_checks` → `channel_live_acceptance_runs` → `channel_live_acceptances`), **041** — append-only триггеры и ACL. Имена и стиль согласованы с ядром §1–§3 и с действующими миграциями.
+Миграции добавочные: **040** — D-аттестация (`channel_capability_evidence`), **041** — запуски и результаты проверок и live-приёмки (порядок внутри: `channel_check_runs` → `channel_readiness_checks` → `channel_live_acceptance_runs` → `channel_live_acceptances`), **042** — append-only триггеры и ACL. Имена и стиль согласованы с ядром §1–§3 и с действующими миграциями.
 
 ### 5.1. `channel_check_runs` (состав)
 
-Таблица запусков создаётся в 040 первой, потому что на неё ссылается результат проверки. Строка запуска не является результатом: `PASS` появляется только в `channel_readiness_checks`.
+Таблица запусков создаётся в 041 первой, потому что на неё ссылается результат проверки. Строка запуска не является результатом: `PASS` появляется только в `channel_readiness_checks`.
 
 ```sql
--- 040: запуск проверки. Не результат: PASS живёт только в channel_readiness_checks.
+-- 041: запуск проверки. Не результат: PASS живёт только в channel_readiness_checks.
 CREATE TABLE foundation.channel_check_runs (
     id                     uuid PRIMARY KEY,
     connection_id          uuid NOT NULL,
@@ -226,7 +226,7 @@ CREATE INDEX channel_check_runs_due_idx
 ### 5.2. `channel_readiness_checks`
 
 ```sql
--- 040: результат проверки. Append-only, current-version guarded.
+-- 041: результат проверки. Append-only, current-version guarded.
 CREATE TABLE foundation.channel_readiness_checks (
     id                     uuid PRIMARY KEY,
     run_id                 uuid NOT NULL,
@@ -268,7 +268,7 @@ CREATE UNIQUE INDEX channel_readiness_version_key
 ```
 
 ```sql
--- 039: D-аттестация операционной допустимости
+-- 040: D-аттестация операционной допустимости
 CREATE TABLE foundation.channel_capability_evidence (
     id                uuid PRIMARY KEY,
     connection_id     uuid NOT NULL,
@@ -317,10 +317,10 @@ CREATE UNIQUE INDEX channel_capability_supersedes_key
 
 ### 5.3. Live-приёмка, append-only и ACL
 
-`channel_live_acceptance_runs` и `channel_live_acceptances` создаются в той же миграции 040 после D-таблицы. Полный DDL — ниже; инварианты в прозе прежней редакции заменены ограничениями, которые можно применить.
+`channel_live_acceptance_runs` и `channel_live_acceptances` создаются в той же миграции 041 после D-таблицы. Полный DDL — ниже; инварианты в прозе прежней редакции заменены ограничениями, которые можно применить.
 
 ```sql
--- 040: запуск live-приёмки. Версия ключа обязательна (D54).
+-- 041: запуск live-приёмки. Версия ключа обязательна (D54).
 CREATE TABLE foundation.channel_live_acceptance_runs (
     id                     uuid PRIMARY KEY,
     connection_id          uuid NOT NULL,
@@ -353,7 +353,7 @@ CREATE TABLE foundation.channel_live_acceptance_runs (
         started_at IS NULL OR completed_at IS NULL OR started_at <= completed_at)
 );
 
--- 040: результат live-приёмки. Append-only; один обычный результат на запуск (D53).
+-- 041: результат live-приёмки. Append-only; один обычный результат на запуск (D53).
 CREATE TABLE foundation.channel_live_acceptances (
     id                     uuid PRIMARY KEY,
     run_id                 uuid NOT NULL,
@@ -485,7 +485,7 @@ ALTER TABLE foundation.channel_readiness_checks
 **Критерий приёмки 06a:** попытка записать результат с чужим `connection_id`, `environment`, `configuration_revision` или `credential_key_version` отвергается внешним ключом `23503`; `TRUNCATE` любой evidence-таблицы отвергается `23514`.
 
 ```sql
--- 041: append-only триггеры и ACL. Runtime пишет только разрешённые колонки.
+-- 042: append-only триггеры и ACL. Runtime пишет только разрешённые колонки.
 REVOKE ALL ON foundation.channel_check_runs, foundation.channel_readiness_checks,
     foundation.channel_live_acceptance_runs, foundation.channel_live_acceptances,
     foundation.channel_capability_evidence FROM PUBLIC,fixlevelup_runtime;
@@ -634,7 +634,7 @@ export type EvidenceOutcome =
 | ID | Вопрос | Почему без ответа нельзя | Что делается до ответа |
 |---|---|---|---|
 | **Роли** | Кто именно владеет `channels.evidence.attest` и `channels.live.acceptance.record`; допустимо ли совмещение с `channels.options.publish` у одного сотрудника | Разделение прав объявлено, но персональное назначение не определено | Права независимы; совмещение технически возможно, но не по умолчанию |
-| **Срок неактивности** | Значение по умолчанию 6 месяцев подтверждено, механика изменения порога остаётся к приёмке | Порог влияет на Б3 | Версионированное и аудируемое изменение записано в SPEC 06 как предложенная механика |
+| **Срок неактивности** | Диапазон от 1 до 60 целых календарных месяцев, по умолчанию 6. Механика изменения порога остаётся к приёмке | Порог влияет на Б3 | Версионированное и аудируемое изменение записано в SPEC 06 как предложенная механика |
 | **TTL evidence** | Для C-tech, C-live и D требуется утвердить сроки действия и операционный порядок обновления | До этого нельзя принять эксплуатационный допуск к публикации | Проверки истечения, отзыва и смены версий выполняются с явно заданными синтетическими сроками |
 
 Разделение прав и отрицательные проверки выполняются на синтетических ролях. Для live-аттестации и допуска к публикации нужно назначить исполнителей и согласовать TTL evidence. Q24 закрыт как решение о допустимости профиля callback-only. Фактический выпуск требует включённых допусков и принятой сквозной проверки обратного звонка. Аварийный пустой каталог проверяется отдельно.
