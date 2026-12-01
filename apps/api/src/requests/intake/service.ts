@@ -49,6 +49,8 @@ import type { Actor, CommandIdentity, EffectReceipt } from './effects.js';
 import {
   applyChannelSubmit, findChannelEndpoint, lockReadingBinding, lockReadingConnection, touchIdentityActivity,
 } from './channel.js';
+import { DEFAULT_ACTIVITY_POLICY } from '../identity/continuation.js';
+import type { ActivityPolicy, OwnershipBasisPort } from '../identity/continuation.js';
 import { clientStatusOf } from '../history/status.js';
 import { readChannelPage, readCursor, readLimit } from '../history/store.js';
 import type { P07ChannelContext, P07ChannelSubmit, P07HistoryPage, P07SubmitResult } from '@fixlevelup/p03-contracts/p07';
@@ -71,6 +73,17 @@ export interface RequestIntakeConfig extends Snapshots {
   /** Independently provisioned expected metadata digest per exact workflow/policy pair. */
   readonly supportedPolicies: ReadonlyMap<string,string>;
   readonly formSourceEntryId: string;
+  /**
+   * The versioned Б3 inactivity policy of this composition (contract 02 §3.3). It is a
+   * SERVER setting: neither the adapter nor the client passes a threshold. Absent means
+   * the reviewed default (`default-v1`, 6 months).
+   */
+  readonly activityPolicy?: () => ActivityPolicy;
+  /**
+   * The trusted ownership basis of a number (§3.5). When the composition has one, BOTH the
+   * standalone command and А2 use it: the conflict rules must not depend on the entry point.
+   */
+  readonly ownership?: OwnershipBasisPort;
   readonly staffEvidence?: StaffEvidencePort;
   readonly offers?: RequestOffers;
   readonly attachments?: ReadyAttachmentContext;
@@ -923,6 +936,8 @@ export class RequestIntake {
         ring: this.config.ring,
         keySlots: this.config.keySlots,
         policyId: this.config.currentPolicyId,
+        activityPolicy: () => this.config.activityPolicy?.() ?? DEFAULT_ACTIVITY_POLICY,
+        ...(this.config.ownership === undefined ? {} : { ownership: this.config.ownership }),
         city: async (inner) => await currentCity(inner),
         workflow: async (inner, id) => await this.rules(inner, id),
         target: (workflow) => {

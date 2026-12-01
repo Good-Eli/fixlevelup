@@ -75,6 +75,7 @@ p07DatabaseIntegration('P07 channel submit sequence', () => {
       ring: KEYS,
       keySlots: keySlots(),
       policyId: fixture.policyId,
+      activityPolicy: () => ({ months: 6, revision: 'test-v1' }),
       city: async (client) => await currentCity(client),
       workflow: async (client, id) => {
         const { rows: [row] } = await client.query<{ workflow_version: string }>(
@@ -314,8 +315,7 @@ p07DatabaseIntegration('P07 channel submit sequence', () => {
     expect(counts).toEqual({ requests: 0, origins: 0 });
   });
 
-  it('creates a new request with the current consent edition after legal publication', async () => {
-    const subject = randomUUID();
+  it('creates a new request with the current consent edition after legal publication', async () => {    const subject = randomUUID();
     const raw = number();
     const oldForm = formFor();
     await submit(subject,{ key:randomUUID(), form:oldForm, raw });

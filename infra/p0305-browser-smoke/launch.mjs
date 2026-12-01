@@ -66,15 +66,18 @@ export const EXCLUDED_P07_MIGRATIONS = Object.freeze([
   '20261201000500_p07_channel_sources',
   '20261201000600_p07_acl',
   '20261201000700_p07_request_effect_actor_guard',
+  '20261202000100_p07_identity_continuations',
+  '20261202000200_p07_link_confirmations_number_change',
 ]);
 const P05_CHAIN_LENGTH = PINNED_COUNT + EXCLUDED_P05_MIGRATIONS.length;
+const P07_01_CHAIN_LENGTH = 31;
 const P07_CHAIN_LENGTH = P05_CHAIN_LENGTH + EXCLUDED_P07_MIGRATIONS.length;
 const migrationName = /^\d{14}_[a-z0-9_]+$/u;
 
 /**
  * Pure validation of the migration inventory. Refuses any chain that is not
  * EXACTLY the pinned 21-migration S0 prefix followed by EXACTLY the three
- * reviewed P05 migrations, with the complete reviewed P07 continuation allowed.
+ * reviewed P05 migrations, with either complete reviewed P07 snapshot allowed.
  * No filesystem access, so the regression
  * check can exercise it with synthetic chains.
  */
@@ -88,8 +91,9 @@ export function validateInventory(chain, pins) {
       throw new Error('Invalid pinned S0 migration entry');
     }
   }
-  if (!Array.isArray(chain) || (chain.length !== P05_CHAIN_LENGTH && chain.length !== P07_CHAIN_LENGTH)) {
-    throw new Error(`Migration chain must be exactly ${String(P05_CHAIN_LENGTH)} or ${String(P07_CHAIN_LENGTH)} directories`);
+  const allowedLengths = [P05_CHAIN_LENGTH, P07_01_CHAIN_LENGTH, P07_CHAIN_LENGTH];
+  if (!Array.isArray(chain) || !allowedLengths.includes(chain.length)) {
+    throw new Error(`Migration chain must have one of these directory counts: ${allowedLengths.join(', ')}`);
   }
   for (const name of chain) {
     if (typeof name !== 'string' || !migrationName.test(name)) {
@@ -104,7 +108,7 @@ export function validateInventory(chain, pins) {
   if (chain.slice(PINNED_COUNT, P05_CHAIN_LENGTH).join() !== EXCLUDED_P05_MIGRATIONS.join()) {
     throw new Error('Migration chain does not contain the exact reviewed P05 suffix');
   }
-  if (chain.length === P07_CHAIN_LENGTH && chain.slice(P05_CHAIN_LENGTH).join() !== EXCLUDED_P07_MIGRATIONS.join()) {
+  if (chain.slice(P05_CHAIN_LENGTH).join() !== EXCLUDED_P07_MIGRATIONS.slice(0, chain.length - P05_CHAIN_LENGTH).join()) {
     throw new Error('Migration chain does not contain the exact reviewed P07 continuation');
   }
   return Object.freeze({ pins: Object.freeze([...pins]), chain: Object.freeze([...chain]),

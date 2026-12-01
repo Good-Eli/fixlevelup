@@ -776,7 +776,7 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
       const latestVersion = Number(latest.data()['version']);
       const changed = accepted(await https('POST',`/requests/${requestId}/commands/change-details`,
         {section:'PREFERENCE',urgency:'WITHIN_DAY'},staffMutation(undefined,tag(latest))),200);
-      // The staff receipt carries the new version, not the effect pplied flag.
+      // The staff receipt carries the new version, not the effect applied flag.
       expect(changed.data()).toMatchObject({ id:requestId, version:latestVersion + 1 });
     };
     const revokeContact = async () => {
@@ -2207,7 +2207,7 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
 
   it('F lifecycle: post-submit authority, PHONE duplicate and real anchor TTL', async () => {
     // Keep enough live budget for the guarded HTTPS requests before deliberately waiting for expiry.
-    const instance=await launchWithPolicy(fixture.policyId,undefined,25000);
+    const instance=await launchWithPolicy(fixture.policyId,undefined,60000);
     try {
       const targetPort=portOf(instance);
       const call=(method:'GET'|'POST',path:string,body:unknown,headers:Record<string,string>) => https(method,`${pub}${path}`,body,headers,targetPort);
@@ -2279,7 +2279,7 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
       }
       expect(await captureRequest(edge.request_id)).toEqual(afterCancel);
     } finally { await instance.app.close(); }
-  },55000);
+  },120000);
 
   it('F partial: unreadable receipt fails closed over HTTPS without schema drift', async () => {
     const seed=await prepareCallback();

@@ -36,6 +36,8 @@ import type { KeyringConfig } from '../crypto/keyring.js';
 import { sealManagedPayload } from '../crypto/payload-cipher.js';
 import type { PayloadKeySlots } from '../crypto/payload-key-directory.js';
 import { normalizeE164, numberDigest, NumberIdentityError, NUMBER_LOCK_SPACE } from '../identity/number.js';
+import { decideContinuation } from '../identity/continuation.js';
+import { bindingSuccessorCtes } from '../identity/binding-successors.js';
 import type { CommandName, RequestStatus } from '../workflow/registry.js';
 import { randomUUID } from 'node:crypto';
 import { checkedReceipt, findChannelEvent, replayReceipt } from './effects.js';
@@ -138,7 +140,7 @@ export interface ChannelEndpoint {
  * Step 7 of §4.1 and §5.4: read the platform account, creating it on first contact.
  *
  * `ON CONFLICT (connection_id, subject)` makes two simultaneous first messages
- * produce one row; `first_seen_at` is never rewritten and only `last_seen_at` moves.
+ * produce one row. The caller advances `last_seen_at` after qualifying the action.
  * `state` is returned rather than assumed: a revoked endpoint is not a fresh one.
  */
 export async function lockChannelEndpoint(client: PoolClient, input: {
@@ -146,7 +148,7 @@ export async function lockChannelEndpoint(client: PoolClient, input: {
 }): Promise<ChannelEndpoint> {
   await client.query(`INSERT INTO foundation.channel_endpoints(id,connection_id,subject,state)
     VALUES ($1,$2,$3,'ACTIVE')
-    ON CONFLICT (connection_id,subject) DO UPDATE SET last_seen_at=clock_timestamp()`,
+    ON CONFLICT (connection_id,subject) DO NOTHING`,
   [input.id, input.connectionId, input.subject]);
   // Re-read under a row lock so the caller's decision rests on a stable state.
   const { rows: [row] } = await client.query<ChannelEndpoint>(`SELECT id,state
@@ -155,6 +157,11 @@ export async function lockChannelEndpoint(client: PoolClient, input: {
   if (!row) { return deny('CHANNEL_NOT_READY'); }
   if (row.state !== 'ACTIVE') { return deny('CHANNEL_PROOF_REQUIRED'); }
   return row;
+}
+
+export async function touchChannelEndpoint(client: PoolClient, endpointId: string): Promise<void> {
+  await client.query(`UPDATE foundation.channel_endpoints
+    SET last_seen_at=greatest(last_seen_at,clock_timestamp()) WHERE id=$1`, [endpointId]);
 }
 
 /** Read an existing endpoint without creating one. Used by the history path. */
@@ -341,10 +348,10 @@ export async function recordProof(client: PoolClient, input: {
     ON CONFLICT (connection_id,endpoint_id,payload_sha256) DO NOTHING`,
   [input.id, input.connectionId, input.endpointId, input.method, input.number.digest, input.payloadSha256,
     input.senderLinkKind, input.issuedAt, input.receivedAt, input.validUntil]);
-  const { rows: [row] } = await client.query<ChannelProofRow>(`SELECT id,state FROM foundation.channel_proofs
+  const { rows: [row] } = await client.query<ChannelProofRow & { number_digest: Buffer }>(`SELECT id,state,number_digest FROM foundation.channel_proofs
     WHERE connection_id=$1 AND endpoint_id=$2 AND payload_sha256=$3`,
   [input.connectionId, input.endpointId, input.payloadSha256]);
-  if (!row) { return deny('CHANNEL_PROOF_REQUIRED'); }
+  if (!row || !row.number_digest.equals(input.number.digest)) { return deny('CHANNEL_PROOF_REQUIRED'); }
   if (row.state === 'CONSUMED') { return deny('CHANNEL_PROOF_REQUIRED'); }
   if (row.state === 'EXPIRED') { return deny('CHANNEL_PROOF_STALE'); }
   return row;
@@ -470,6 +477,10 @@ export interface ChannelSubmitPorts {
   readonly keySlots: PayloadKeySlots;
   /** The immutable workflow package of the channel path. */
   readonly policyId: string;
+  /** The versioned Б3 inactivity policy of this composition (contract §3.3). */
+  readonly activityPolicy: () => import('../identity/continuation.js').ActivityPolicy;
+  /** §3.5: the trusted ownership basis, when the composition has one. */
+  readonly ownership?: import('../identity/continuation.js').OwnershipBasisPort;
   readonly city: (client: PoolClient) => Promise<SingleCityContext>;
   readonly workflow: (client: PoolClient, policyId: string) => Promise<string>;
   /** `decision.target` for `CreateRepair` by actor `C`; `null` means not executable. */
@@ -519,24 +530,24 @@ export async function applyChannelSubmit(client: PoolClient, ports: ChannelSubmi
     const receipt = await checkedReceipt(client, live, replay.id, true);
     return { replayed: true, receipt: replayReceipt(ports.ring, commandIdentity(replay.endpoint_id), receipt) };
   }
-  // 6. The proof belongs to this context, method and acceptance window.
-  const number = requireProof(ports.ring, submit.channel, submit.proof);
-  // 7. §5.1.2 order: the NUMBER lock first, then the endpoint row.
-  await lockNumber(client, number);
-  const endpoint = await lockChannelEndpoint(client, { id: randomUUID(), connectionId: connection.id,
-    subject: submit.channel.subject });
-  // 8–9. Identity (three cases) and the endpoint's binding.
-  const identity = await resolveIdentity(client, { ring: ports.ring,
-    keySlots: ports.keySlots, number, identityId: randomUUID(), numberId: randomUUID() });
-  const binding = await resolveBinding(client, { id: randomUUID(), endpointId: endpoint.id,
-    identityId: identity.identityId, provider: connection.provider });
-  // 10. One proof row per platform event.
-  const proof = await recordProof(client, { id: randomUUID(), connectionId: connection.id, endpointId: endpoint.id,
-    method: submit.proof.method, senderLinkKind: submit.proof.senderLink.kind, number,
-    payloadSha256: submit.proof.payloadSha256, issuedAt: submit.proof.issuedAt,
-    receivedAt: submit.proof.admission.receivedAt, validUntil: submit.proof.admission.validUntil });
+  // 6–10. The P07-02 decision (contract §3.2–§3.5): the proof is checked against this
+  //     context and method, the number/endpoint locks are taken in the global order, and
+  //     the ONE resolver decides whether this account continues an existing history or
+  //     is served separately. А2 keeps its own P07-01 command key and journal, so the
+  //     resolver runs without one (§3.7) — the replay path above already answered.
+  const decision = await decideContinuation(client, {
+    ring: ports.ring, keySlots: ports.keySlots, activityPolicy: ports.activityPolicy,
+    // §3.5: the trusted basis is part of the RULES, so А2 must use it too — otherwise a new
+    // account could create a request in an ambiguous ownership state that the standalone
+    // command would have isolated.
+    ...(ports.ownership === undefined ? {} : { ownership: ports.ownership }),
+  }, { claim: { context: submit.channel, proof: submit.proof }, creatingRequest: true });
+  const identityId = decision.result.identityId;
+  const endpointId = decision.endpointId;
+  const proofId = decision.proofId;
+  const number = decision.number;
   // 11. The channel branch of the consent table.
-  const consent = await recordChannelConsent(client, { id: randomUUID(), endpointId: endpoint.id,
+  const consent = await recordChannelConsent(client, { id: randomUUID(), endpointId,
     documentVersionId: submit.form.consent.documentVersionId, evidenceRef: submit.form.consent.evidenceRef });
   // 12–13. City and source label, both server-side.
   const city = await ports.city(client);
@@ -560,22 +571,23 @@ export async function applyChannelSubmit(client: PoolClient, ports: ChannelSubmi
   await client.query(`INSERT INTO foundation.request_channel_origins
     (request_id,provider,connection_id,endpoint_id,identity_id,proof_id,consent_id,binding_id)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-  [row.id, connection.provider, connection.id, endpoint.id, identity.identityId, proof.id, consent.id, binding.id]);
+  [row.id, connection.provider, connection.id, endpointId, identityId, proofId, consent.id, decision.bindingId]);
   // 24. One transition, and it must be exactly one row.
   const consumed = await client.query(`UPDATE foundation.channel_proofs
-    SET state='CONSUMED', consumed_by_request_id=$2 WHERE id=$1 AND state='FRESH'`, [proof.id, row.id]);
+    SET state='CONSUMED', consumed_by_request_id=$2 WHERE id=$1 AND state='FRESH'`, [proofId, row.id]);
   if (consumed.rowCount !== 1) { return deny('CHANNEL_PROOF_REQUIRED'); }
   // 25. The search index knows the name but never the phone of a channel request.
   await ports.search?.setContact(client, row, contact, false);
   // 21. Persist the receipt fingerprint without copying form content into the audit.
   const eventId = randomUUID();
-  const receipt = await writeEffect(client, ports.ring, row, commandIdentity(endpoint.id), eventId, randomUUID());
+  const receipt = await writeEffect(client, ports.ring, row, commandIdentity(endpointId), eventId, randomUUID());
   // 22. The call policy references the event, so it is written AFTER it: its guard is
   //     an immediate BEFORE INSERT check that the event belongs to the request.
   await client.query(`INSERT INTO foundation.request_call_policies(request_id,mode,source,event_id)
     VALUES ($1,$2,'CUSTOMER_CHANNEL',$3)`,
   [row.id, submit.form.noCall ? 'DO_NOT_CALL' : 'UNSPECIFIED', eventId]);
-  await touchIdentityActivity(client, identity.identityId);
+  // 26. The resolver already touched activity for the identity it decided on; touching
+  //     again here would move the SAME monotone mark and is therefore redundant.
   // 28. The reference must still be live at the decision instant, not only when read.
   if (source.validUntil !== null) {
     const { dbClock } = await import('./basis.js');
@@ -585,18 +597,36 @@ export async function applyChannelSubmit(client: PoolClient, ports: ChannelSubmi
 }
 
 /**
- * §4.3 step 6: a replay answers only for an account that is still live.
+ * §4.3 step 6 and §3.7: a replay answers only for an account that is still lawfully connected
+ * to the history the stored receipt belongs to.
  *
- * Returning the stored result to a revoked endpoint would let that account keep
- * reading its history through the replay path — the exact refusal D9 exists for.
+ * Two shapes are authorized, and the second is why this is not a plain identity equality:
+ *   * the endpoint's ACTIVE binding names the ORIGIN identity — the ordinary case;
+ *   * the binding is the LAWFUL SUCCESSOR of the one a `B31` continuation produced, where that
+ *     continuation's `prior_identity_id` is the origin identity. Succession is not one hop:
+ *     Г3 and a consent change each revoke a binding and insert the next version of the SAME
+ *     endpoint/identity, so the chain is walked through `identity_number_changes` and
+ *     `channel_binding_consent_changes` (§3.7: "локальная авторизация D25, включая допустимую
+ *     цепочку преемников"). Without this walk a customer who confirmed their previous account
+ *     and then changed their number or consent would stop receiving the receipt of a request
+ *     they legitimately created.
+ *
+ * A hard revocation still ends the replay: the binding must be `ACTIVE`, the endpoint
+ * `ACTIVE`, and the chain must terminate at the CURRENT binding under the row locks taken here.
  */
 async function liveReplayTarget(client: PoolClient, endpointId: string, requestId: string): Promise<
 Pick<RequestRow, 'id' | 'row_version'> | undefined> {
   const { rows: [row] } = await client.query<Pick<RequestRow, 'id' | 'row_version'>>(
-    `SELECT r.id,r.row_version FROM foundation.requests r
+    `WITH RECURSIVE ${bindingSuccessorCtes('endpoint')}
+    SELECT r.id,r.row_version FROM foundation.requests r
       JOIN foundation.request_channel_origins o ON o.request_id=r.id
       JOIN foundation.channel_endpoints e ON e.id=o.endpoint_id
-      JOIN foundation.endpoint_bindings b ON b.endpoint_id=e.id AND b.identity_id=o.identity_id
-      WHERE r.id=$1 AND e.id=$2 AND e.state='ACTIVE' AND b.state='ACTIVE' FOR SHARE OF e,b`, [requestId, endpointId]);
+      JOIN foundation.endpoint_bindings b ON b.endpoint_id=e.id AND b.state='ACTIVE'
+      WHERE r.id=$1 AND e.id=$2 AND e.state='ACTIVE'
+        AND (b.identity_id=o.identity_id OR EXISTS (
+          SELECT FROM binding_chain chain WHERE chain.binding_id=b.id
+            AND chain.endpoint_id=e.id AND chain.prior_identity_id=o.identity_id
+        ))
+      FOR SHARE OF e,b`, [requestId, endpointId]);
   return row;
 }

@@ -408,7 +408,8 @@ BEGIN
     END IF;
     SELECT foundation.p07_add_calendar_months(e.first_seen_at, 6) INTO window_end
         FROM foundation.channel_endpoints e WHERE e.id = NEW.new_endpoint_id;
-    IF window_end IS NULL OR NEW.expires_at > window_end OR clock_timestamp() >= window_end THEN
+    IF window_end IS NULL OR NEW.expires_at > window_end OR NEW.issued_at >= window_end
+        OR NEW.issued_at > clock_timestamp() THEN
         RAISE EXCEPTION 'Link confirmation is outside the B3.1 window' USING ERRCODE='23514';
     END IF;
     RETURN NEW;

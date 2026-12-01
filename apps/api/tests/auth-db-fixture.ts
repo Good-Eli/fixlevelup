@@ -42,6 +42,12 @@ const expectedP07Steps = [
   '20261201000500_p07_channel_sources',
   '20261201000600_p07_acl',
   '20261201000700_p07_request_effect_actor_guard',
+  // P07-02a: continuation decisions, reissue record, command journal and the widened
+  // number-match predicate of the request effect guard.
+  '20261202000100_p07_identity_continuations',
+  // P07-02b: one-time previous-account confirmation, number replacement, the versioned
+  // MAX consent and the one-time use of the proofs of these operations.
+  '20261202000200_p07_link_confirmations_number_change',
 ];
 function discoverAllMigrations(): readonly string[] {
   return readdirSync(migrationRoot, { withFileTypes: true })

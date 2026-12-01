@@ -24,13 +24,18 @@ import { P05_CHAIN_FUNCTIONS, P05_CHAIN_TABLES, S3_CODES } from './p05-profile-c
 
 type CatalogClient = Pick<Client, 'query'>;
 
-export const P07_HEAD = '20261201000700_p07_request_effect_actor_guard';
+export const P07_HEAD = '20261202000200_p07_link_confirmations_number_change';
 
-/** Tables created by migrations 025–030. */
+/** Tables created by migrations 025–030 and extended by the P07-02 slices. */
 export const P07_TABLES = Object.freeze([
   'channel_connections', 'channel_endpoints', 'phone_identities', 'phone_identity_numbers',
   'endpoint_bindings', 'channel_proofs', 'identity_activity', 'request_channel_origins',
   'request_call_policies',
+  // P07-02a (032).
+  'identity_continuations', 'number_reissue_events', 'identity_command_results',
+  // P07-02b (033).
+  'channel_link_confirmations', 'channel_link_proof_presentations', 'identity_number_changes',
+  'channel_binding_consent_changes', 'number_action_proof_uses',
 ]);
 
 /** Guard and lock-key functions the P07 slice owns. */
@@ -38,6 +43,11 @@ export const P07_FUNCTIONS = Object.freeze([
   'channel_connections_guard', 'channel_endpoints_guard', 'phone_identity_numbers_guard',
   'endpoint_bindings_guard', 'channel_proofs_guard', 'identity_activity_guard',
   'p07_connection_lock_key', 'p07_number_lock_key', 'reference_entry_versions_system_guard',
+  // P07-02a (032): the shared calendar arithmetic Б3/Б3.1 depend on, and the
+  // endpoint advisory lock of the global order.
+  'p07_add_calendar_months', 'p07_endpoint_lock_key',
+  // P07-02b (033): the two guards of the confirmation request and its presentations.
+  'channel_link_confirmations_guard', 'channel_link_proof_presentations_guard',
 ]);
 
 /**
@@ -101,9 +111,10 @@ export const P07_MIGRATIONS = Object.freeze([
   '20261201000400_p07_actor_channel',
   '20261201000500_p07_channel_sources',
   '20261201000600_p07_acl',
+  '20261201000700_p07_request_effect_actor_guard',
+  '20261202000100_p07_identity_continuations',
   P07_HEAD,
 ]);
-
 /**
  * How many applied migrations the chain head implies. The P07 chain continues the
  * P05 one, so the count is the reviewed prefix (24) plus this family. Derived, not
@@ -112,7 +123,7 @@ export const P07_MIGRATIONS = Object.freeze([
 export const P07_EXPECTED_MIGRATION_COUNT = 24 + P07_MIGRATIONS.length;
 
 /** SHA-256 of the reviewed migration name:checksum entries, sorted by name and joined by LF. */
-export const P07_HISTORY_MANIFEST_DIGEST = 'e6b71a700e6e64f63c90e301708b84b7b12b93f8c7123f073f6126e4eca4479b';
+export const P07_HISTORY_MANIFEST_DIGEST = '14193156a22feb331e14d92790163e1002ca52449342b51c3af62a00c6d8a931';
 
 const P07_SQL = `WITH tables AS (
     SELECT * FROM pg_class WHERE relnamespace='foundation'::regnamespace AND relname=ANY($1::text[])
@@ -446,8 +457,14 @@ const P07_SQL = `WITH tables AS (
       'SELECT,INSERT,UPDATE,REFERENCES')
     AND NOT (SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit
       FROM pg_roles WHERE rolname='fixlevelup_runtime')
-    AND (SELECT count(*) FROM tables) = 9
-    AND (SELECT count(*) FROM functions) = 9
+    -- The measured sets must be COMPLETE, not merely present: a dropped table or
+    -- function would otherwise shrink the digest for the "right" reason and the
+    -- profile would compare a smaller fact to a pin it can never match — or worse,
+    -- to a pin of the smaller fact. The expected sizes come from the lists passed
+    -- to this query, so a slice that adds an object cannot forget to update a
+    -- hard-coded count.
+    AND (SELECT count(*) FROM tables) = coalesce(array_length($1::text[],1),0)
+    AND (SELECT count(*) FROM functions) = coalesce(array_length($6::text[],1),0)
     AND NOT EXISTS(SELECT FROM tables t WHERE has_table_privilege('fixlevelup_runtime',t.oid,
       'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'))
     -- The core relations are NOT given the same blanket refusal: the P05 contract
@@ -506,8 +523,8 @@ const P07_ENFORCEMENT_SQL = `WITH tables AS (
  * granted to the two roles). An empty pin is a refusal, not a pass.
  */
 const P07_PINS = Object.freeze({
-  metadata: '4a30cede603c4e4b2df3b1636da063d23b2e731dc598c4fb02e3edef2eeaad16',
-  enforcement: 'd85fa9b3bed99944ffc9a4873202d331153e98ecc366ff932a54ce82a7990d18',
+  metadata: 'd47617b1e068eef38051ddfea42f5b5a588e26ac82ab388dee4eb1cd31535f86',
+  enforcement: '19cd4b5ce209e5d5ecb6cfef77facf091f316c374e304458637b7e56861e68ed',
 });
 
 export const P07_PHYSICAL_CONTRACT_DIGEST = createHash('sha256')

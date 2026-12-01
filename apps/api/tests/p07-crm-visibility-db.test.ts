@@ -82,6 +82,7 @@ p07DatabaseIntegration('P07 channel request in the CRM', () => {
       ring: KEYS,
       keySlots: snapshots.keySlots,
       policyId: fixture.policyId,
+      activityPolicy: () => ({ months: 6, revision: 'test-v1' }),
       city: async (client) => await currentCity(client),
       workflow: async (client, id) => {
         const { rows: [row] } = await client.query<{ workflow_version: string }>(
@@ -380,6 +381,7 @@ p07DatabaseIntegration('P07 channel request: card and review', () => {
     catalog = await createCatalog(fixture);
     ports = {
       ring: KEYS, keySlots: snapshots.keySlots, policyId: fixture.policyId,
+      activityPolicy: () => ({ months: 6, revision: 'test-v1' }),
       city: async (client) => await currentCity(client),
       workflow: async (client, id) => {
         const { rows: [row] } = await client.query<{ workflow_version: string }>(
@@ -605,6 +607,7 @@ p07DatabaseIntegration('P07 staff basis: stale and revoked bases', () => {
     const catalog = await createCatalog(fixture);
     const ports: ChannelSubmitPorts = {
       ring: KEYS, keySlots: snapshots.keySlots, policyId: fixture.policyId,
+      activityPolicy: () => ({ months: 6, revision: 'test-v1' }),
       city: async (client) => await currentCity(client),
       workflow: async (client, id) => {
         const { rows: [row] } = await client.query<{ workflow_version: string }>(
@@ -699,6 +702,7 @@ p07DatabaseIntegration('P07 channel request: dashboard counter and search write'
   function portsWith(search: NonNullable<ChannelSubmitPorts['search']> | undefined): ChannelSubmitPorts {
     return {
       ring: KEYS, keySlots: snapshots.keySlots, policyId: fixture.policyId,
+      activityPolicy: () => ({ months: 6, revision: 'test-v1' }),
       city: async (client) => await currentCity(client),
       workflow: async (client, id) => {
         const { rows: [row] } = await client.query<{ workflow_version: string }>(

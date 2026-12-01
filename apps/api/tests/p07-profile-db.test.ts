@@ -40,7 +40,7 @@ p07DatabaseIntegration('P07 physical profile', () => {
     // The history question belongs to the migrator connection: the runtime has no
     // privilege on `_prisma_migrations`, and that refusal is part of the contract.
     expect(await p07HistoryHeadMatches(fixture.migrator)).toBe(true);
-    expect(P07_HEAD).toBe('20261201000700_p07_request_effect_actor_guard');
+    expect(P07_HEAD).toBe('20261202000200_p07_link_confirmations_number_change');
     // The expected count is derived from the chain list, not written twice.
     expect(P07_EXPECTED_MIGRATION_COUNT).toBe(24 + P07_MIGRATIONS.length);
     // The physical question is answered on the runtime connection.
@@ -167,12 +167,15 @@ END $$`);
     expect(await asRuntime((client) => probeP07Catalog(client))).toBe(true);
   });
 
-  it('admits the previous P07 schema only after the actor guard upgrade', async () => {
+  it('admits the previous P07 schema only after the requested migrations are applied', async () => {
     const capped = await startP07Database({ stopBefore: P07_HEAD });
     try {
       expect(await p07HistoryHeadMatches(capped.migrator)).toBe(false);
       expect(await capped.asRuntime((client) => probeP07Catalog(client))).toBe(false);
-      expect(await capped.continueChain()).toEqual([P07_HEAD]);
+      // The cap stops before the HEAD of the chain, so the remainder is EXACTLY what the
+      // chain declares after it — computed, never hand-listed.
+      const tail = P07_MIGRATIONS.slice(P07_MIGRATIONS.indexOf(P07_HEAD));
+      expect(await capped.continueChain()).toEqual([...tail]);
       expect(await p07HistoryHeadMatches(capped.migrator)).toBe(true);
       expect(await capped.asRuntime((client) => probeP07Catalog(client))).toBe(true);
     } finally { await capped.close(); }
