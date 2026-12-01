@@ -4,12 +4,13 @@ Two independent proofs use the matching Chromium/Firefox/WebKit installation fro
 
 ## Schema profile and launch contract
 
-The current migration chain has 24 directories. This proof applies exactly the **reviewed pinned 21-migration prefix (S0)** and reports the excluded suffix explicitly — it never hides the real chain:
+The current migration chain has 30 directories. This proof applies exactly the **reviewed pinned 21-migration prefix (S0)** and reports the excluded suffix:
 
 - applied: `20261120000100_technical_audit_outbox` … `20261122000700_catalog_management` (21, byte-verified against `infra/p0404-browser-smoke/SHA256SUMS`);
 - excluded and reported: `20261123000100_request_intake_foundation`, `20261124000100_form_session_foundation`, `20261125000100_request_intake_effects` (the P05 022–024 layers).
+- excluded and reported: the reviewed P07 chain from `20261201000100_p07_channel_identity` through `20261201000600_p07_acl` (025–030).
 
-Any prefix, ordering or checksum drift refuses before a database is touched. `prisma migrate deploy` is deliberately not used: it would apply the whole chain, including the excluded P05 migrations.
+The inventory validates the names and order of each supported chain and verifies the checksums of the applied prefix before touching a database. The harness applies the pinned scripts directly to enforce the S0 cap.
 
 The compiled API is started through the **real P05-01 §7 admission contour**, not around it: a disposable control database with a narrow launcher role, a launcher-held witness lock on the application database, a signed one-time Ed25519 proof, the production `superviseLaunch` over the child's inherited private IPC channel, and the real single-winner ISSUED→CONSUMED CAS in the control registry. The child receives only its own `LAUNCH_*` facts; it never sees control credentials. The runner asserts the registry row is `CONSUMED` after activation. The launcher/registry/control-contour modules are excluded from the release build on purpose, so they are compiled from this image's own reviewed sources into a unique ephemeral scratch output at container start; nothing is written into `dist` or the release graph.
 

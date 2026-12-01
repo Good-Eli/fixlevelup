@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { Client } from 'pg';
 import supertest from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { decodeP05ManualRequest } from '@fixlevelup/p03-contracts/p05';
+import type { P07ChannelSubmit } from '@fixlevelup/p03-contracts/p07';
 import { P05_CAPABILITIES } from '../src/authz/capability.js';
 import { lockAccessPolicy } from '../src/authz/rbac-lock.js';
 import { hashPassword } from '../src/staff/password.js';
@@ -44,6 +45,7 @@ import { ContactSearchIndex } from '../src/requests/search/index.js';
 import { installSearchFixture, rebuildSearchFixture } from './p06-search-fixture.js';
 import { DashboardSnapshots } from '../src/requests/dashboard/snapshots.js';
 import { captureDashboard, dashboardClockSql, dashboardRowsCurrent } from '../src/requests/dashboard/store.js';
+import { createConnection } from './p07-fixture.js';
 
 const origin = 'https://crm.example.test';
 const enabled = process.env['FIXLEVELUP_SYNTHETIC_ORCHESTRATOR'] === '1'
@@ -54,6 +56,9 @@ const pub = '/public';
 const commentProof = process.env['FIXLEVELUP_P06_COMMENT_PROOF'] === '1';
 const searchProof = process.env['FIXLEVELUP_P06_SEARCH_PROOF'] === '1';
 const dashboardProof = process.env['FIXLEVELUP_P06_DASHBOARD_PROOF'] === '1';
+const channelProof = process.env['FIXLEVELUP_P07_SUBMIT_PROOF'] === '1';
+const channelCrmProof = channelProof && process.env['FIXLEVELUP_P07_HISTORY_PROOF'] === '1'
+  && process.env['FIXLEVELUP_P07_CRM_PROOF'] === '1' && searchProof && dashboardProof;
 
 interface Reply {
   readonly status: number;
@@ -63,7 +68,7 @@ interface Reply {
 }
 interface BrowserForm { readonly sid: string; readonly csrf: string; readonly cookie: string }
 
-describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
+describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProof ? 'P07' : 'S3'}`, () => {
   let base: RbacFixture | undefined;
   let fixture: RequestFixtures;
   let testApp: Awaited<ReturnType<typeof startIsolatedIntake>> | undefined;
@@ -76,6 +81,8 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
   let managed: Awaited<ReturnType<typeof createSyntheticKeySlots>> | undefined;
   let managedComments: Awaited<ReturnType<typeof createSyntheticKeySlots>> | undefined;
   let activeSearch: ContactSearchIndex | undefined;
+  let connectionId: string | undefined;
+  let renewAdminAfter = 0;
   const firstSearchKey = { generation:randomUUID(),key:randomBytes(32) };
   let dashboardClockOffset = 0;
   let launchWithPolicy: (id: string, pins?: ReadonlyMap<string,string>, anchorTtlMs?: number,
@@ -112,9 +119,11 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
   function db() { if (!base) { throw new Error('Missing fixture'); } return base; }
 
   beforeAll(async () => {
-    const lab = new RbacFixture({p04:true});
+    const lab = new RbacFixture({p04:true,p07:channelProof});
     base = lab;
     await lab.start();
+    renewAdminAfter = Date.now() + 10 * 60_000;
+    if (channelProof) { connectionId = (await createConnection(lab.db)).id; }
     fixture = await seedRequestFixtures(lab,{ reviewerId:lab.admin.id });
     historical = await seedPolicyPackage(lab,{ workflowVersion:fixture.workflowVersion });
     expect(fixture.policyMetadataSha256).toBe(REQUEST_POLICY_METADATA_SHA256);
@@ -134,7 +143,9 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
     } finally { rmSync(dir,{recursive:true,force:true}); }
     keyring = loadKeyring({ activeKekId:'test-kek-1',activeHmacKeyId:'test-hmac-1',
       kek:[{keyId:'test-kek-1',secretHex:randomBytes(32).toString('hex')}],
-      hmac:[{keyId:'test-hmac-1',secretHex:randomBytes(32).toString('hex')}] });
+      hmac:[{keyId:'test-hmac-1',secretHex:randomBytes(32).toString('hex')}],
+      ...(channelProof ? { activeNumberDigestKeyId:'test-number-1',
+        numberDigest:[{keyId:'test-number-1',secretHex:randomBytes(32).toString('hex')}] } : {}) });
     const keys=await createSyntheticKeySlots('p05-isolated');
     managed=keys;
     if (commentProof || searchProof) {
@@ -153,6 +164,7 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
       const matrix = matrixOffers !== undefined;
       return await startIsolatedIntake({ target:{ host:'127.0.0.1',port:55432,database:lab.database,user:'fixlevelup_runtime',password:fixtureCredentials().runtime },
         authorization:lab.admitted.authorization,tls:{key:staffTlsKey,cert},staff:{origin,csrfSecret:csrf},
+        ...(connectionId === undefined ? {} : { syntheticChannel:context => context.connectionId === connectionId }),
         form:{ origin,csrfKeyring:{current:{keyId:'csrf-t1',secret:randomBytes(32)}},throttleSecret:randomBytes(32),
           groupTtlMs:matrix ? 1800000 : 900000,anchorTtlMs,csrfTtlMs:matrix ? anchorTtlMs : Math.min(300000,anchorTtlMs),
           throttles:{ source:{windowSeconds:600,maxHits:matrix ? 3000 : 300},global:{windowSeconds:600,maxHits:matrix ? 3000 : 300},
@@ -175,6 +187,16 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
     port = portOf(testApp);
     staffCsrf = csrf;
   },90000);
+
+  beforeEach(async () => {
+    // A full matrix can outlive the 30-minute CRM idle window. Reauthenticate
+    // between cases through the real login flow, leaving per-case expiry intact.
+    if (Date.now() < renewAdminAfter) { return; }
+    const lab = db();
+    const { id,login,password } = lab.admin;
+    lab.admin = await lab.login(id,login,password);
+    renewAdminAfter = Date.now() + 10 * 60_000;
+  });
 
   let staffCsrf: string;
   afterAll(async () => {
@@ -783,7 +805,8 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
     const timelinePath = `${path}/events`;
     failure(await https('GET',cardPath),401,'UNAUTHORIZED');
     const card = closed(await https('GET',cardPath,undefined,staff()),200,
-      ['id','publicNumber','type','status','version','createdAt','contactMode','provider','facts','unavailable','canStartReview']);
+      ['id','publicNumber','type','status','version','createdAt','contactMode','provider','facts','unavailable','canStartReview',
+        ...(channelProof ? ['channel'] : [])]);
     expect(card.data()).toMatchObject({ ...created,type:'REPAIR',contactMode:'PHONE',provider:null,canStartReview:true });
     expect(card.data()['facts']).toEqual({source:'Synthetic REQUEST_SOURCE',category:'Synthetic category',district:'Synthetic district',
       urgency:null,coverage:null});
@@ -2418,4 +2441,92 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
       expect(exclusive.nextCursor).toBeNull();
     } finally { client.release(); }
   },180000);
+
+  if (!channelCrmProof) { return; }
+  it('P07 A2 reaches own history, CRM and a persisted staff review', async () => {
+    if (!testApp || !connectionId) { throw new Error('Missing isolated P07 composition'); }
+    const app = testApp;
+    const now = Date.now();
+    const subject = randomUUID();
+    const name = 'Synthetic channel acceptance';
+    const input: P07ChannelSubmit = {
+      channel: { provider:'TG', connectionId, subject, displayName:name, environment:'SYNTHETIC' },
+      proof: { provider:'TG', connectionId, subject, method:'SYNTHETIC_TEST', number:'+15550100939',
+        payloadSha256:randomBytes(32).toString('hex'), issuedAt:new Date(now - 1000).toISOString(),
+        admission:{ receivedAt:new Date(now).toISOString(), validUntil:new Date(now + 60000).toISOString(), fresh:true },
+        senderLink:{ kind:'SYNTHETIC', synthetic:true } },
+      idempotencyKey:randomUUID(),
+      form: { appliance:{ categoryId:fixture.categoryId }, fault:{ faultIds:[fixture.faultId] },
+        address:{ street:'Synthetic channel address', building:'1' }, noCall:true,
+        consent:{ documentVersionId:fixture.consentDocumentVersionId, evidenceRef:randomUUID() } },
+    };
+    const query = { cursor:null, limit:20 };
+    const submissions = await Promise.all([app.service.submitChannel(input), app.service.submitChannel(input)]);
+    const created = submissions.find(result => !result.replayed);
+    if (!created) { throw new Error('Missing first channel result'); }
+    expect(submissions.find(result => result.replayed)).toEqual({ ...created,replayed:true });
+    expect(created).toMatchObject({ clientStatus:'ACCEPTED', version:1 });
+    expect(await app.service.readChannelHistory(input.channel,query)).toEqual({
+      items:[{publicNumber:created.publicNumber,clientStatus:'ACCEPTED'}], nextCursor:null,
+    });
+    await expect(app.service.readChannelHistory({ ...input.channel,subject:randomUUID() },query))
+      .rejects.toMatchObject({ code:'NOT_FOUND' });
+
+    const resultItems = (data: Record<string,unknown>) => {
+      const value = data['items'];
+      if (!Array.isArray(value)) { throw new Error('Missing CRM items'); }
+      return value.map(record);
+    };
+    const registry = accepted(await https('GET','/requests?provider=TG',undefined,staff()),200).data();
+    const item = resultItems(registry).find(row => row['publicNumber'] === created.publicNumber);
+    if (!item) { throw new Error('Missing channel request in the registry'); }
+    const id = text(item,'id');
+    const path = `/requests/${id}`;
+    await grantContactFixture(db(),db().admin.id,fixture.cityId);
+    const search = async (kind: 'name' | 'number' | 'phone', value: string) => resultItems(accepted(
+      await https('POST','/requests/search',{kind,query:value},{ ...staff(),'X-Auth-Request':'1' }),200).data());
+    expect(await search('number',created.publicNumber)).toEqual([expect.objectContaining({id})]);
+    expect(await search('name',name)).toEqual([expect.objectContaining({id})]);
+    expect(await search('phone',input.proof.number)).toEqual([]);
+    const dashboard = accepted(await https('GET','/crm/dashboard',undefined,staff()),200).data();
+    const metric = record(record(dashboard['metrics'])['newRequests']);
+    const queue = accepted(await https('GET',text(metric,'href').slice(4),undefined,staff()),200).data();
+    expect(queue['refreshed']).toBe(false);
+    expect(queue['snapshot']).toEqual(dashboard);
+    expect(resultItems(queue)).toContainEqual(expect.objectContaining({id}));
+    const card = accepted(await https('GET',`${path}/card`,undefined,staff()),200);
+    expect(card.data()).toMatchObject({ id, provider:'TG', channel:{ provider:'TG' }, status:'NEW', canStartReview:true });
+    expect(resultItems(accepted(await https('GET',`${path}/events`,undefined,staff()),200).data())).toEqual([
+      expect.objectContaining({actorKind:'C',actorChannel:'TG',command:'CreateRepair',version:1}),
+    ]);
+    const commandTag = card.headers['x-command-etag'];
+    if (typeof commandTag !== 'string') { throw new Error('Missing staff command validator'); }
+    await withHttpMatrixActors(db(),fixture.cityId,async actors => {
+      const wrong = {Cookie:actors.wrong.cookie};
+      failure(await https('GET',`${path}/card`,undefined,wrong),404,'NOT_FOUND');
+      const csrf = createHmac('sha256',staffCsrf).update('web-auth-csrf\0').update(actors.wrong.token).digest('base64url');
+      failure(await https('POST',`${path}/commands/start-review`,{}, {
+        ...wrong, 'X-CSRF-Token':csrf, 'Idempotency-Key':randomUUID(), 'If-Match':commandTag,
+      }),404,'NOT_FOUND');
+    });
+    const started = accepted(await https('POST',`${path}/commands/start-review`,{},staffMutation(undefined,commandTag)),200);
+    expect(started.data()).toMatchObject({ status:'MANAGER_REVIEW', version:2 });
+    expect((await app.service.readChannelHistory(input.channel,query)).items).toEqual([
+      { publicNumber:created.publicNumber, clientStatus:'UNDER_REVIEW' },
+    ]);
+    expect(await app.service.submitChannel(input)).toEqual({ ...created,replayed:true });
+
+    const holder = await db().db.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT pg_advisory_xact_lock(foundation.p07_connection_lock_key($1))',[connectionId]);
+      await holder.query("UPDATE foundation.channel_connections SET state='SUSPENDED' WHERE id=$1",[connectionId]);
+      const { rows:[backend] } = await holder.query<{ pid:number }>('SELECT pg_backend_pid() AS pid');
+      if (!backend) { throw new Error('Missing suspension backend'); }
+      const read = app.service.readChannelHistory(input.channel,query).catch((error: unknown) => error);
+      await waitForRequestLock(backend.pid,1);
+      await holder.query('COMMIT');
+      expect(await read).toMatchObject({ code:'NOT_FOUND' });
+    } finally { try { await holder.query('ROLLBACK'); } finally { holder.release(); } }
+  },60000);
 });

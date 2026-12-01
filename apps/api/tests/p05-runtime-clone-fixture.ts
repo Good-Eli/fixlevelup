@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Client } from 'pg';
-import { authFixtureMigrations, installPinnedMigrationHistory } from './auth-db-fixture.js';
+import { installPinnedMigrationHistory, p05FixtureMigrations } from './auth-db-fixture.js';
 import { loadP05LabTarget } from './p05-lab-target.js';
 
 const s3Database = /^fixlevelup_p05_s3tlab_[a-f0-9]{12}$/;
@@ -63,7 +63,7 @@ export async function createP05RuntimeClone() {
   const cloneCluster = `fixlevelup_p05clone_${runId}`;
   const password = process.env['FIXLEVELUP_LAB_FIXTURE_ADMIN_PASSWORD'] ?? '';
   if (!s3Database.test(database) || process.env['FIXLEVELUP_CLUSTER_NAME'] !== sourceCluster
-    || !/^[a-f0-9]{64}$/.test(password) || authFixtureMigrations.length !== 24 || oid < 16384) {
+    || !/^[a-f0-9]{64}$/.test(password) || p05FixtureMigrations.length !== 24 || oid < 16384) {
     throw new Error('Invalid source/clone fixture binding');
   }
 
@@ -101,10 +101,12 @@ export async function createP05RuntimeClone() {
   try {
     const identity = verifyIdentity(await readP05CloneIdentity(operator), cloneMigrator, cloneCluster);
     if (identity.oid !== oid || identity.owner !== migratorRole) { throw new Error('Clone database owner/OID mismatch'); }
-    for (const migration of authFixtureMigrations) {
+    // This clone reproduces the exact P05 snapshot (24 migrations), not the later
+    // P07 family: the clone proof is about the S3 schema, not about P07.
+    for (const migration of p05FixtureMigrations) {
       await operator.query(readFileSync(resolve(migrationRoot, migration, 'migration.sql'), 'utf8'));
     }
-    await installPinnedMigrationHistory(operator);
+    await installPinnedMigrationHistory(operator, p05FixtureMigrations);
   } finally { await operator.end(); }
 
   // No SQL teardown: the parent test runner owns the disposable clone container.

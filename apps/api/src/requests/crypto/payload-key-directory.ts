@@ -51,7 +51,7 @@ const STAGE_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const WRAP_BYTES = 60;
 const MAX_RECORD_BYTES = 384;
-const PAYLOAD_KINDS: ReadonlySet<string> = new Set(['CONTACT', 'ADDRESS', 'DETAILS']);
+const PAYLOAD_KINDS: ReadonlySet<string> = new Set(['CONTACT', 'ADDRESS', 'DETAILS', 'IDENTITY_PHONE']);
 const KNOWN_FILESYSTEMS = new Set([
   0xef53, 0x58465342, 0x9123683e, 0xf2f52010, 0x2fc12fc1, 0x794c7630, // ext*, XFS, Btrfs, F2FS, ZFS, overlay
 ]);

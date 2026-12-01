@@ -139,7 +139,7 @@ try {
     stage = 'standalone real command and observer verification';
     await (await import('./self-check.mjs')).selfCheck(fixture, proofToken, label => { stage = `standalone commands / ${label}`; });
     assertScenario(reports);
-    console.log('P04-04 fixture: PG 18.7 / pinned S0 cap (21 of 24) / real P03/P04 command and authorization / exact observer PASS (no browser scenario)');
+    console.log('P04-04 fixture: PG 18.7 / pinned S0 cap / real P03/P04 command and authorization / exact observer PASS (no browser scenario)');
   } else {
     stage = 'production Next and ephemeral HTTPS ingress';
     const next = childProcess(spawn(process.execPath, ['apps/web/scripts/next.mjs','start','--hostname',host,'--port',String(webPort)], { env, stdio: 'ignore' }));
@@ -155,7 +155,7 @@ try {
     stage = 'production HTTPS browser scenario / exact and denied PostgreSQL evidence';
     await browser(fixture, proofToken);
     assertScenario(reports);
-    console.log('P04-04 browser proof: PG 18.7 / pinned S0 cap (21 of 24) / guarded one-use launch / production Nest + Next / exact item, price, district, coverage, FAQ, contact / denied counts unchanged / unexpected ingress 0');
+    console.log('P04-04 browser proof: PG 18.7 / pinned S0 cap / guarded one-use launch / production Nest + Next / exact item, price, district, coverage, FAQ, contact / denied counts unchanged / unexpected ingress 0');
     console.log(JSON.stringify(reports.filter(r => groups.every(key => r.writes[key]?.exact)).at(-1)));
   }
 } catch {

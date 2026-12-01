@@ -7,7 +7,7 @@ import type { P05BodyOperation, P05Bodies, P05CallbackRequest, P05ManualRequest,
 import type { P05AuthorizationApi, P05Context, SessionProof } from '../../authz/authorization.service.js';
 import { P05CommitUnknown } from '../../authz/authorization.service.js';
 import type { P05Capability } from '../../authz/capability.js';
-import { requireRequestEffectsPool } from '../../infrastructure/admission/pool-guard.js';
+import { requireFormSessionPool, requireRequestEffectsPool } from '../../infrastructure/admission/pool-guard.js';
 import type { GuardedPool } from '../../infrastructure/admission/pool-guard.js';
 import { canonicalJson } from '../../infrastructure/admission/proof.js';
 import type { FormSessionSelectorInput, FormSessionService } from '../../form-session/service.js';
@@ -22,8 +22,8 @@ import { decide, policyPairKey, SUPPORTED_WORKFLOW_VERSIONS } from '../workflow/
 import type { CommandName, DispatchBranch, RequestStatus } from '../workflow/registry.js';
 import { deny, RequestFailure } from './errors.js';
 import type { RequestFailureCode } from './errors.js';
-import { activeReference, boundConsent, confirmEvidence, confirmOffer, currentCity, geoFence,
-  lockConsent, staffEvidenceLive, submitEdge } from './basis.js';
+import { activeReference, confirmEvidence, confirmOffer, currentCity, formBasisOf, geoFence, lockConsent,
+  resolveStaffBasis, staffEvidenceLive, submitEdge } from './basis.js';
 import { readRegistrySearch, readVisibleRegistry } from '../registry/store.js';
 import { readRegistryOptions } from '../registry/options.js';
 import type { RegistryQuery } from '../registry/filters.js';
@@ -38,12 +38,20 @@ import { captureDashboard, dashboardRowsCurrent } from '../dashboard/store.js';
 import { dashboardDto, dashboardPage } from '../dashboard/snapshots.js';
 import type { DashboardSnapshot, DashboardSnapshots, DashboardSubject } from '../dashboard/snapshots.js';
 import type { DashboardLink } from '../dashboard/contract.js';
-import type { ConsentBinding, OfferBasis, RequestOffers, SessionSubmit, StaffEvidence, StaffEvidencePort } from './basis.js';
+import type { ConsentBinding, OfferBasis, RequestOffers, SessionSubmit, StaffEvidence,
+  StaffEvidencePort } from './basis.js';
 import { activePhone, clonePhonePreference, createRequestRow, insertStaffEvidence, modeOf, readContactMode,
-  requestRow, updateRequestRow, writeAddress, writeAppliance, writeContact, writePhone, writePreference } from './store.js';
+  requestRow, updateRequestRow, writeAddress, writeAppliance, writeChannelPreference, writeContact, writePhone,
+  writePreference } from './store.js';
 import type { RequestRow, Revisions, Snapshots } from './store.js';
-import { checkedReceipt, findEvent, findManualEvent, lockStaffCommandKey, replayReceipt, requestRepresentation, writeEffect } from './effects.js';
+import { actorClassOf, checkedReceipt, findEvent, findManualEvent, lockStaffCommandKey, replayReceipt, requestRepresentation, writeEffect } from './effects.js';
 import type { Actor, CommandIdentity, EffectReceipt } from './effects.js';
+import {
+  applyChannelSubmit, findChannelEndpoint, lockReadingBinding, lockReadingConnection, touchIdentityActivity,
+} from './channel.js';
+import { clientStatusOf } from '../history/status.js';
+import { readChannelPage, readCursor, readLimit } from '../history/store.js';
+import type { P07ChannelContext, P07ChannelSubmit, P07HistoryPage, P07SubmitResult } from '@fixlevelup/p03-contracts/p07';
 
 export type FProof = Omit<FormSessionSelectorInput, 'body'>;
 export type FSubmit = 'createCallback' | 'createRepair';
@@ -52,6 +60,7 @@ export type StaffCommand = 'startReview' | 'convertCallback' | 'changeDetails' |
   | 'readyForDispatch' | 'withdrawPhoneStaff' | 'cancelRequestStaff';
 export interface WriteInput { readonly key: string; readonly ifMatch?: string; readonly bytes: Uint8Array }
 export interface WriteResult { readonly receipt: EffectReceipt; readonly replayed: boolean }
+export type SyntheticChannelPort = (context: P07ChannelContext) => boolean;
 export interface CoverageEffect {
   assess(context: { client: PoolClient; actor: P05Context; request: RequestRow; body: P05Bodies['recordCoverage'];
     eventId: string; recheck: () => Promise<Date> }): Promise<{ id: string; expiresAt: Date }>;
@@ -70,6 +79,7 @@ export interface RequestIntakeConfig extends Snapshots {
   readonly contactAudit?: ContactAudit;
   readonly search?: ContactSearchIndex;
   readonly dashboard?: DashboardSnapshots;
+  readonly syntheticChannel?: SyntheticChannelPort;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -144,9 +154,11 @@ const decidePrepared = <T>(fn: Decision<T>, clock: Date): T => fn(clock);
  * an admitted S3 process; no raw environment switch constructs a runtime here. */
 export class RequestIntake {
   private readonly config: RequestIntakeConfig;
+  private readonly hasChannelRequests: boolean;
   constructor(private readonly pool: GuardedPool, private readonly form: FormSessionService,
     private readonly staff: P05AuthorizationApi, config: RequestIntakeConfig) {
     requireRequestEffectsPool(pool);
+    this.hasChannelRequests = requireFormSessionPool(pool) === 'P07';
     if (config.keySlots.environment !== config.environment
       || !UUID.test(config.currentPolicyId) || !UUID.test(config.formSourceEntryId) || !config.supportedPolicies.size) {
       throw new Error('Invalid request intake configuration');
@@ -198,27 +210,22 @@ export class RequestIntake {
     return await this.ruleVersion(client,id) ?? deny('REQUEST_RULES_UNAVAILABLE');
   }
 
-  private async manualBasis(client: PoolClient, row: RequestRow): Promise<Basis> {
-    const { rows: [source] } = await client.query<{ id: string; procedure_revision: string; valid_until: Date }>(`
-      SELECT id,procedure_revision,valid_until FROM foundation.request_staff_evidence
-      WHERE request_id=$1 AND purpose='MANUAL_INTAKE'`, [row.id]);
-    const evidence = source && { id:source.id,procedureRevision:source.procedure_revision,validUntil:source.valid_until };
-    const check = async () => evidence !== undefined && await staffEvidenceLive(client,this.config.staffEvidence,evidence);
-    const allowed = await check();
-    return { historical: allowed, current: allowed, recheck: check, historicalLive: check,
-      expiresAtMs: source?.valid_until.getTime() ?? null, ...(evidence ? {manualEvidence:evidence} : {}) };
-  }
-
+  /**
+   * The FORM base, unchanged from P05. The channel and manual kinds are dispatched by
+   * `resolveStaffBasis` (see `basis.ts`), which is where the "no session edge" case used
+   * to be mis-routed.
+   */
   private async formBasis(client: PoolClient, edge: SessionSubmit): Promise<Basis> {
-    const consent = await boundConsent(client,edge);
-    if (!consent) { return deny('NOT_READY'); }
-    return { historical: consent.granted, current: consent.granted && consent.current, expiresAtMs:null,
-      historicalLive: async () => (await boundConsent(client,edge))?.granted === true,
-      recheck: async () => { const live = await boundConsent(client,edge); return live?.granted === true && live.current; } };
+    return await formBasisOf(client, edge);
   }
 
+  /**
+   * A missing submit edge is not sufficient evidence of no committed effect.
+   *
+   * Kept here rather than moved: it is the F path's own guard, and the channel path
+   * cannot reach it (a channel request has no session to be partial about).
+   */
   private async noPartialForm(client: PoolClient, selector: string): Promise<void> {
-    // A missing submit edge is not sufficient evidence of no committed effect.
     const partial = await client.query(`SELECT e.id FROM foundation.request_events e WHERE e.actor_session_id=$1
       AND e.command IN ('CreateCallback','CreateRepair') LIMIT 1`, [selector]);
     if (partial.rowCount !== 0) { deny('NOT_READY'); }
@@ -443,7 +450,9 @@ export class RequestIntake {
     if (!row || row.city_id !== target.row.city_id) { return deny('NOT_FOUND'); }
     const linked = target.edge;
     if (linked) { await this.knownFormSubmit(client,linked,row); }
-    const basis = linked ? await this.formBasis(client,linked) : await this.manualBasis(client,row);
+    // The basis decides the branch, not the presence of a session edge: a channel
+    // request has no edge and must still be readable.
+    const basis = await resolveStaffBasis(client,row,linked,this.config.staffEvidence,this.hasChannelRequests);
     await staff.recheck();
     return { row,basis };
   }
@@ -487,7 +496,7 @@ export class RequestIntake {
 
   async readStaffCard(proof: SessionProof, id: string) {
     return await this.readCrmTarget(proof, id, async (staff,row,basis) => {
-      const { branch, ...card } = await readCard(staff.client,row);
+      const { branch, ...card } = await readCard(staff.client,row,this.hasChannelRequests);
       let canStartReview = false;
       if (basis.current && branch !== null && (row.status === 'NEW' || row.status === 'CALLBACK_REQUIRED')
         && await staff.hasCityGrant('requests.review',row.city_id)) {
@@ -505,7 +514,7 @@ export class RequestIntake {
   }
 
   async readStaffTimeline(proof: SessionProof, id: string) {
-    return await this.readCrmTarget(proof,id,(staff,row) => readTimeline(staff.client,row),() => ({ items:[] }));
+    return await this.readCrmTarget(proof,id,(staff,row) => readTimeline(staff.client,row,this.hasChannelRequests),() => ({ items:[] }));
   }
 
   async readStaffComments(proof: SessionProof, id: string) {
@@ -566,7 +575,7 @@ export class RequestIntake {
       const evidencePort = this.config.staffEvidence;
       if (evidencePort && !evidencePort.openRegistry) { return deny('NOT_READY'); }
       const isCurrent = await evidencePort?.openRegistry?.(staff.client);
-      return { ...await readVisibleRegistry(staff.client, city, query, isCurrent), isCurrent };
+      return { ...await readVisibleRegistry(staff.client, city, query, isCurrent, this.hasChannelRequests), isCurrent };
     }, ({ items, nextCursor, manualEvidence, isCurrent }, clock) => {
       if (manualEvidence.some(evidence => !(evidence.validUntil.getTime() > clock.getTime()) || !isCurrent?.(evidence))) {
         return deny('NOT_READY');
@@ -602,7 +611,7 @@ export class RequestIntake {
       const isCurrent = await port?.openRegistry?.(staff.client);
       const match = query.kind === 'number' ? { kind:query.kind,key:query.value } as const
         : { kind:query.kind,key:search.token(query.kind,city.cityId,query.value) };
-      return { ...await readRegistrySearch(staff.client,city.cityId,match,isCurrent),isCurrent };
+      return { ...await readRegistrySearch(staff.client,city.cityId,match,isCurrent,this.hasChannelRequests),isCurrent };
     }, ({ items,truncated,manualEvidence,isCurrent }, clock) => {
       if (manualEvidence.some(evidence => !(evidence.validUntil.getTime() > clock.getTime()) || !isCurrent?.(evidence))) {
         return deny('NOT_READY');
@@ -637,11 +646,11 @@ export class RequestIntake {
       const usable = (snapshot: DashboardSnapshot, clock: Date) => cache.live(snapshot)
         && Date.parse(snapshot.material.localDay.to) > clock.getTime() && basisCurrent(snapshot,clock);
       const previous = tryReuse && link ? cache.find(link.snapshot,subject) : undefined;
-      if (previous && await dashboardRowsCurrent(staff.client,city.cityId,previous.material)
+      if (previous && await dashboardRowsCurrent(staff.client,city.cityId,previous.material,this.hasChannelRequests)
         && usable(previous,await staff.recheck())) {
         return (clock:Date) => usable(previous,clock) ? { snapshot:previous,reused:true } : null;
       }
-      const snapshot = cache.issue(subject,await captureDashboard(staff.client,city,isCurrent));
+      const snapshot = cache.issue(subject,await captureDashboard(staff.client,city,isCurrent,this.hasChannelRequests));
       return (clock:Date) => usable(snapshot,clock) ? { snapshot,reused:false } : null;
     },decidePrepared));
     const selected = await run(true) ?? await run(false);
@@ -749,7 +758,12 @@ export class RequestIntake {
     const fullAtStart = await basis.historicalLive();
     if (cmd.match !== requestRepresentation(cmd.actor.kind,row,fullAtStart).etag) { await auth.recheck(); return deny('PRECONDITION_FAILED'); }
     const mode = await modeOf(client,row);
-    const decision = decide({ workflowVersion:workflow, command:cmd.command,actor:cmd.actor.kind === 'F' ? 'F' : 'S',
+    // The workflow class of the actor. `STAFF` is spelled `S` in the registry, and
+    // `C` must stay `C`: collapsing a channel actor into `S` would let a channel
+    // request be judged by the staff rows (docs/P07-01-CONTRACT.md §7.3). A `C` actor
+    // is unreachable in 01a — only the channel service of 01b builds one — but a
+    // wrong default here would be silent.
+    const decision = decide({ workflowVersion:workflow, command:cmd.command,actor:actorClassOf(cmd.actor.kind),
       status:row.status,type:row.type,branch:mode });
     if (decision.decision === 'AWAIT_DEPENDENCY') { return deny('DEPENDENCY_UNAVAILABLE'); }
     if (decision.decision !== 'EXECUTABLE') { return deny('CONFLICT'); }
@@ -884,6 +898,91 @@ export class RequestIntake {
         version:row.row_version,ifMatch:cmd.match }),canonicalIntent:canonicalJson(cmd.body) });
     await insertStaffEvidence(staff.client,row.id,staff.staffId,purpose,evidence);
     return evidence;
+  }
+
+  /**
+   * P07-01b · the first request from a messenger (docs/P07-01-CONTRACT.md §4).
+   *
+   * The service owns exactly two things here: the transaction and the wiring of the
+   * ports. Every step of §4.1 — and its order — lives in `applyChannelSubmit`, so the
+   * sequence can be driven by a test against a real P07 schema, which a method on this
+   * class cannot be (constructing it needs a launcher-minted `ProcessAuthorization`).
+   */
+  async submitChannel(submit: P07ChannelSubmit): Promise<P07SubmitResult> {
+    if (!this.hasChannelRequests) { return deny('CHANNEL_NOT_READY'); }
+    if (submit.proof.method === 'SYNTHETIC_TEST' && (submit.channel.environment !== 'SYNTHETIC'
+      || this.config.syntheticChannel?.(submit.channel) !== true)) { return deny('CHANNEL_PROOF_REQUIRED'); }
+    // 1. The command key is a UUID in the verified account's namespace.
+    if (!UUID.test(submit.idempotencyKey)) { return deny('INVALID_REQUEST'); }
+    return await this.transaction(async (client) => {
+      // 2–4. The same fences every intake path takes, in the same order.
+      await this.config.search?.lock(client);
+      await fenceRead(client);
+      await geoFence(client);
+      const { receipt, replayed } = await applyChannelSubmit(client, {
+        ring: this.config.ring,
+        keySlots: this.config.keySlots,
+        policyId: this.config.currentPolicyId,
+        city: async (inner) => await currentCity(inner),
+        workflow: async (inner, id) => await this.rules(inner, id),
+        target: (workflow) => {
+          const decision = decide({ workflowVersion: workflow, command: 'CreateRepair', actor: 'C', status: null,
+            type: null, branch: 'MESSENGER' });
+          return decision.decision === 'EXECUTABLE' ? decision.target ?? 'NEW' : null;
+        },
+        aggregate: async (inner, input) => {
+          // `createRequestRow` already named the revision ids as the current ones, so
+          // each writer receives exactly the id the request row points at.
+          const contact = input.row.current_contact_revision_id;
+          const address = input.row.current_address_revision_id;
+          const appliance = input.row.current_appliance_revision_id;
+          const preference = input.row.current_preference_revision_id;
+          if (!contact || !address || !appliance || !preference) { return deny('NOT_READY'); }
+          await writeContact(inner, this.config, input.row.id, contact, 1, 'MESSENGER', input.contact);
+          await writeAddress(inner, this.config, input.row, address, 1, input.form.address);
+          await writeAppliance(inner, this.config, input.row.id, appliance, 1, input.form.appliance,
+            input.form.fault);
+          // Every window is stored, stamped with the city timezone; a wish, not a booking.
+          await writeChannelPreference(inner, input.row.id, preference, 1, 'MESSENGER', input.timezone,
+            input.form.preferredWindows ?? []);
+        },
+        ...(this.config.search === undefined ? {} : { search: this.config.search }),
+      }, submit);
+      // The deferred guards judge the whole aggregate here, inside the transaction.
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+      return { applied: true as const, replayed, publicNumber: receipt.publicNumber,
+        clientStatus: clientStatusOf(receipt.status), version: receipt.version };
+    });
+  }
+
+  /**
+   * P07-01b · the account's own history (docs/P07-01-CONTRACT.md §6).
+   *
+   * A read never reveals why it was refused: an unknown subject, a revoked binding
+   * and a suspended connection all end as `NOT_FOUND` (D9). The binding is locked
+   * `FOR SHARE` for the whole read, so a concurrent `SUSPEND` cannot land between the
+   * check and the page — it either waits or the read waits for it.
+   */
+  async readChannelHistory(context: P07ChannelContext,
+    query: { readonly cursor: string | null; readonly limit: number }): Promise<P07HistoryPage> {
+    if (!this.hasChannelRequests) { return deny('NOT_FOUND'); }
+    const limit = readLimit(query.limit);
+    return await this.transaction(async (client) => {
+      const connection = await lockReadingConnection(client, context);
+      const endpoint = await findChannelEndpoint(client, { connectionId: connection.id, subject: context.subject });
+      if (!endpoint || endpoint.state !== 'ACTIVE') { return deny('NOT_FOUND'); }
+      const binding = await lockReadingBinding(client, endpoint.id).catch((error: unknown) => {
+        if (error instanceof RequestFailure && error.code === 'BINDING_REVOKED') { return deny('NOT_FOUND'); }
+        throw error;
+      });
+      const scope = { identityId: binding.identityId, bindingId: binding.id, mode: binding.mode, limit };
+      const position = readCursor(query.cursor, scope);
+      const page = await readChannelPage(client, { identityId: binding.identityId, endpointId: endpoint.id,
+        mode: binding.mode, bindingId: binding.id, position, limit });
+      // Activity moves only on a successful read (core §10 rule 2).
+      await touchIdentityActivity(client, binding.identityId);
+      return page;
+    });
   }
 
   /** Read-only reference predicate for both future admission points. This is

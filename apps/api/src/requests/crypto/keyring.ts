@@ -8,8 +8,15 @@
  * key material is never logged or included in errors.
  */
 
-/** Key purposes are disjoint: a KEK never verifies an HMAC and vice versa. */
-export type KeyPurpose = 'PAYLOAD_KEK' | 'IDEMPOTENCY_HMAC';
+/**
+ * Key purposes are disjoint: a KEK never verifies an HMAC and vice versa.
+ *
+ * `NUMBER_DIGEST` (P07-01) is a third, separate purpose: the phone-number digest
+ * is a lookup key, not an idempotency fingerprint, and it must never share
+ * material with either of the other two — a number digest leaked through one
+ * domain would make every stored number guessable in the other.
+ */
+export type KeyPurpose = 'PAYLOAD_KEK' | 'IDEMPOTENCY_HMAC' | 'NUMBER_DIGEST';
 
 export interface VersionedKey {
   readonly keyId: string;
@@ -32,6 +39,13 @@ export interface KeyringConfig {
   readonly activeKeyId: string;
   /** Active key of the IDEMPOTENCY_HMAC purpose; new digests use this key. */
   readonly activeHmacKeyId: string;
+  /**
+   * Active key of the NUMBER_DIGEST purpose. Absent until a P07 composition
+   * supplies it, so every existing keyring keeps working unchanged; a number
+   * digest is then simply unavailable rather than silently derived from an
+   * unrelated purpose.
+   */
+  readonly activeNumberDigestKeyId?: string;
 }
 
 const KEY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$/;
@@ -64,12 +78,15 @@ function parseKeys(purpose: KeyPurpose, inputs: readonly KeyInput[]): VersionedK
 export function loadKeyring(input: {
   kek: readonly KeyInput[];
   hmac: readonly KeyInput[];
+  numberDigest?: readonly KeyInput[];
   activeKekId: string;
   activeHmacKeyId: string;
+  activeNumberDigestKeyId?: string;
 }): KeyringConfig {
   const keys = [
     ...parseKeys('PAYLOAD_KEK', input.kek),
     ...parseKeys('IDEMPOTENCY_HMAC', input.hmac),
+    ...parseKeys('NUMBER_DIGEST', input.numberDigest ?? []),
   ];
   // Cross-purpose material reuse is forbidden: the same bytes must never
   // appear as a KEK and as an HMAC key (or twice anywhere in the ring).
@@ -82,13 +99,23 @@ export function loadKeyring(input: {
   const activeKek = keys.find((key) => key.purpose === 'PAYLOAD_KEK' && key.keyId === input.activeKekId);
   const activeHmac = keys.find((key) => key.purpose === 'IDEMPOTENCY_HMAC' && key.keyId === input.activeHmacKeyId);
   if (activeKek === undefined || activeHmac === undefined) { throw new KeyringError('MISSING_KEY'); }
-  return Object.freeze({ keys, activeKeyId: activeKek.keyId, activeHmacKeyId: activeHmac.keyId });
+  if (input.activeNumberDigestKeyId !== undefined
+    && !keys.some((key) => key.purpose === 'NUMBER_DIGEST' && key.keyId === input.activeNumberDigestKeyId)) {
+    throw new KeyringError('MISSING_KEY');
+  }
+  return Object.freeze({
+    keys,
+    activeKeyId: activeKek.keyId,
+    activeHmacKeyId: activeHmac.keyId,
+    ...(input.activeNumberDigestKeyId === undefined ? {} : { activeNumberDigestKeyId: input.activeNumberDigestKeyId }),
+  });
 }
 
 /** The key new writes of `purpose` must use. */
 export function activeKey(ring: KeyringConfig, purpose: KeyPurpose): VersionedKey {
-  const target = purpose === 'PAYLOAD_KEK' ? ring.activeKeyId : ring.activeHmacKeyId;
-  const active = ring.keys.find((key) => key.purpose === purpose && key.keyId === target);
+  const target = purpose === 'PAYLOAD_KEK' ? ring.activeKeyId
+    : purpose === 'IDEMPOTENCY_HMAC' ? ring.activeHmacKeyId : ring.activeNumberDigestKeyId;
+  const active = target === undefined ? undefined : ring.keys.find((key) => key.purpose === purpose && key.keyId === target);
   if (active === undefined) { throw new KeyringError('MISSING_KEY'); }
   return active;
 }

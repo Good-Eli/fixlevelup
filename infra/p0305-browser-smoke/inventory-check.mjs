@@ -6,7 +6,7 @@
  *   node infra/p0305-browser-smoke/inventory-check.mjs
  */
 import assert from 'node:assert/strict';
-import { EXCLUDED_P05_MIGRATIONS, SERVER_VERSION_NUM, historyDigestOf, migrationInventory,
+import { EXCLUDED_P05_MIGRATIONS, EXCLUDED_P07_MIGRATIONS, SERVER_VERSION_NUM, historyDigestOf, migrationInventory,
   validateInventory, witnessBoundaryVerdict } from './launch.mjs';
 
 const pins = Array.from({ length: 21 }, (_, index) => ({
@@ -15,6 +15,7 @@ const pins = Array.from({ length: 21 }, (_, index) => ({
 }));
 const prefix = pins.map((pin) => pin.name);
 const chain = [...prefix, ...EXCLUDED_P05_MIGRATIONS];
+const p07Chain = [...chain, ...EXCLUDED_P07_MIGRATIONS];
 let checks = 0;
 const ok = (label) => { checks += 1; console.log(`ok ${label}`); };
 const refuses = (label, run) => {
@@ -30,6 +31,12 @@ assert.equal(accepted.pins.length, 21);
 assert.deepEqual(accepted.excluded, [...EXCLUDED_P05_MIGRATIONS]);
 ok('accepts exactly the pinned 21 prefix + the three reviewed P05 migrations');
 
+const acceptedP07 = validateInventory(p07Chain, pins);
+assert.equal(acceptedP07.chain.length, 30);
+assert.deepEqual(acceptedP07.pins, pins);
+assert.deepEqual(acceptedP07.excluded, [...EXCLUDED_P05_MIGRATIONS, ...EXCLUDED_P07_MIGRATIONS]);
+ok('accepts the exact P07 continuation and keeps the S0 applied prefix');
+
 // The excluded suffix is exactly the reviewed P05 layers, in order.
 assert.equal(EXCLUDED_P05_MIGRATIONS.length, 3);
 ok('excludes exactly three reviewed P05 migrations');
@@ -38,6 +45,12 @@ ok('excludes exactly three reviewed P05 migrations');
 refuses('refuses a 21-directory chain', () => validateInventory(prefix, pins));
 refuses('refuses a 23-directory chain', () => validateInventory(chain.slice(0, 23), pins));
 refuses('refuses an unknown extra migration', () => validateInventory([...chain, '20261126000100_unknown_layer'], pins));
+refuses('refuses a partial P07 continuation', () => validateInventory(p07Chain.slice(0, -1), pins));
+refuses('refuses a replaced P07 migration', () =>
+  validateInventory([...p07Chain.slice(0, -1), '20261201000600_p07_unknown'], pins));
+refuses('refuses an extra migration after P07', () => validateInventory([...p07Chain, '20261201000700_unknown_layer'], pins));
+refuses('refuses reordered P07 migrations', () =>
+  validateInventory([...chain, ...EXCLUDED_P07_MIGRATIONS.toReversed()], pins));
 refuses('refuses an unsorted chain', () => validateInventory([chain[1], chain[0], ...chain.slice(2)], pins));
 refuses('refuses a renamed 022 layer', () => validateInventory([...prefix,
   '20261123000100_request_intake_foundations', EXCLUDED_P05_MIGRATIONS[1], EXCLUDED_P05_MIGRATIONS[2]], pins));
@@ -54,12 +67,13 @@ refuses('refuses a non-hex pin checksum', () => validateInventory(chain, [{ ...p
 
 // The real tree must satisfy the same contract, with byte-verified checksums.
 const real = await migrationInventory();
-assert.equal(real.chain.length, 24);
+assert.equal(real.chain.length, 30);
 assert.equal(real.pins.length, 21);
 assert.equal(real.scripts.length, 21);
-assert.deepEqual(real.excluded, [...EXCLUDED_P05_MIGRATIONS]);
-assert.equal(real.chain.at(-1), '20261125000100_request_intake_effects');
-ok('real tree is exactly 24 migrations with the pinned 21 prefix and reviewed P05 suffix');
+assert.deepEqual(real.excluded, [...EXCLUDED_P05_MIGRATIONS, ...EXCLUDED_P07_MIGRATIONS]);
+assert.equal(real.chain[23], '20261125000100_request_intake_effects');
+assert.equal(real.chain.at(-1), '20261201000600_p07_acl');
+ok('real tree has the pinned 21 prefix and both reviewed continuations');
 
 /** ---------------------------------------------------------------------------
  * Witness-backend bound re-proof (task-22). Two pure contracts, no database:

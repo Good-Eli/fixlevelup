@@ -27,15 +27,45 @@ const expectedSteps = [
   '20261124000100_form_session_foundation',
   '20261125000100_request_intake_effects',
 ];
-function discoverMigrations(): readonly string[] {
-  const dirs = readdirSync(migrationRoot, { withFileTypes: true })
+/**
+ * P07-01a: the channel identity chain that continues the P05 snapshot. It is kept
+ * as a separate list on purpose. `authFixtureMigrations` is the historical P05
+ * chain that every P05/P06 fixture and every S0–S3 profile cap addresses; folding
+ * the P07 migrations into it would silently move those boundaries and turn an S3
+ * proof into a P07 one.
+ */
+const expectedP07Steps = [
+  '20261201000100_p07_channel_identity',
+  '20261201000200_p07_channel_consent',
+  '20261201000300_p07_request_origin',
+  '20261201000400_p07_actor_channel',
+  '20261201000500_p07_channel_sources',
+  '20261201000600_p07_acl',
+];
+function discoverAllMigrations(): readonly string[] {
+  return readdirSync(migrationRoot, { withFileTypes: true })
     .filter(entry => entry.isDirectory() && /^\d{14}_/.test(entry.name)).map(entry => entry.name).sort();
-  if (dirs.length !== expectedSteps.length || !expectedSteps.every((step, i) => dirs[i] === step)) {
+}
+/** The exact P05 prefix; every S0–S3 cap and every P05/P06 fixture addresses it. */
+function discoverMigrations(): readonly string[] {
+  const dirs = discoverAllMigrations();
+  if (dirs.length < expectedSteps.length || !expectedSteps.every((step, i) => dirs[i] === step)) {
     throw new Error('Unexpected auth fixture migration chain');
   }
-  return Object.freeze(dirs);
+  return Object.freeze(dirs.slice(0, expectedSteps.length));
 }
 export const authFixtureMigrations = discoverMigrations();
+/** The same historical P05 snapshot, under its profile name (S3 = 24 migrations). */
+export const p05FixtureMigrations: readonly string[] = authFixtureMigrations;
+/** The full chain including the P07 family; the P07 profile is admitted on it. */
+export const p07FixtureMigrations: readonly string[] = (() => {
+  const dirs = discoverAllMigrations();
+  const expected = [...expectedSteps, ...expectedP07Steps];
+  if (dirs.length !== expected.length || !expected.every((step, i) => dirs[i] === step)) {
+    throw new Error('Unexpected P07 fixture migration chain');
+  }
+  return Object.freeze(dirs);
+})();
 
 export async function migrateAuthFixture(db: Client, database: string, capBefore?: string): Promise<void> {
   // Isolation guard: only an allowlisted disposable database may be migrated by a fixture.
@@ -51,9 +81,53 @@ export async function migrateAuthFixture(db: Client, database: string, capBefore
   }
 }
 
+/**
+ * Applies the whole chain including the P07 family. Same isolation guard as
+ * `migrateAuthFixture`: only an allowlisted disposable database is migrated, and
+ * the caller has already proved its own connection identity.
+ */
+export async function migrateP07Fixture(db: Client, database: string): Promise<void> {
+  if (process.env['FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS'] !== '1'
+    || !/^fixlevelup_(bootstrap|recovery|web_auth|auth_e2e|legal|configuration)_test_[a-f0-9]{24}$/.test(database)
+    || (await db.query<{ db: string }>('SELECT current_database() AS db')).rows[0]?.db !== database) {
+    throw new Error('Refusing non-isolated P07 fixture');
+  }
+  for (const migration of p07FixtureMigrations) {
+    await db.query(readFileSync(resolve(migrationRoot, migration, 'migration.sql'), 'utf8'));
+  }
+}
+
+/**
+ * Applies the P07 chain UP TO (exclusive) `stopBefore`, and returns the remaining
+ * migrations so a caller can continue the very same chain later. This is what makes
+ * an upgrade provable: a row written on the old schema is then judged by the new
+ * constraints of the next migration, instead of the test asserting on a schema that
+ * never saw the row.
+ */
+export async function migrateP07FixtureUntil(db: Client, database: string,
+  stopBefore: string): Promise<readonly string[]> {
+  if (process.env['FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS'] !== '1'
+    || !/^fixlevelup_(bootstrap|recovery|web_auth|auth_e2e|legal|configuration)_test_[a-f0-9]{24}$/.test(database)
+    || (await db.query<{ db: string }>('SELECT current_database() AS db')).rows[0]?.db !== database) {
+    throw new Error('Refusing non-isolated P07 upgrade fixture');
+  }
+  const stop = p07FixtureMigrations.indexOf(stopBefore);
+  if (stop < 1) { throw new Error(`Unknown P07 chain stop: ${stopBefore}`); }
+  for (const migration of p07FixtureMigrations.slice(0, stop)) {
+    await db.query(readFileSync(resolve(migrationRoot, migration, 'migration.sql'), 'utf8'));
+  }
+  return Object.freeze(p07FixtureMigrations.slice(stop));
+}
+
+/** Applies the named remainder of the chain, in order. */
+export async function migrateP07FixtureRest(db: Client, migrations: readonly string[]): Promise<void> {
+  for (const migration of migrations) {
+    await db.query(readFileSync(resolve(migrationRoot, migration, 'migration.sql'), 'utf8'));
+  }
+}
+
 /** SHA-256 of the migration script with the newline form normalized, so the
- * pinned manifest does not depend on the checkout's CRLF/LF representation. */
-function migrationChecksum(migration: string): string {
+ * pinned manifest does not depend on the checkout's CRLF/LF representation. */function migrationChecksum(migration: string): string {
   const sql = readFileSync(resolve(migrationRoot, migration, 'migration.sql'), 'utf8').replaceAll('\r\n', '\n');
   return createHash('sha256').update(sql, 'utf8').digest('hex');
 }

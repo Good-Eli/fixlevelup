@@ -23,7 +23,7 @@ import type { PoolClient } from 'pg';
 import { describe } from 'vitest';
 import { bootstrapFirstAdmin } from '../src/staff/bootstrap.js';
 import { beginLegalTransaction } from '../src/settings/legal/legal-tx.js';
-import { authFixtureMigrations } from './auth-db-fixture.js';
+import { authFixtureMigrations, p07FixtureMigrations } from './auth-db-fixture.js';
 import { OwnedTestDatabase, fixtureCredentials } from './owned-test-database.js';
 
 const root = resolve(import.meta.dirname, '../../..');
@@ -53,6 +53,13 @@ export async function startLegalDatabase(): Promise<LegalFixtureDatabase> {
   if (process.env['FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS'] !== '1') {
     throw new Error('Refusing non-isolated legal fixture');
   }
+  // P07-01a: the same suite must also prove that the FORM branch of the consent
+  // guard behaves exactly as before on the P07 schema. `FIXLEVELUP_P07_SCHEMA=1`
+  // applies the whole chain (including the P07 family) instead of the P05 snapshot;
+  // the ports, the assertions and the runtime role stay identical, so a behaviour
+  // change in either branch fails the same test twice.
+  const p07 = process.env['FIXLEVELUP_P07_SCHEMA'] === '1';
+  const chain = p07 ? p07FixtureMigrations : authFixtureMigrations;
   const name = `fixlevelup_legal_test_${randomBytes(12).toString('hex')}`;
   if (!/^fixlevelup_legal_test_[a-f0-9]{24}$/.test(name)) {
     throw new Error('Invalid legal fixture database name');
@@ -80,7 +87,7 @@ export async function startLegalDatabase(): Promise<LegalFixtureDatabase> {
       throw new Error('Fixture database mismatch');
     }
     await migrator.query('CREATE SCHEMA foundation AUTHORIZATION fixlevelup_migrator');
-    for (const migration of authFixtureMigrations) {
+    for (const migration of chain) {
       await migrator.query(readFileSync(resolve(migrationRoot, migration, 'migration.sql'), 'utf8'));
     }
     // The 009 deferred invariants require a live administrator with a web credential

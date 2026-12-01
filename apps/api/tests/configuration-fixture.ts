@@ -21,7 +21,7 @@ import { Client, Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { describe } from 'vitest';
 import { bootstrapFirstAdmin } from '../src/staff/bootstrap.js';
-import { authFixtureMigrations, installPinnedMigrationHistory, migrateAuthFixture } from './auth-db-fixture.js';
+import { authFixtureMigrations, installPinnedMigrationHistory, migrateAuthFixture, migrateP07Fixture, p07FixtureMigrations } from './auth-db-fixture.js';
 import { fixtureCredentials, maintenanceOpener, OwnedTestDatabase } from './owned-test-database.js';
 
 export const configurationIntegration = process.env['FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS'] === '1'
@@ -63,12 +63,22 @@ export async function openConfigurationMaintenanceClient(): Promise<Client> {
  * `database` name matches the auth-fixture guard pattern so `migrateAuthFixture`
  * accepts it. `capBefore` optionally stops the chain before the named migration
  * (exclusive), reproducing an older schema profile for baseline proofs.
+ *
+ * `profile: 'P07'` applies the whole chain including the P07 family, which is what
+ * the P07 physical profile is admitted on. The default stays the historical P05
+ * snapshot (S3): the P05/P06 suites keep their exact caps and are never migrated
+ * past them by accident.
  */
-export async function createConfigurationFixture(options: { readonly capBefore?: string } = {}): Promise<ConfigurationFixture> {
+export async function createConfigurationFixture(
+  options: { readonly capBefore?: string; readonly profile?: 'P05' | 'P07' } = {},
+): Promise<ConfigurationFixture> {
   // Explicit opt-in is checked before any database is created, so an accidental
   // call in a normal test run cannot provision anything.
   if (process.env['FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS'] !== '1') {
     throw new Error('Configuration fixture requires FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS=1');
+  }
+  if (options.profile === 'P07' && options.capBefore !== undefined) {
+    throw new Error('The P07 profile is applied as a whole chain; capBefore is a P05 option');
   }
   const { migrator: migratorPassword, runtime: runtimePassword } = fixtureCredentials();
   const capIndex = options.capBefore === undefined ? -1 : authFixtureMigrations.indexOf(options.capBefore);
@@ -98,7 +108,10 @@ export async function createConfigurationFixture(options: { readonly capBefore?:
     const fixtureClient = new Client({ ...connection, database, user: 'fixlevelup_migrator', password: migratorPassword });
     try {
       await fixtureClient.connect();
-      if (chain) {
+      if (options.profile === 'P07') {
+        await migrateP07Fixture(fixtureClient, database);
+        await installPinnedMigrationHistory(fixtureClient, p07FixtureMigrations);
+      } else if (chain) {
         // Same isolation guard as migrateAuthFixture, applied to the capped chain.
         // (The opt-in env was checked by the caller above; here only the disposable
         // name pattern and the actual connection identity are re-proved.)

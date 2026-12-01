@@ -1,4 +1,5 @@
 import { decodeP05Response, decodeP05StaffRequestData, parseP05Etag, P05_RESPONSE_BYTES } from '@fixlevelup/p03-contracts/p05';
+import type { P05ChannelProvider } from '@fixlevelup/p03-contracts/p05';
 import { boundedResponseText } from '../access/p0305-client';
 
 export class RegistryError extends Error {}
@@ -135,6 +136,17 @@ function cardTimestamp(value: unknown): value is string {
     && Number.isFinite(Date.parse(value));
 }
 
+function channelProvider(value: unknown): value is P05ChannelProvider {
+  return value === 'TG' || value === 'VK' || value === 'MAX';
+}
+
+function readCardChannel(value: unknown) {
+  if (value === null) { return null; }
+  const { provider } = cardObject(value, ['provider']);
+  if (!channelProvider(provider)) { throw new RequestCardError('Некорректный канал заявки.'); }
+  return { provider };
+}
+
 function requestPath(id: string, resource: string) {
   if (!requestUuid.test(id)) {
     throw new RequestCardError('Заявка недоступна.');
@@ -169,13 +181,15 @@ export async function readRequestCard(id: string, signal: AbortSignal) {
     return { kind: 'restricted' as const, version };
   }
 
-  const { createdAt, contactMode, provider, facts, canStartReview, unavailable, ...fields } = cardObject(data,
-    ['id', 'publicNumber', 'type', 'status', 'version', 'createdAt', 'contactMode', 'provider', 'facts', 'canStartReview', 'unavailable']);
+  const keys = ['id', 'publicNumber', 'type', 'status', 'version', 'createdAt', 'contactMode', 'provider', 'facts', 'canStartReview', 'unavailable'];
+  const hasChannel = data !== null && typeof data === 'object' && Object.hasOwn(data, 'channel');
+  if (hasChannel) { keys.push('channel'); }
+  const { createdAt, contactMode, provider, channel, facts, canStartReview, unavailable, ...fields } = cardObject(data, keys);
   const card = decodeP05StaffRequestData(fields);
   const sections = cardObject(unavailable, Object.keys(unavailableSections));
   if (!('id' in card) || card.id !== id || !cardTimestamp(createdAt) || typeof canStartReview !== 'boolean'
     || (contactMode !== null && contactMode !== 'PHONE' && contactMode !== 'CHANNEL')
-    || (provider !== null && provider !== 'TG' && provider !== 'VK' && provider !== 'MAX')
+    || (provider !== null && !channelProvider(provider))
     || Object.entries(sections).some(([key, value]) => value !== 'not_ready'
       && (value !== 'available' || (key !== 'comments' && key !== 'contactDetails')))) {
     throw new RequestCardError('Некорректный ответ карточки заявки.');
@@ -190,6 +204,7 @@ export async function readRequestCard(id: string, signal: AbortSignal) {
   const addComment = commentsAvailable && commandEtag && commentCsrf && csrfToken.test(commentCsrf)
     ? { etag: commandEtag, csrf: commentCsrf } : null;
   return { kind: 'full', ...card, createdAt, contactMode, provider, facts: readCardFacts(facts), canStartReview, startReview,
+    ...(hasChannel ? { channel: readCardChannel(channel) } : {}),
     commentsAvailable, contactDetailsAvailable, addComment } as const;
 }
 
@@ -291,19 +306,30 @@ export async function startRequestReview(
   }
 }
 
+type RequestEvent = { version: number; label: string; createdAt: string }
+  & ({ actorKind: 'F' | 'STAFF' } | { actorKind: 'C'; actorChannel: P05ChannelProvider });
+
 export async function readRequestEvents(id: string, signal: AbortSignal) {
   const { data } = await readCardData(id, 'events', signal);
   const { items } = cardObject(data, ['items']);
   if (!Array.isArray(items) || items.length > 100) { throw new RequestCardError('Некорректный ответ истории заявки.'); }
-  return items.map((item: unknown) => {
-    const { version, command, actorKind, createdAt } = cardObject(item, ['version', 'command', 'actorKind', 'createdAt']);
-    if (typeof command !== 'string' || !Object.hasOwn(eventLabels, command) || (actorKind !== 'F' && actorKind !== 'STAFF')
-      || !cardTimestamp(createdAt)) {
+  return items.map((item: unknown): RequestEvent => {
+    const keys = ['version', 'command', 'actorKind', 'createdAt'];
+    if (item && typeof item === 'object' && 'actorKind' in item && item.actorKind === 'C') {
+      keys.push('actorChannel');
+    }
+    const { version, command, actorKind, createdAt, actorChannel } = cardObject(item, keys);
+    if (typeof command !== 'string' || !Object.hasOwn(eventLabels, command) || !cardTimestamp(createdAt)) {
       throw new RequestCardError('Некорректная запись истории заявки.');
     }
-    return {
+    const event = {
       version: decodeP05StaffRequestData({ version }).version,
-      label: eventLabels[command as keyof typeof eventLabels], actorKind, createdAt,
+      label: eventLabels[command as keyof typeof eventLabels], createdAt,
     };
+    if (actorKind === 'F' || actorKind === 'STAFF') { return { ...event, actorKind }; }
+    if (actorKind === 'C' && command === 'CreateRepair' && version === 1 && channelProvider(actorChannel)) {
+      return { ...event, actorKind, actorChannel };
+    }
+    throw new RequestCardError('Некорректная запись истории заявки.');
   });
 }

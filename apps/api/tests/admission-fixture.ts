@@ -33,6 +33,8 @@ import { loadControlContour } from '../src/infrastructure/admission/control-cont
 import { decideLaunch } from '../src/infrastructure/admission/launcher.js';
 import type { ExpectedChild, LauncherDeps } from '../src/infrastructure/admission/launcher.js';
 import type { DatabaseConfig } from '../src/infrastructure/database/runtime-database.js';
+import { p07HistoryHeadMatches, P07_HISTORY_MANIFEST_DIGEST, P07_PHYSICAL_CONTRACT_DIGEST }
+  from '../src/infrastructure/database/p07-profile-catalog.js';
 import { authFixtureMigrations, verifyOperatorMigrationHistory } from './auth-db-fixture.js';
 import { testLaunchChannel, withTestLaunchChannel } from './admission-transport-fixture.js';
 import type { LauncherChannel } from '../src/infrastructure/admission/private-launch-channel.js';
@@ -120,23 +122,25 @@ async function pinLauncherIdentity(launcher: PoolClient, database: string): Prom
 
 interface PhysicalState {
   /** The schema profile the target database actually is. */
-  readonly profile: 'S0' | 'S1' | 'S2' | 'S3';
+  readonly profile: 'S0' | 'S1' | 'S2' | 'S3' | 'P07';
   /** True when the migration chain has been applied (`foundation.staff` exists). */
   readonly migrated: boolean;
 }
 
 /** Detects the ACTUAL physical profile and whether migrations already ran. */
 async function detectPhysicalState(launcher: PoolClient): Promise<PhysicalState> {
-  const { rows } = await launcher.query<{ has_staff: boolean; has_requests: boolean; has_form_groups: boolean; has_effects: boolean }>(
+  const { rows } = await launcher.query<{ has_staff: boolean; has_requests: boolean; has_form_groups: boolean;
+    has_effects: boolean; has_p07: boolean }>(
     `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='foundation' AND c.relname='staff') AS has_staff,
        EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='foundation' AND c.relname='requests') AS has_requests,
        EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='foundation' AND c.relname='form_browser_groups') AS has_form_groups,
-       to_regclass('foundation.request_command_receipts') IS NOT NULL AS has_effects`);
+       to_regclass('foundation.request_command_receipts') IS NOT NULL AS has_effects,
+       to_regclass('foundation.channel_connections') IS NOT NULL AS has_p07`);
   const row = rows[0];
-  const profile: 'S0' | 'S1' | 'S2' | 'S3' = row?.has_effects === true ? 'S3'
+  const profile: PhysicalState['profile'] = row?.has_p07 === true ? 'P07' : row?.has_effects === true ? 'S3'
     : row?.has_form_groups === true ? 'S2' : row?.has_requests === true ? 'S1' : 'S0';
   return { profile, migrated: row?.has_staff === true };
 }
@@ -158,7 +162,8 @@ const profileContractPredicates: Record<'S0' | 'S1' | 'S2' | 'S3', readonly stri
  * fact the launcher carries in the signed proof. Tests derive it from the
  * profile instead of random bytes, so the proof is reproducible.
  */
-export function physicalContractDigestOf(profile: 'S0' | 'S1' | 'S2' | 'S3'): string {
+export function physicalContractDigestOf(profile: PhysicalState['profile']): string {
+  if (profile === 'P07') { return P07_PHYSICAL_CONTRACT_DIGEST; }
   const predicates = profileContractPredicates[profile];
   return createHash('sha256')
     .update(`p05/physical-contract/v1/${profile}\n${predicates.join('\n')}`, 'utf8')
@@ -423,7 +428,8 @@ export async function holdFixtureWitness(
     // request-intake foundation exists, S0 for a pre-P05 chain (e.g. the dev
     // database). The exact-profile verifier refuses a mismatch, so the fixture
     // must state the true profile.
-    const profile: 'S0' | 'S1' | 'S2' | 'S3' = forceProfile ?? state.profile;
+    const profile = forceProfile ?? state.profile;
+    if (profile === 'P07') { throw new Error('P07 fixture requires the verified launcher protocol'); }
     // Per-instance witness key (§7): derived from the pinned instanceId, so the
     // loader (which derives from the env instanceId) and this fixture agree, and
     // independent launcher sessions never contend for one exclusive key.
@@ -459,7 +465,7 @@ export async function admitFixture(holder: Pool | Client, database: string, cons
 }
 export interface VerifiedAdmissionOptions {
   /** Force the proof profile (negative drift tests). Default: the actual profile. */
-  readonly profile?: 'S0' | 'S1' | 'S2' | 'S3';
+  readonly profile?: PhysicalState['profile'];
   readonly consumerKind?: ConsumerKind;
   /** Expected operator migration manifest (default: the full pinned chain). */
   readonly expectedMigrations?: readonly string[];
@@ -508,11 +514,18 @@ export async function issueVerifiedLaunch(
       AND current_setting('server_version_num') = '180007'
       AND pg_catalog.to_regnamespace('launch_control') IS NULL AS valid`, [database, cluster]);
     if (rows[0]?.valid !== true) { throw new Error('Unable to attest isolated application preflight'); }
-    const history = await verifyOperatorMigrationHistory(launcher, options.expectedMigrations ?? authFixtureMigrations);
-    if (!history.ok) { throw new Error('Operator preflight history verification failed'); }
     const identity = await pinLauncherIdentity(launcher, database);
     const state = await detectPhysicalState(launcher);
     const profile = options.profile ?? state.profile;
+    const history = profile === 'P07'
+      ? {
+          ok: await p07HistoryHeadMatches(launcher)
+            && (options.expectedMigrations === undefined
+              || (await verifyOperatorMigrationHistory(launcher, options.expectedMigrations)).ok),
+          historyManifestDigest: P07_HISTORY_MANIFEST_DIGEST,
+        }
+      : await verifyOperatorMigrationHistory(launcher, options.expectedMigrations ?? authFixtureMigrations);
+    if (!history.ok) { throw new Error('Operator preflight history verification failed'); }
     const expected = {
       ...randomFacts(consumerKind, {
         historyManifestDigest: history.historyManifestDigest,

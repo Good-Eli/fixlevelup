@@ -129,13 +129,17 @@ FROM foundation.identity_activity a WHERE a.identity_id = $I;
 | Гонка первого обращения | параллельное открытие периода на `d` | проигравший получает отказ | `IDENTITY_CONFLICT` (409) |
 | Не группа | `own(I) ∩ OPEN = ∅`, но `∃ OPEN` у другого участника группы | это **не** конфликт: основание Б2 отсутствует, решение уходит в Б3 | — |
 
-Правило ядра §11 сохраняется: отказ в доступе к чужой истории — всегда `404`, никогда `403` ([ядро §11](P07-CORE-CONTRACT.md#12-таблицы1)).
+Правило ядра §11 сохраняется: отказ в доступе к чужой истории — всегда `404`, никогда `403` ([ядро §11](P07-CORE-CONTRACT.md#12-таблицы)).
 
 ### 3.6. Блокировки, транзакция, изолированная идентичность
 
-Порядок блокировок: `доказательство → advisory(номер) → advisory(endpoint) → channel_endpoints → phone_identity_numbers → endpoint_bindings → identity_activity → identity_continuations → audit/outbox`. Все записи решения, привязки, активности и аудита выполняются в одной транзакции с `SET LOCAL synchronous_commit=on`, как принято в приёме ([service.ts:160-184](../apps/api/src/requests/intake/service.ts#L160)). Незавершённый исход не оставляет частичных прав: откат и `NOT_READY` (503) без раскрытия причины.
+Порядок блокировок: `advisory(подключение, shared) → advisory(номер) → advisory(endpoint) → channel_endpoints → phone_identity_numbers → endpoint_bindings → identity_activity → identity_continuations → audit/outbox`. Все записи решения, привязки, активности и аудита выполняются в одной транзакции с `SET LOCAL synchronous_commit=on`, как принято в приёме ([service.ts:160-184](../apps/api/src/requests/intake/service.ts#L160)). Незавершённый исход даёт откат и `NOT_READY` (503).
 
-Изоляция создаёт `foundation.phone_identities` **без** строки `phone_identity_numbers`: открытый период на `d` уже принадлежит другой идентичности, а частичный уникальный индекс запрещает второй ([ядро §1.2](P07-CORE-CONTRACT.md#12-таблицы)). Следствия, обязательные для каждого потребителя: привязка `endpoint_bindings(E → I_new)` допустима, так как FK требует только `phone_identities`; заявки нового абонента получают `identity_id = I_new` и не видят прежнюю историю; период владения открывается позже — при фиксации перевыдачи (§3.4) или освобождении номера; `identity_activity` для `I_new` создаётся сразу с `last_qualified_at = T0`, иначе Б3 для него навсегда останется `UNKNOWN_ACTIVITY`.
+Изоляция Б3 создаёт `foundation.phone_identities` без строки `phone_identity_numbers`: открытый период номера уже принадлежит другой идентичности, а частичный уникальный индекс запрещает второй. Создаются привязка `endpoint_bindings(E → I_new)` и активность `identity_activity` для `I_new`. Новые заявки относятся к `I_new`. При неоднозначности или конфликте нейтральный отказ §3.5 закрывает текущую отправку, а подтверждённая перевыдача проходит отдельную ветвь Б4.
+
+Для оформления в изолированной истории Б3 миграция 031 дополняет guard создания заявки. После вставки активной привязки сервер фиксирует в решении `B3 / ISOLATED` её `isolated_binding_id`. Guard требует совпадения решения с `origin.binding_id`, `origin.endpoint_id`, `origin.identity_id = decision.created_identity_id` и `proof.number_digest = decision.number_digest`. Доказательство относится к текущему подключению и погашено этой заявкой. Может использоваться новое доказательство того же номера. При открытом периоде применяется сверка с периодом. При отзыве привязки или открытии периода с другим номером решение об изоляции больше не даёт основания для создания.
+
+Фиксация Б4 под блокировкой номера отзывает прежние привязки к закрываемому периоду и основанные на старых решениях Б3 привязки этого номера. Действующий доступ подтверждённого нового владельца строится на открытом новом периоде. Это сохраняет изоляцию прежних заявок.
 
 ## 4. Б3.1 — подтверждение из прежнего аккаунта
 
@@ -255,7 +259,7 @@ SELECT request.public_number::text, request.status, request.created_at
 
 ## 6. DDL
 
-Полный SQL срезов 02: 031 (02a) и 032 (02b), продолжают 025–030 ядра ([ядро §12](P07-CORE-CONTRACT.md#12-таблицы9)).
+Полный SQL срезов 02: 031 (02a) и 032 (02b), продолжают 025–030 ядра ([ядро §12](P07-CORE-CONTRACT.md#12-таблицы)).
 
 ```sql
 -- 031 · календарная арифметика: единственная реализация порогов Б3 и Б3.1.
@@ -285,6 +289,7 @@ CREATE TABLE foundation.identity_continuations (
         'UNKNOWN_ACTIVITY','AMBIGUOUS','CONFLICT','REISSUED','BINDING_REVOKED','NUMBER_CHANGED')),
     number_digest bytea NOT NULL CHECK (octet_length(number_digest)=32),
     proof_id uuid NOT NULL REFERENCES foundation.channel_proofs(id),
+    isolated_binding_id uuid UNIQUE REFERENCES foundation.endpoint_bindings(id),
     activity_at timestamptz,
     threshold_at timestamptz,
     threshold_months integer CHECK (threshold_months BETWEEN 1 AND 120),
@@ -292,6 +297,7 @@ CREATE TABLE foundation.identity_continuations (
     CHECK (identity_id IS NOT NULL),
     CHECK ((outcome='CONTINUED') = (created_identity_id IS NULL)
        AND identity_id IS DISTINCT FROM created_identity_id),
+    CHECK ((rule='B3' AND outcome='ISOLATED') = (isolated_binding_id IS NOT NULL)),
     CHECK ((threshold_at IS NULL) = (threshold_months IS NULL)),
     -- D46: неизвестная активность — законный результат Б3, а не ошибка.
     -- Порог в этом случае не вычисляется (нет строки активности), поэтому
@@ -524,7 +530,7 @@ export interface IdentityContinuationApi {
 | Файл | Что доказывает |
 |---|---|
 | `apps/api/tests/p07-continuation-unit.test.ts` | Календарная арифметика: 31 января + 1 месяц → 28/29 февраля; 31 августа + 6 → последний день февраля; равенство порогу = отсутствие; разные длины месяцев; `T0` в UTC |
-| `apps/api/tests/p07-continuation-db.test.ts` | Б2 продолжает при открытой собственной заявке после порога; заявка соседа по группе основания не даёт; Б3 изолирует до/ровно/после порога; изолированная идентичность создаётся без периода владения |
+| `apps/api/tests/p07-continuation-db.test.ts` | Б2 продолжает при открытой собственной заявке после порога. Б3 продолжает до порога и изолирует на пороге и после. Заявка с подходящим решением Б3 сохраняется без периода владения и без доступа к старой истории. Чужое решение, несовпадение digest, отзыв привязки и использование старого решения после Б4 отвергаются |
 | `apps/api/tests/p07-continuation-conflict-db.test.ts` | Несколько кандидатов, привязка к другой идентичности, противоречивые подтверждения, отозванная привязка — каждая ветка отвергается отдельно; откат не оставляет привязки и активности |
 | `apps/api/tests/p07-reissue-db.test.ts` | Перевыдача блокирует Б2 при открытой заявке; старая строка периода не изменена; новый абонент обслуживается отдельно; повтор прежнего доказательства даёт `BINDING_REVOKED` |
 | `apps/api/tests/p07-link-confirmation-db.test.ts` | Б3.1: успех после порога неактивности, отказ ровно на границе окна и после, несовпадение ID или номера, повтор не расширяет права, отзыв привязки между вызовами, подмена целевого аккаунта |

@@ -14,7 +14,7 @@
 
 | Область | Содержание | Источник |
 |---|---|---|
-| Схема БД | Миграции 025–028, 030 по [ядру §12](P07-CORE-CONTRACT.md#12-таблицы5); провижининг 029 | ядро §1–§6, §12 |
+| Схема БД | Миграции 025–030, включая системные метки источников в 029 и отдельный физический профиль P07 | [Ядро §12](P07-CORE-CONTRACT.md#12-порядок-миграций) |
 | Workflow | Строка `CreateRepair` для актора `C`, без версионирования (D5) | ядро §5.1, D5 |
 | Создание заявки | Одна транзакция: доказательство → идентичность → согласие → заявка → эффекты | спека §17–19 |
 | Идемпотентность | Ключ в пространстве `C:<endpoint_id>`, повтор, конфликт содержимого | ядро §7 |
@@ -196,7 +196,7 @@ export interface P07HistoryPage {
 | 2 | Fence поиска (shared) | `this.config.search?.lock(client)` — [search/index.ts:39](../apps/api/src/requests/search/index.ts#L39) | `NOT_READY` |
 | 3 | Fence каталога (shared) | `fenceRead(client)` — [transaction.ts:73](../apps/api/src/catalog/transaction.ts#L73) | `NOT_READY` |
 | 4 | Geo-fence (shared) | `geoFence(client)` — [basis.ts:14](../apps/api/src/requests/intake/basis.ts#L14) | `NOT_READY` |
-| 5 | Проверить подключение и сериализовать команду | Проверить действующее подключение и совпадение доверенных `provider/environment`. Взять блокировку команды по `connectionId + subject + operation + key` и проверить повтор по §4.3. Endpoint на этом шаге только читается для поиска receipt | `CHANNEL_NOT_READY`, `CHANNEL_PROOF_REQUIRED` |
+| 5 | Проверить подключение и сериализовать команду | Взять разделяемую транзакционную advisory-блокировку подключения, прочитать `ACTIVE` и сверить доверенные `provider/environment`. Затем взять блокировку команды по `connectionId + subject + operation + key` и проверить повтор по §4.3. Endpoint на этом шаге только читается для поиска receipt | `CHANNEL_NOT_READY`, `CHANNEL_PROOF_REQUIRED` |
 | 6 | Проверить доказательство новой команды | Нормализация E.164 → digest. Сверить `provider/connectionId/subject`, метод, связь с отправителем и окружение. Принять сохранённый серверный вердикт `admission.fresh=true` с датами `issuedAt <= receivedAt <= validUntil`. Текущие часы здесь не используются (D61) | `INVALID_REQUEST`, `CHANNEL_PROOF_REQUIRED`, `CHANNEL_PROOF_STALE` |
 | 7 | Заблокировать номер, затем разрешить endpoint для записи | `SELECT pg_advisory_xact_lock(foundation.p07_number_lock_key($digest))`, затем блокировка endpoint и его чтение или создание (§5.4). Повторно проверить действующее подключение и принадлежность endpoint к нему | `CHANNEL_NOT_READY`, `CHANNEL_PROOF_REQUIRED` |
 | 8 | Разрешить идентичность | §5 этого документа | `IDENTITY_CONFLICT` |
@@ -204,7 +204,7 @@ export interface P07HistoryPage {
 | 10 | Зафиксировать доказательство | `INSERT INTO foundation.channel_proofs(id,connection_id,endpoint_id,method,sender_link_kind,number_digest,payload_sha256,issued_at,received_at,valid_until,state) VALUES (…,'FRESH') ON CONFLICT (connection_id,endpoint_id,payload_sha256) DO NOTHING`, затем `SELECT … WHERE connection_id=$1 AND endpoint_id=$2 AND payload_sha256=$3`. `sender_link_kind` берётся из `senderLink.kind`. Даты приёма берутся из доверенного вердикта | `CHANNEL_PROOF_REQUIRED` |
 | 11 | Зафиксировать согласие | `lockConsent(client)` ([basis.ts:40](../apps/api/src/requests/intake/basis.ts#L40)), затем `INSERT INTO foundation.consent_records(…, session_id=NULL, channel_endpoint_id=$endpoint, source='CHANNEL', action='GIVEN') ON CONFLICT (channel_endpoint_id, evidence_ref) WHERE channel_endpoint_id IS NOT NULL DO NOTHING`, затем перечитать строку | `CONSENT_REQUIRED` |
 | 12 | Город | `currentCity(client)` ([basis.ts:18](../apps/api/src/requests/intake/basis.ts#L18)) — город только серверный, в DTO его нет | `NOT_READY` |
-| 13 | Источник | `activeReference(client,'REQUEST_SOURCE',this.config.channelSourceEntryIds[provider])` — без города, значит COMPANY-scope ([basis.ts:71](../apps/api/src/requests/intake/basis.ts#L71)); три метки `CHANNEL_TG`/`CHANNEL_VK`/`CHANNEL_MAX` (D7) | `CONFLICT` |
+| 13 | Источник | По доверенному провайдеру выбрать код `CHANNEL_TG`/`CHANNEL_VK`/`CHANNEL_MAX`, найти ID по `REQUEST_SOURCE + COMPANY + code` и проверить версию через [activeReference](../apps/api/src/requests/intake/basis.ts#L71). Метки создаёт миграция 029, фактические ID берутся из БД | `CONFLICT` (внутренняя причина `SOURCE_NOT_PROVISIONED`) |
 | 14 | Версия workflow | `this.rules(client, this.config.channelPolicyId)` ([service.ts:197](../apps/api/src/requests/intake/service.ts#L197)); `decide({workflowVersion, command:'CreateRepair', actor:'C', status:null, type:null, branch:'MESSENGER'})` | `REQUEST_RULES_UNAVAILABLE`, `CONFLICT` |
 | 15 | Строка заявки | `createRequestRow(client,{ id, customerId, cityId, cityVersionId, policyId: channelPolicyId, type:'REPAIR', status:'NEW', revisions })` ([store.ts:52](../apps/api/src/requests/intake/store.ts#L52)) | `NOT_READY` |
 | 16 | Контакт | `writeContact(client, cfg, row.id, contactId, 1, 'MESSENGER', { name, phone })` — `phone` из проверенного доказательства ([store.ts:72](../apps/api/src/requests/intake/store.ts#L72)) | `NOT_READY` |
@@ -248,7 +248,7 @@ export interface P07HistoryPage {
 | Шаг | Действие |
 |---|---|
 | 1 | Fences шагов 2–4 §4.1 |
-| 2 | Проверить подключение и доверенный контекст. `endpointId` из тела команды не используется |
+| 2 | Взять разделяемую advisory-блокировку подключения, проверить его состояние и доверенный контекст. `endpointId` из тела команды не используется |
 | 3 | Взять `pg_advisory_xact_lock(705024, hashtext(canonicalJson(['C',connectionId,subject,'CreateRepair',key])))` |
 | 4 | Найти endpoint по проверенным `connectionId + subject` без блокировки строки. Для найденного endpoint вызвать `findChannelEvent(client,{principal:'C:'+endpointId, operation:'CreateRepair', key})`. При отсутствии endpoint считать, что события ещё нет |
 | 5 | Если события нет — идти по §4.1 с шага 6 (проверка доказательства) |
@@ -503,7 +503,7 @@ RETURNING id, state;
 
 | № | Шаг | Деталь | Отказ |
 |---|---|---|---|
-| 1 | Разрешить endpoint | Найти существующий endpoint по доверенным `connectionId + subject` и проверить `ACTIVE` для endpoint и подключения под `FOR SHARE`. Чтение истории не создаёт endpoint | `NOT_FOUND` |
+| 1 | Разрешить endpoint | В той же транзакции `READ COMMITTED` взять разделяемую advisory-блокировку подключения. Прочитать и проверить `ACTIVE` у подключения обычным `SELECT`. Найти существующий `ACTIVE` endpoint по доверенным `connectionId + subject` и взять `FOR SHARE OF e` только на его строку. Чтение истории не создаёт endpoint | `NOT_FOUND` |
 | 2 | **Заблокировать привязку и получить режим** | `SELECT id, identity_id, cross_channel_mode FROM foundation.endpoint_bindings WHERE endpoint_id=$1 AND state='ACTIVE' FOR SHARE` — блокировка обязательна: без неё отзыв между получением режима и выборкой оставит чтение со старым допуском | `NOT_FOUND` |
 | 3 | Проверить привязку к исходной идентичности | сравнивать с `request_channel_origins.identity_id` в самой выборке, а не только с текущей привязкой | — |
 | 4 | Разобрать курсор | формат `createdAt~publicNumber~scope` с `scope = sha256('p07-history-v1' \| identity_id \| binding_id \| cross_channel_mode \| limit)`, по образцу [registry/store.ts:148](../apps/api/src/requests/registry/store.ts#L148). Режим входит в scope: смена режима обязана ломать прежний курсор, иначе страница смешается из двух разных объёмов | `INVALID_REQUEST` |
@@ -552,13 +552,13 @@ export async function readRequestBasis(client, requestId, requireCurrentDocument
 | `registry/store.ts` | `scanRegistry` | 158–197; фильтры 163–173; join 189–190 | `LEFT JOIN foundation.request_channel_origins AS origin ON origin.request_id=request.id`; `provider` фильтр → `coalesce(channel.provider, origin.provider)` (иначе фильтр провайдера скрывает заявки `C`) |
 | `registry/store.ts` | `registryBasisJoins` | 34–37 | без изменений: `submit`/`manual` остаются `LEFT JOIN`, третья ветвь живёт в `EXISTS` |
 | `card/store.ts` | `readCard` | 11–46 | `provider`: `coalesce(choice.provider, origin.provider)`; добавить `channel: { provider } \| null` из origins |
-| `card/store.ts` | `readTimeline` | 55–66, проверка 63 | допустить `actor_type='C'` в множестве актор-классов (сейчас `'F'`/`'STAFF'` жёстко) |
+| `card/store.ts` | `readTimeline` | 55–66, проверка 63 | Для события `CreateRepair` актора `C` добавить `actorChannel` (`TG`, `VK` или `MAX`) из подключения фактического endpoint. Для `F` и `STAFF` состав полей сохраняется. |
 | `dashboard/store.ts` | `captureDashboard` | 41–74 | код не меняется; заявки `C` попадают в `newRequests` (`QUEUE_STATUSES.newRequests=['NEW']`, [contract.ts:17](../apps/api/src/requests/dashboard/contract.ts#L17)) |
 | `dashboard/store.ts` | `activeCallback` | 36 | не меняется: требует `livePhonePermission`, у `C` его нет и быть не может |
 | `search/index.ts` | `setContact` / `insertContact` | 51–65 | для `C` вызывать с `phoneEnabled=false`; `name_token` пишется всегда (`NOT NULL`, [search-v1.sql:16](../infra/p06-lab/search-v1.sql#L16)) |
 | `search/index.ts` | `rebuild` | 111–150 | не меняется: `registryVisibilitySql(true)` включает `C` автоматически, `livePhonePermission` даёт `phoneEnabled=false` |
 | `intake/service.ts` | `readStaffCard` | 488–505 | `canStartReview` уже допускает `status==='NEW'` (строка 492); правок не требуется |
-| `intake/service.ts` | `manualBasis` / `formBasis` | 201–218, 440–449 | перевести на `readRequestBasis`; поведение F/S не меняется |
+| `intake/service.ts` | `manualBasis` / `formBasis` | 201–218, 440–449 | вынести в `intake/basis.ts` (`formBasisOf` / `manualBasisOf`, дословно) и диспетчеризовать вид в `resolveStaffBasis`: edge → FORM, origin → CHANNEL, `MANUAL_INTAKE` → MANUAL. **Не через `readRequestBasis`** — см. §12, R6 |
 | `workflow/registry.ts` | `REGISTRY` | 290–312 | добавить C-строку §7.3 |
 
 ### 7.3. Workflow
@@ -668,8 +668,9 @@ export async function readRequestBasis(client, requestId, requireCurrentDocument
 | `apps/api/tests/p07-workflow-compat.test.ts` | 01a | Защитный тест вместо версионирования (D5): C-строка не выбирается для `F`/`S` ни при каком статусе и ветви; расширение `actors` существующей строки ломает тест |
 | `apps/api/tests/p07-client-status-unit.test.ts` | 01a | Полнота `CLIENT_STATUS_MAP` против `ALL_STATUSES` ([registry.ts:190](../apps/api/src/requests/workflow/registry.ts#L190)); неизвестный статус → `UNKNOWN` |
 | `apps/api/tests/p07-call-policy-unit.test.ts` | 01a | `DO_NOT_CALL` блокирует; `UNSPECIFIED` без `GIVEN` не разрешает; отсутствие строки не меняет P05 |
+| `apps/api/tests/p07-source-provisioning-db.test.ts` | 01a | На чистой схеме все три метки имеют действующую версию. Upgrade с существующим кодом под другим UUID сохраняет фактический ID и опубликованный указатель. Повтор блока наполнения не дублирует версии. Роль runtime не вставляет системную запись и запись без проверяющего. Допуск P03/P05/P06 и `activeReference` работают на новой схеме |
 | `apps/api/tests/p07-channel-submit-db.test.ts` | 01b | Создание, повторы, `IDEMPOTENCY_KEY_REUSED`, откат при сбое, `IDENTITY_CONFLICT`. Контакт, свежий при приёме, принимается после задержки обработки. Контакт, уже просроченный к приёму, отклоняется |
-| `apps/api/tests/p07-history-db.test.ts` | 01b | Своя история, активность и пагинация. Чужой endpoint и отозванная привязка → `404`. Синтетический случай D43 проверяет старую закрытую заявку из нового Telegram-аккаунта с тем же подтверждённым номером и отказ при известной перевыдаче |
+| `apps/api/tests/p07-history-db.test.ts` | 01b | Под runtime проверяются своя история, активность и пагинация. Чужой endpoint, отозванная привязка и зафиксированный до чтения suspend дают `404`. Конкурентный suspend и чтение сериализуются. D43 проверяет историю Telegram по тому же номеру и отказ при известной перевыдаче |
 | `apps/api/tests/p07-crm-visibility-db.test.ts` | 01c | Реестр, поиск, карточка, дашборд на одном snapshot; `StartReview` из `NEW`; сотрудник вне scope не получает запись |
 
 ```powershell
@@ -723,3 +724,5 @@ corepack pnpm exec vitest run apps/api/tests/p07-crm-visibility-db.test.ts
 | **R8** | [p05-migration-history-integrity.test.ts:20](../apps/api/tests/p05-migration-history-integrity.test.ts#L20) | Профили S0–S3 зафиксированы как 21/22/23/24 | **Закрыто иначе, чем предлагалось.** Поднимать значения нельзя: это переписало бы историю P05. Вводится отдельный профиль `P07` (ядро §12) |
 | **R9** | [registry/store.ts:190](../apps/api/src/requests/registry/store.ts#L190) | Фильтр провайдера опирался только на `request_channel_choices` | **Закрыто.** Ядро §9.4 требует `coalesce(channel.provider, origin.provider)` |
 | **R10** | [card/store.ts:63](../apps/api/src/requests/card/store.ts#L63) | Лента событий карточки отвергает актора, кроме `F`/`STAFF` | **Закрыто.** Ядро §9.4 требует допустить `'C'` |
+| **R11** | [intake/basis.ts](../apps/api/src/requests/intake/basis.ts) | §7.2 предписывал перевести `manualBasis`/`formBasis` на `readRequestBasis`, но тот отвечает «видно ли заявку» и отдаёт `NOT_FOUND`, когда основание протухло | **Закрыто.** Диспетчеризация по структуре (`resolveStaffBasis`): edge → FORM, origin → CHANNEL, `MANUAL_INTAKE` → MANUAL; каждый вид сам сообщает живость. Иначе протухшее основание давало 404 вместо RESTRICTED/`CONSENT_REQUIRED`, что ломало и P05, и закрывающие команды |
+| **R12** | [registry/basis.ts:109](../apps/api/src/requests/registry/basis.ts#L109) | `current` для CHANNEL считается по `requestBasisSql(false)`, где нет условия `current_version_id` | **Открыто по решению.** После публикации новой редакции текста канальная заявка остаётся `current:true`, тогда как FORM-заявка становится `current:false` → `CONSENT_REQUIRED`. Нужно решение владельца о паритете; в 01 поведение безопасное (доступ не расширяется) |

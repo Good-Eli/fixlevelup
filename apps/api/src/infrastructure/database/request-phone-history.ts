@@ -77,10 +77,37 @@ export const REQUEST_PHONE_HISTORY_COMPLETE = `((e.actor_type<>'F' OR e.command 
       WHEN e.command='WithdrawPhonePermission' THEN 'REVOKED'
       ELSE 'NONE' END AS action) expected))`;
 
-/** Joined effect readiness on a known S3 client. The caller gates the physical
+export const REQUEST_CHANNEL_NO_PHONE = `NOT EXISTS (
+  SELECT FROM foundation.phone_permission_events p WHERE p.event_id=e.id)`;
+
+/** Durable channel evidence. Legal revocation or a closed binding leaves the original effect intact. */
+const CHANNEL_CREATE_HISTORY_COMPLETE = `(e.command='CreateRepair' AND r.resulting_status='NEW'
+    AND e.resulting_version=1 AND ${REQUEST_CHANNEL_NO_PHONE}
+    AND NOT EXISTS (SELECT FROM foundation.request_channel_choices ch WHERE ch.request_id=e.request_id)
+    AND EXISTS (
+      SELECT FROM foundation.request_channel_origins origin
+      JOIN foundation.channel_proofs proof ON proof.id=origin.proof_id AND proof.state='CONSUMED'
+        AND proof.consumed_by_request_id=origin.request_id AND proof.endpoint_id=origin.endpoint_id
+        AND proof.connection_id=origin.connection_id
+      JOIN foundation.consent_records consent ON consent.id=origin.consent_id AND consent.source='CHANNEL'
+        AND consent.action='GIVEN' AND consent.purpose='REQUEST_PROCESSING'
+        AND consent.channel_endpoint_id=origin.endpoint_id
+      JOIN foundation.endpoint_bindings binding ON binding.id=origin.binding_id
+        AND binding.endpoint_id=origin.endpoint_id AND binding.identity_id=origin.identity_id
+      JOIN foundation.request_call_policies policy ON policy.request_id=origin.request_id AND policy.event_id=e.id
+      WHERE origin.request_id=e.request_id AND origin.endpoint_id=e.actor_channel_endpoint_id))`;
+
+/** Requires aliases e/r. Use the channel branch only on an admitted P07 schema. */
+export function requestEffectHistorySql(hasChannelRequests: boolean): string {
+  return hasChannelRequests
+    ? `CASE WHEN e.actor_type='C' THEN ${CHANNEL_CREATE_HISTORY_COMPLETE} ELSE ${REQUEST_PHONE_HISTORY_COMPLETE} END`
+    : REQUEST_PHONE_HISTORY_COMPLETE;
+}
+
+/** Joined effect readiness on a known S3 or P07 client. The caller gates the physical
  * profile separately; the same predicate is usable inside a transaction before
  * its constraints have run, without relaxing checks or committing bad data. */
-export async function requestEffectsHistoryComplete(client: Pick<PoolClient,'query'>): Promise<boolean> {
+export async function requestEffectsHistoryComplete(client: Pick<PoolClient,'query'>, hasChannelRequests = false): Promise<boolean> {
   const { rows: [state] } = await client.query<{ complete: boolean }>(`SELECT
     NOT EXISTS (SELECT FROM foundation.requests q WHERE NOT EXISTS (
       SELECT FROM foundation.request_command_receipts r WHERE r.request_id=q.id AND r.version=q.row_version))
@@ -95,7 +122,7 @@ export async function requestEffectsHistoryComplete(client: Pick<PoolClient,'que
           WHEN 'ReadyForDispatch' THEN 'REQUEST_READY_FOR_ASSIGNMENT' ELSE 'REQUEST_EFFECT_RECORDED' END
         AND o.payload->>'requestId'=e.request_id::text
         AND o.payload->>'version'=e.resulting_version::text,false)
-        OR NOT ${REQUEST_PHONE_HISTORY_COMPLETE}
+        OR NOT coalesce((${requestEffectHistorySql(hasChannelRequests)}),false)
         OR (e.command IN ('CreateCallback','CreateRepair') AND ((e.actor_type='F' AND NOT EXISTS (
           SELECT FROM foundation.request_session_submits s WHERE s.event_id=e.id AND s.request_id=e.request_id
             AND s.session_id=e.actor_session_id AND s.submit_command=e.command)) OR (e.actor_type='STAFF' AND NOT EXISTS (

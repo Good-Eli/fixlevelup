@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { P05WireError } from '@fixlevelup/p03-contracts/p05';
 import { readRequestCard, readRequestEvents, RequestCardError, startRequestReview, unavailableSections } from '../client';
-import { date, requestTypes, statuses } from '../format';
+import { date, providers, requestEventActorLabel, requestTypes, statuses } from '../format';
 import { RequestComments, RequestContactDetails } from './request-panels';
 import type { CommentDraft } from './request-panels';
 
@@ -15,7 +15,6 @@ type ReviewIntent = { id: string; etag: string; csrf: string; key: string };
 type ReviewFeedback = { role: 'status' | 'alert'; message: string };
 
 const contactModes = { PHONE: 'Телефон', CHANNEL: 'Мессенджер' };
-const providers = { TG: 'Telegram', VK: 'ВКонтакте', MAX: 'MAX' };
 const urgency = { FLEXIBLE: 'Гибкий срок', WITHIN_DAY: 'В течение дня', URGENT: 'Срочно' };
 const coverage = { IN_ZONE: 'В зоне обслуживания', OUTSIDE: 'Вне зоны обслуживания', REVIEW: 'Требуется проверка', EXCEPTION: 'Исключение согласовано' };
 
@@ -47,7 +46,7 @@ function Timeline({ id }: { id: string }) {
       <thead><tr><th scope="col">Версия</th><th scope="col">Дата (UTC)</th><th scope="col">Событие</th><th scope="col">Инициатор</th></tr></thead>
       <tbody>{events.map(event => <tr key={event.version}>
         <td>{event.version}</td><td><time dateTime={event.createdAt}>{date.format(new Date(event.createdAt))}</time></td>
-        <td>{event.label}</td><td>{event.actorKind === 'F' ? 'Клиент' : 'Сотрудник'}</td>
+        <td>{event.label}</td><td>{requestEventActorLabel(event)}</td>
       </tr>)}</tbody>
     </table></div>}
   </section>;

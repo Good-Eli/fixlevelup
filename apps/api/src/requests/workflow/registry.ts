@@ -310,12 +310,23 @@ export const REGISTRY: readonly CommandSpec[] = [
     to: ['WAITING_TELEGRAM_LINK', 'WAITING_CHANNEL_LINK'], targetSelector: 'REPAIR_MESSENGER',
     resultingType: 'REPAIR', decision: 'EXECUTABLE', awaitDependency: null, branch: 'MESSENGER',
   },
+  /**
+   * P07-01 (D1/D5): a verified customer channel creates the repair directly in
+   * NEW, without a web session and without the channel-link wait. No workflow
+   * version is introduced (D5): the row cannot be selected for F/S because the
+   * actor sets do not intersect, and `p07-workflow-compat.test.ts` fails if a
+   * later edit widens `actors` of an existing row instead of adding one.
+   */
+  {
+    command: 'CreateRepair', actors: ['C'], from: null, requiresType: 'REPAIR',
+    to: ['NEW'], targetSelector: null, resultingType: 'REPAIR',
+    decision: 'EXECUTABLE', awaitDependency: null, branch: 'MESSENGER',
+  },
   {
     command: 'StartReview', actors: ['S'], from: ['NEW', 'CALLBACK_REQUIRED'], requiresType: null,
     to: ['MANAGER_REVIEW'], targetSelector: null, resultingType: null,
     decision: 'EXECUTABLE', awaitDependency: null, branch: null,
-  },
-  {
+  }, {
     command: 'ConvertCallback', actors: ['S'], from: ['CALLBACK_REQUIRED', 'MANAGER_REVIEW'],
     requiresType: 'CALLBACK', to: ['MANAGER_REVIEW'], targetSelector: null,
     resultingType: 'REPAIR', decision: 'EXECUTABLE', awaitDependency: null, branch: null,

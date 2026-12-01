@@ -127,7 +127,7 @@ try {
   // 31 non-P06 tests and the browser proof (which runs in its own Gate stage) are
   // skipped. A changed filter or a lost opt-in flag cannot shrink the set quietly.
   check(accepted, 11, 42, 31, ACCEPTED_REQUIRED);
-  check(gap, 133, 133, 0, GAP_REQUIRED);
+  check(gap, 134, 134, 0, GAP_REQUIRED);
   summary.status = 'passed';
   writeFileSync(resolve(results, 'server-summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
   console.log(`P06 GATE SUMMARY ${JSON.stringify(summary)}`);

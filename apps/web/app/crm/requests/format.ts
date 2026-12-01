@@ -1,4 +1,4 @@
-import type { P05Status, P05Type } from '@fixlevelup/p03-contracts/p05';
+import type { P05ChannelProvider, P05Status, P05Type } from '@fixlevelup/p03-contracts/p05';
 
 export const statuses: Record<P05Status, string> = {
   NEW: 'Новая', CALLBACK_REQUIRED: 'Нужен звонок', WAITING_TELEGRAM_LINK: 'Ожидает привязки Telegram',
@@ -12,3 +12,10 @@ export const statuses: Record<P05Status, string> = {
 
 export const requestTypes: Record<P05Type, string> = { REPAIR: 'Ремонт', CALLBACK: 'Обратный звонок' };
 export const date = new Intl.DateTimeFormat('ru', { dateStyle: 'short', timeStyle: 'short', timeZone: 'UTC' });
+
+export const providers: Record<P05ChannelProvider, string> = { TG: 'Telegram', VK: 'ВКонтакте', MAX: 'MAX' };
+
+export function requestEventActorLabel(event: { actorKind: 'F' | 'STAFF' } | { actorKind: 'C'; actorChannel: P05ChannelProvider }) {
+  if (event.actorKind === 'C') { return `Клиент (${providers[event.actorChannel]})`; }
+  return event.actorKind === 'F' ? 'Клиент' : 'Сотрудник';
+}

@@ -49,7 +49,12 @@ export class PayloadCipherError extends Error {
   }
 }
 
-export type PayloadKind = 'CONTACT' | 'ADDRESS' | 'DETAILS';
+/**
+ * `IDENTITY_PHONE` (P07-01) seals the confirmed number of a phone identity. It is
+ * a separate kind on purpose: a phone-identity cell is never a request payload
+ * cell, so ciphertext from one domain can never be presented as the other.
+ */
+export type PayloadKind = 'CONTACT' | 'ADDRESS' | 'DETAILS' | 'IDENTITY_PHONE';
 
 export interface PayloadCiphertext {
   readonly nonce: Buffer;
@@ -114,7 +119,7 @@ function requireText(value: string, maxChars: number): string {
   return value;
 }
 
-const PAYLOAD_KINDS: ReadonlySet<string> = new Set(['CONTACT', 'ADDRESS', 'DETAILS']);
+const PAYLOAD_KINDS: ReadonlySet<string> = new Set(['CONTACT', 'ADDRESS', 'DETAILS', 'IDENTITY_PHONE']);
 
 function requireKind(kind: PayloadKind): PayloadKind {
   // Routed through a widened string so untyped callers' runtime forgeries are

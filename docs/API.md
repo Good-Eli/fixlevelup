@@ -165,7 +165,7 @@ Technician summary различает плановые занятые интер
 | POST `/requests/{id}/commands/create-revisit` | M/A, I,V | Новый linked request, warranty claim/политика, не reopen CLOSED |
 | POST `/requests/{id}/commands/close` | M/A, I,V | Конкретные quote/report/payment versions, проверка, reason по исключениям |
 | POST `/requests/{id}/commands/return-to-work` | M/A, I,V | Только утверждённые state targets с обязательной причиной Q04 |
-| GET `/requests/{id}/events` | M/A; T redacted own | Хронология без лишних ПД/секретов |
+| GET `/requests/{id}/events` | M/A; T redacted own | Хронология содержит `version`, `command`, `actorKind`, `createdAt`. Для `actorKind=C` она также содержит `actorChannel` (`TG`, `VK` или `MAX`). |
 | GET/POST `/requests/{id}/comments` | M/A; T только TECHNICIAN | Default INTERNAL, явная staff visibility; клиентские сообщения отдельно |
 | GET/POST `/requests/{id}/messages` | M/A | Клиентская переписка/ответ через выбранный разрешённый TG/VK/MAX endpoint; текст не попадает в internal comment; выбор адресата/цели серверный |
 | GET `/customers` и GET `/customers/{id}` | M/A+customer.read | История обращений, адреса/контакты redacted без pii capability |

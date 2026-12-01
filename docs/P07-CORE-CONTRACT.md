@@ -82,6 +82,8 @@
 | **D66** | **утверждено** | Запрет `TRUNCATE` на evidence-таблицах реализуется statement-триггером: строковый `FOR EACH ROW` на `TRUNCATE` не срабатывает, поэтому прежняя формулировка запрета была невыполнимой |
 | **D67** | **утверждено** | Результат проверки обязан принадлежать своему прогону: составной внешний ключ `(run_id, connection_id, environment, версии)` не даёт записать свидетельство с чужим подключением или чужой версией ключа |
 | **D68** | **утверждено** | Таблица `channel_inbox` создаётся миграцией **042**. Контракт адаптеров ссылался на неё и добавлял в неё колонки, но самой таблицы не было ни в одной миграции: шаг «записать событие в inbox» было некуда выполнить |
+| **D69** | **утверждено** | Скан персональных данных для черновика А1.2 — **отдельная** функция с узким списком (`phone`/`name`/`contact`). Действующий `rejectPersonalFields` P05 запрещает шире, включая `address`, и менять его нельзя: это ослабило бы защиту P05 и сломало его регрессии |
+| **D70** | **утверждено** | Записи справочника, заведённые системой, не требуют проверяющего: `reviewed_by` допускает `NULL` только при `source_ref LIKE 'system:%'`. Миграция 029 сама создаёт метки источника каналов, ручной шаг развёртывания не нужен |
 
 **Уточнение Б4 от 01.12.2026.** Менеджер своего города фиксирует перевыдачу после обращения нового владельца и ручной проверки. Платформенное подтверждение номера устанавливает контроль новым аккаунтом. Результат ручной проверки устанавливает основание перевыдачи. Транзакция сохраняет проверенное основание, разделяет принадлежность и отзывает прежний доступ по [P07-02](P07-02-CONTRACT.md#34-б4--известная-перевыдача).
 
@@ -129,6 +131,8 @@ CREATE TABLE foundation.channel_connections (
 );
 ```
 
+Чтение допуска и изменение `channel_connections.state` сериализуются транзакционной advisory-блокировкой одного ключа подключения. В 025 определить общий ключ из UUID подключения в отдельном пространстве, отличном от ключей номера и команды. Оформление и чтение берут его в разделяемом режиме до блокировок endpoint, привязки и номера, затем читают состояние. Изменение состояния берёт тот же ключ в исключительном режиме до записи. Проверка и использование допуска выполняются в одной транзакции `READ COMMITTED`. Роль приёма читает `channel_connections` обычным `SELECT` в пределах колоночных прав и не получает `UPDATE` ради блокировки.
+
 #### `foundation.channel_endpoints`
 
 Платформенный аккаунт: `provider + connection + subject`. Это identity платформы, не разрешение писать и не владение заявкой.
@@ -144,6 +148,10 @@ CREATE TABLE foundation.channel_endpoints (
     CONSTRAINT channel_endpoints_connection_fkey FOREIGN KEY (connection_id)
         REFERENCES foundation.channel_connections(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     CONSTRAINT channel_endpoints_subject_key UNIQUE (connection_id, subject),
+    -- Строже типа намеренно: пустой subject или subject длиннее колонки — дефект
+    -- нормализации в адаптере, и отказ здесь сохраняет однозначность «одного
+    -- аккаунта платформы».
+    CONSTRAINT channel_endpoints_subject_check CHECK (length(subject) BETWEEN 1 AND 160),
     CONSTRAINT channel_endpoints_state_check CHECK (state IN ('ACTIVE','REVOKED'))
 );
 ```
@@ -179,7 +187,14 @@ CREATE TABLE foundation.phone_identity_numbers (
     ended_reason   varchar(24),
     CONSTRAINT phone_identity_numbers_identity_fkey FOREIGN KEY (identity_id)
         REFERENCES foundation.phone_identities(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    -- Размеры заданы алгоритмом, а не предпочтением: 32-байтовый HMAC-SHA256
+    -- (ключ поиска), 12-байтовый nonce AES-GCM и 16-байтовый тег. Строка другой
+    -- длины не могла прийти из шифра и сломала бы расшифровку при чтении, а не
+    -- при записи.
     CONSTRAINT phone_identity_numbers_digest_check CHECK (octet_length(number_digest) = 32),
+    CONSTRAINT phone_identity_numbers_digest_key_check CHECK (length(digest_key_id) BETWEEN 4 AND 64),
+    CONSTRAINT phone_identity_numbers_nonce_check CHECK (octet_length(number_nonce) = 12),
+    CONSTRAINT phone_identity_numbers_tag_check CHECK (octet_length(number_tag) = 16),
     CONSTRAINT phone_identity_numbers_ended_check CHECK (
         (valid_to IS NULL AND ended_reason IS NULL) OR (valid_to IS NOT NULL AND ended_reason IS NOT NULL)),
     CONSTRAINT phone_identity_numbers_ended_reason_check CHECK (
@@ -210,7 +225,7 @@ CREATE UNIQUE INDEX phone_identity_numbers_open_number_key
 
 После внедрения P07-02 любое новое связывание с существующей историей, включая вход через оформление заявки, использует одно решение Б2/Б3/Б4. Изолированная Б3-история сохраняется по правилам P07-02. Синтетическая приёмка 01 использует свою БД, поэтому её упрощённые привязки не переходят в live. В P07-02 сценарий с известной перевыдачей изолирует прежнюю историю и допускает обслуживание подтверждённого нового владельца по открытой новой принадлежности.
 
-Новая изолированная история без периода владения по-прежнему не создаётся: это правило Б4 и предмет P07-02. Заявить номер повторно можно только после доказательного закрытия прежнего периода.
+В изолированном первом срезе новая история создаётся с открытым периодом владения. P07-02 добавляет отдельное обслуживание Б3 без второго открытого периода для того же номера. Новый период при Б4 открывается после документированной перевыдачи и закрытия прежнего периода.
 
 #### `foundation.endpoint_bindings`
 
@@ -927,6 +942,8 @@ AND EXISTS (SELECT FROM foundation.phone_identity_numbers n
 
 **Тест, который это доказывает:** аккаунт и подключение совпадают, привязка активна, согласие действует — но `proof.number_digest` относится к другому номеру. Ожидается отказ `23514`, и ни одной новой строки в базе. Без этой проверки тест проходит успешно, то есть дефект невидим.
 
+**Дельта 031 для Б3.** Guard миграции 028 проверяет открытый период. Миграция 031 добавляет второе основание только для изолированной истории без собственного открытого периода. Оно требует неизменяемого решения `B3 / ISOLATED`, ссылающегося на конкретную действующую привязку, её endpoint и новую исходную идентичность. Digest решения совпадает со свежим доказательством, погашенным этой заявкой. Остальные проверки §5.2.1 действуют в обеих ветвях. Если у идентичности уже есть открытый период, применяется проверка по нему. Отзыв или замена привязки исключает прежнее решение. Эта ветвь не открывает старую историю и не создаёт второе владение номером. [Детали P07-02](P07-02-CONTRACT.md#36-блокировки-транзакция-изолированная-идентичность).
+
 ### 5.3. Доказательство создания для `C`
 
 Существующий блок проверки формы ([migration.sql:399-411](../prisma/migrations/20261125000100_request_intake_effects/migration.sql#L399)) построен как `IF NEW.actor_type='F' THEN … ELSE …`, где `ELSE` означает `STAFF`. Добавление отдельного блока ниже **не сработает**: `C` попадёт в `ELSE` и потребует `MANUAL_INTAKE` сотрудника. Поэтому ветвь перестраивается на явные `ELSIF`:
@@ -1165,8 +1182,26 @@ OR EXISTS (
 
 1. Метка выбирается сервером по `request_channel_origins.provider`, а не приходит от клиента или адаптера.
 2. `request_intake_provenance.source_entry_id`/`source_version_id` указывают на конкретную версию записи справочника — как для F/S. Это сохраняет обязательность provenance ([migration.sql:392](../prisma/migrations/20261125000100_request_intake_effects/migration.sql#L392)).
-3. Добавление нового канала требует новой записи справочника и новой миграции провижининга; код не меняется.
+3. Приложение использует закрытое соответствие провайдеров и кодов из таблицы выше. При приёме оно разрешает код в COMPANY-справочнике и передаёт найденный ID в действующую проверку `activeReference` в той же транзакции. ID не задаётся отдельным конфигом развёртывания.
 4. В карточке источник показывается названием записи; в реестре — фильтром `sourceId` ([filters.ts:31](../apps/api/src/requests/registry/filters.ts#L31)).
+
+#### Миграция 029: системные записи без проверяющего (D70)
+
+**Проблема.** `reference_entry_versions.reviewed_by` объявлен `NOT NULL` с внешним ключом на `foundation.staff` ([migration.sql:125](../prisma/migrations/20261121000400_settings_legal_references/migration.sql#L125)). На момент миграции сотрудников нет, поэтому вставить три метки миграцией было нельзя. Оставить это «провижинингом» значило бы требовать ручного шага при каждом развёртывании, а без метки первая же заявка из бота падает на шаге 13 с `CONFLICT`.
+
+**Решение владельца:** записи, которые заводит система, не требуют проверяющего. Проверяющий нужен там, где справочник правит человек.
+
+Миграция 029 снимает `NOT NULL` с `reference_entry_versions.reviewed_by` и добавляет `CHECK (reviewed_by IS NOT NULL OR source_ref LIKE 'system:%')`. Проверка вставки допускает `reviewed_by IS NULL` только под ролью `fixlevelup_migrator`. Префикс `system:` зарезервирован для этой роли. Штатные команды по-прежнему проставляют проверившего сотрудника и отвергают зарезервированный префикс. Тест выполняет обе проверки также прямой вставкой под `fixlevelup_runtime`.
+
+Метки создаются последовательными операторами в одной транзакции миграции. Существующий [внешний ключ текущей версии](../prisma/migrations/20261121000400_settings_legal_references/migration.sql#L168) и [триггер вставки версии](../prisma/migrations/20261121000400_settings_legal_references/migration.sql#L417) сохраняются.
+
+1. Найти запись каждого кода по `(type='REQUEST_SOURCE', scope='COMPANY', code)`. Если записи нет, вставить её с `current_version_id=NULL`. Использовать фактический ID найденной или новой записи. Опубликованная действующая версия сохраняется. Архивная запись, недействующий опубликованный указатель или несовместимая история без указателя прерывают миграцию с указанием кода.
+2. Для записи без указателя и без прежних версий вставить первую версию по её фактическому ID. Указать `reviewed_by=NULL`, `source_ref='system:p07-channel-source'`, `valid_from` и `published_at` взять из серверных часов миграции, `valid_until=NULL`. UUID новых записей и версий фиксируются при реализации.
+3. Установить `current_version_id` на вставленную версию, пока запись заблокирована. `reference_entries_guard` увеличивает `row_version` сам. После повторного запуска блока наполнения опубликованные метки и их версии остаются прежними. Повтор применения DDL контролируется журналом миграций.
+
+В 01a обновить `ReferenceEntryVersion.reviewedBy` и связь `reviewer` до nullable в Prisma и физическую проверку P03 в профиле P07. Она ожидает nullable-колонку, новый CHECK и запрет системной вставки для runtime. Исторический профиль P03/S0–S3 сохраняет прежний `NOT NULL`. На схеме P07 штатные справочники P03, потребители P05/P06 и разрешение всех трёх меток проходят регрессии. [Prisma](../prisma/schema.prisma#L664) · [Физическая проверка P03](../apps/api/src/infrastructure/database/legacy-readiness.ts#L46).
+
+Если код отсутствует или текущая версия недоступна на шаге 13, наружу возвращается `CONFLICT`, внутренняя причина `SOURCE_NOT_PROVISIONED` фиксируется без персональных данных.
 
 ### 9.7. Счётчик дашборда
 
@@ -1218,9 +1253,9 @@ OR EXISTS (
 | 026 | `consent_records`: `session_id` nullable, `channel_endpoint_id`, `source` + `CHANNEL`, `owner_exactly_one`, раздельный канальный уникальный индекс, двухветвевой guard с проверкой владельца в `REVOKED`, назначение `CROSS_CHANNEL_IDENTITY` в трёх перечислениях. После них добавляются FK и guard межканального согласия для `endpoint_bindings` | Исторические строки `FORM` проходят прежнюю ветвь без изменений. Индекс веб-согласий сохраняется |
 | 027 | `request_channel_origins`, `request_call_policies` | Только новые таблицы |
 | 028 | `request_events`: колонка `actor_channel_endpoint_id`, `actor_type` + `C`, `exactly_one`, новая формула `principal` в `request_effect_guard`, третья форма `CreateRepair` | Исторические строки F/STAFF проходят прежние ветви без изменений |
-| 029 | `REQUEST_SOURCE` entries `CHANNEL_TG`, `CHANNEL_VK`, `CHANNEL_MAX` (провижининг, не DDL бизнес-данных) | Новые версии справочника |
+| 029 | `REQUEST_SOURCE` entries `CHANNEL_TG`, `CHANNEL_VK`, `CHANNEL_MAX`: системные записи справочника без проверяющего (§9.6, D70). Идемпотентно | Новые версии справочника; существующие записи не меняются |
 | 030 | Индексы и ACL для новых таблиц | — |
-| 031 | Календарная арифметика `foundation.p07_add_calendar_months` + `identity_continuations`, `number_reissue_events` (P07-02a) | Только новая функция и таблицы |
+| 031 | Календарная арифметика, `identity_continuations`, `number_reissue_events` и дополнительное основание в guard для изолированной истории Б3 (P07-02a) | Прежний путь по открытому периоду и ветви F/S сохраняются |
 | 032 | `channel_link_confirmations`, `identity_number_changes` (P07-02b) | Только новые таблицы |
 | 033 | `channel_link_challenges`, `channel_link_completions` (P07-03) | Только новые таблицы |
 | 034 | `intake_preliminary_requests`, `intake_preliminary_payloads`, `intake_call_codes`, `intake_call_throttle_buckets`, `request_contact_attestations` (P07-03) | Только новые таблицы |
@@ -1277,8 +1312,9 @@ GRANT SELECT(id,endpoint_id,identity_id,binding_version,state,bound_at,revoked_a
         cross_channel_mode,cross_channel_basis,cross_channel_consent_id),
       INSERT(id,endpoint_id,identity_id,binding_version,state,
         cross_channel_mode,cross_channel_basis,cross_channel_consent_id),
-      UPDATE(binding_version,state,revoked_at,revoke_reason,
-        cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
+      -- The mode is part of the binding's identity (026 guard): it is written once
+      -- and never updatable, so the grant does not include it either.
+      UPDATE(state,revoked_at,revoke_reason)
     ON foundation.endpoint_bindings TO fixlevelup_runtime;
 
 GRANT SELECT(identity_id,last_qualified_at),

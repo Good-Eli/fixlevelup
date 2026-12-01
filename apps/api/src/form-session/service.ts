@@ -349,7 +349,7 @@ interface SelectedProof {
 
 export class FormSessionService implements FormSessionApi {
   private readonly config: FormSessionConfig;
-  private readonly schema: 'S2' | 'S3';
+  private readonly schema: 'S2' | 'S3' | 'P07';
 
   constructor(private readonly pool: FormSessionPool, config: FormSessionConfig) {
     this.schema = requireFormSessionPool(pool);
@@ -961,7 +961,7 @@ export class FormSessionService implements FormSessionApi {
       // that event and a reused key with another intent is a conflict instead of
       // a second write.
       bindIdempotencyKey(key, parsed.evidenceRef);
-      if (parsed.action === 'GIVEN' && this.schema === 'S3' && (await client.query(
+      if (parsed.action === 'GIVEN' && this.schema !== 'S2' && (await client.query(
         'SELECT session_id FROM foundation.request_session_submits WHERE session_id=$1', [selector])).rowCount !== 0) {
         throw new FormSessionError('CONFLICT');
       }

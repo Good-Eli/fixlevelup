@@ -65,10 +65,17 @@ export type GuardedPool = Pool & { readonly whenAdmitted: () => Promise<void> };
 const revoked = new WeakSet<RuntimeAdmission>();
 const poolAdmissions = new WeakMap<object, () => RuntimeAdmission>();
 
-/** A structural query port alone is not a completed S2 launch. */
-export function requireFormSessionPool(pool: object): 'S2' | 'S3' {
+/**
+ * A structural query port alone is not a completed S2 launch.
+ *
+ * `P07` continues the P05 chain: the form-session tables and every P05 object the
+ * slice reads are present, so the same guarantee holds on the newer family. The
+ * profile is returned as-is, and the one place that distinguishes "effects exist"
+ * (`FormSessionService`) tests for `!== 'S2'` rather than `=== 'S3'`.
+ */
+export function requireFormSessionPool(pool: object): 'S2' | 'S3' | 'P07' {
   const binding = poolAdmissions.get(pool)?.().binding;
-  if (!binding || (binding.profile !== 'S2' && binding.profile !== 'S3')
+  if (!binding || (binding.profile !== 'S2' && binding.profile !== 'S3' && binding.profile !== 'P07')
     || (binding.expected.consumerKind !== 'API' && binding.expected.consumerKind !== 'TEST')) {
     throw new AdmissionRequiredError();
   }
@@ -76,7 +83,13 @@ export function requireFormSessionPool(pool: object): 'S2' | 'S3' {
 }
 
 export function requireRequestEffectsPool(pool: object): void {
-  if (requireFormSessionPool(pool) !== 'S3') { throw new AdmissionRequiredError(); }
+  // `P07` carries the same command evidence, receipts and effect guards as `S3`,
+  // extended additively by the P07 migrations (028 adds the channel actor column and
+  // a third `CreateRepair` form). It is NOT literally a superset — the P05 objects
+  // the migrations extended have a different reviewed shape — so the two are listed
+  // as alternatives, each admitted only by its own physical profile.
+  const profile = requireFormSessionPool(pool);
+  if (profile !== 'S3' && profile !== 'P07') { throw new AdmissionRequiredError(); }
 }
 
 export function requireRuntimeAuthorization(authorization: ProcessAuthorization, kind: ConsumerKind, target: DatabaseConfig): RuntimeAdmission {

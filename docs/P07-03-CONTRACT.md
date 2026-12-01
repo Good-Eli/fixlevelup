@@ -137,9 +137,20 @@ Endpoint предъявляет токен и доказательство. Пр
 
 Перечень запрещённых ключей фиксируется списком и проверяется рекурсивно по всему телу: `['phone','phoneNumber','name','firstName','lastName','contact','contactPhone']`. Совпадение ключа на любом уровне — `PII_REJECTED`.
 
+**Это отдельный сканер, а не правка существующего (D69).** Действующий `rejectPersonalFields` ([contract.ts:227-232](../apps/api/src/form-session/contract.ts#L227)) запрещает **шире**: в `PERSONAL_FIELDS` входят `address`, `street`, `building`, `apartment`, `comment`, `description`, `coordinates` и другие ([contract.ts:98-127](../apps/api/src/form-session/contract.ts#L98)). Он применяется к телам проверки покрытия и района в P05.
+
+| Что делать | Чего делать нельзя |
+|---|---|
+| Ввести отдельную функцию `rejectContactFields(body)` с узким списком для черновика | Менять `PERSONAL_FIELDS`: это ослабит защиту P05 и сломает его регрессии |
+| Оставить `rejectPersonalFields` как есть | Переиспользовать его для черновика: тогда адрес снова будет отвергаться |
+
+Причина: у двух сканеров разные задачи. В P05 персональные данные в теле проверки покрытия не нужны вовсе, поэтому запрет широкий. В черновике А1.2 адрес — часть оформляемой заявки, и запрещать его значит требовать от клиента вводить данные, которые он уже ввёл.
+
 Правило остаётся жёстким там, где это важно: черновик не может содержать ничего, что выглядело бы как подтверждённый контакт. И остаётся практичным там, где запрет ничего не защищал: адрес клиент ввёл сам и сам же подтвердил его при звонке.
 
 Обезличивание через 7 дней (D13) удаляет и адрес: срок хранения относится ко всему содержимому черновика.
+
+**Критерий приёмки 03b:** черновик с `address` принимается; черновик с `phone`, `name` или `contact` отвергается `PII_REJECTED`; регрессии P05 на `rejectPersonalFields` проходят без изменения ожиданий.
 
 ### 4.1.1. Защита при выдаче кода А1.2
 
@@ -464,9 +475,13 @@ COMMIT;
 
 ## 6. TS-типы
 
+**Источники типов, которые здесь не объявляются.** `P05Appliance`, `P05Fault`, `P05Address` — из [p05.ts](../packages/p03-contracts/src/p05.ts); `P07VisitWindow` — из [P07-01 §3.2](P07-01-CONTRACT.md#32-поля-формы); `ChannelProof`, `ChannelProofMethod`, `SenderLinkEvidence` — из [ядра §2.2](P07-CORE-CONTRACT.md#22-проверка). Ни один из них здесь не переопределяется: расхождение типов между документами было бы дефектом.
+
 ```ts
 import type { Actor } from '../requests/intake/effects.js';
 import type { ChannelClaim } from './identity.js';
+import type { P05Address, P05Appliance, P05Fault } from '../../p03-contracts/src/p05.js';
+import type { P07VisitWindow } from './p07.js';
 
 export type ChallengeState = 'ISSUED' | 'CANDIDATE' | 'CONFIRMED' | 'EXPIRED' | 'REVOKED';
 export type ChannelProvider = 'TG' | 'VK' | 'MAX';

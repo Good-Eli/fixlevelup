@@ -4,7 +4,7 @@
  *
  * It provides three things to both smoke runners and nothing else:
  *  1. the pinned S0 cap: the reviewed 21-migration prefix of the current chain
- *     (the 022–024 P05 migrations are excluded and reported, never hidden);
+ *     (the reviewed P05 and P07 migrations are excluded and reported);
  *  2. a disposable control contour (separate database + narrow launcher role)
  *     created by the reviewed `ensureLaunchRegistry` module;
  *  3. one real guarded launch: a witness held on the application database, a
@@ -58,13 +58,23 @@ export const EXCLUDED_P05_MIGRATIONS = Object.freeze([
   '20261125000100_request_intake_effects',
 ]);
 const PINNED_COUNT = 21;
-const EXACT_CHAIN_LENGTH = PINNED_COUNT + EXCLUDED_P05_MIGRATIONS.length;
+export const EXCLUDED_P07_MIGRATIONS = Object.freeze([
+  '20261201000100_p07_channel_identity',
+  '20261201000200_p07_channel_consent',
+  '20261201000300_p07_request_origin',
+  '20261201000400_p07_actor_channel',
+  '20261201000500_p07_channel_sources',
+  '20261201000600_p07_acl',
+]);
+const P05_CHAIN_LENGTH = PINNED_COUNT + EXCLUDED_P05_MIGRATIONS.length;
+const P07_CHAIN_LENGTH = P05_CHAIN_LENGTH + EXCLUDED_P07_MIGRATIONS.length;
 const migrationName = /^\d{14}_[a-z0-9_]+$/u;
 
 /**
  * Pure validation of the migration inventory. Refuses any chain that is not
  * EXACTLY the pinned 21-migration S0 prefix followed by EXACTLY the three
- * reviewed P05 migrations, in order. No filesystem access, so the regression
+ * reviewed P05 migrations, with the complete reviewed P07 continuation allowed.
+ * No filesystem access, so the regression
  * check can exercise it with synthetic chains.
  */
 export function validateInventory(chain, pins) {
@@ -77,8 +87,8 @@ export function validateInventory(chain, pins) {
       throw new Error('Invalid pinned S0 migration entry');
     }
   }
-  if (!Array.isArray(chain) || chain.length !== EXACT_CHAIN_LENGTH) {
-    throw new Error(`Migration chain must be exactly ${String(EXACT_CHAIN_LENGTH)} directories`);
+  if (!Array.isArray(chain) || (chain.length !== P05_CHAIN_LENGTH && chain.length !== P07_CHAIN_LENGTH)) {
+    throw new Error(`Migration chain must be exactly ${String(P05_CHAIN_LENGTH)} or ${String(P07_CHAIN_LENGTH)} directories`);
   }
   for (const name of chain) {
     if (typeof name !== 'string' || !migrationName.test(name)) {
@@ -90,19 +100,21 @@ export function validateInventory(chain, pins) {
   for (const [index, pin] of pins.entries()) {
     if (chain[index] !== pin.name) { throw new Error('Pinned S0 prefix does not match the migration chain'); }
   }
-  const excluded = chain.slice(PINNED_COUNT);
-  if (excluded.join() !== EXCLUDED_P05_MIGRATIONS.join()) {
-    throw new Error('Migration chain suffix is not exactly the reviewed P05 migrations');
+  if (chain.slice(PINNED_COUNT, P05_CHAIN_LENGTH).join() !== EXCLUDED_P05_MIGRATIONS.join()) {
+    throw new Error('Migration chain does not contain the exact reviewed P05 suffix');
+  }
+  if (chain.length === P07_CHAIN_LENGTH && chain.slice(P05_CHAIN_LENGTH).join() !== EXCLUDED_P07_MIGRATIONS.join()) {
+    throw new Error('Migration chain does not contain the exact reviewed P07 continuation');
   }
   return Object.freeze({ pins: Object.freeze([...pins]), chain: Object.freeze([...chain]),
-    excluded: Object.freeze(excluded) });
+    excluded: Object.freeze(chain.slice(PINNED_COUNT)) });
 }
 
 let inventory;
 
 /**
  * The exact migration inventory: the real chain, the pinned 21-entry S0 prefix
- * with its byte checksums, and the explicitly excluded reviewed P05 suffix.
+ * with its byte checksums, and the explicitly excluded reviewed continuation.
  * Any prefix, length, ordering or checksum drift refuses before a database is
  * touched.
  */
@@ -162,7 +174,7 @@ export function historyDigestOf(rows, pins) {
  * Applies exactly the pinned prefix as the migrator and writes the real Prisma
  * history rows (one completed, non-rolled-back record per migration with the
  * pinned checksum). `prisma migrate deploy` cannot be used: it would apply the
- * whole chain, including the excluded P05 migrations.
+ * whole chain, including all excluded migrations.
  */
 export async function applyCappedMigrations(migrator, pinned = undefined) {
   const plan = pinned ?? await migrationInventory();

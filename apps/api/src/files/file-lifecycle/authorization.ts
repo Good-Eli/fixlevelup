@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import { preS3Absent, probeP05Layer } from '../../infrastructure/database/p05-profile-catalog.js';
+import { probeP07Catalog } from '../../infrastructure/database/p07-profile-catalog.js';
 import { currentPurposeConsent, requireLiveAnchor } from '../../settings/legal/index.js';
 import type { CurrentConsent } from '../../settings/legal/index.js';
 import { FileReservationError, isFileMimeType, mapLegalPortError } from '../reservations/index.js';
@@ -584,9 +585,8 @@ export function classifyAttachmentInterlock(facts: AttachmentInterlockFacts | un
  * 3. `PRE_S3` requires the *whole* reviewed pre-S3 absence predicate (shared
  *    `preS3Absent`: no S3 table, index, function or permission code anywhere), not
  *    just a missing `request_files`;
- * 4. `S3` additionally requires the exact reviewed S3 fingerprint
- *    (`probeP05Layer('S3')`), the same instrument launch admission uses, so a
- *    hand-written "looks close" schema is refused.
+ * 4. `S3` requires the reviewed S3 or P07 fingerprint. P07 preserves the file
+ *    interlock and carries its own pin for the request chain it extends.
  *
  * `DRIFTED` is never a fallback: callers fail closed.
  */
@@ -604,5 +604,5 @@ export async function probeAttachmentInterlock(client: Pick<PoolClient, 'query'>
   if (classifyAttachmentInterlock(row) !== 'S3') {
     return 'DRIFTED';
   }
-  return await probeP05Layer(client, 'S3') ? 'S3' : 'DRIFTED';
+  return await probeP05Layer(client, 'S3') || await probeP07Catalog(client) ? 'S3' : 'DRIFTED';
 }

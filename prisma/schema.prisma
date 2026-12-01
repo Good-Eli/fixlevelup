@@ -671,7 +671,10 @@ model ReferenceEntryVersion {
   validFrom      DateTime       @map("valid_from") @db.Timestamptz(6)
   validUntil     DateTime?      @map("valid_until") @db.Timestamptz(6)
   sourceRef      String         @map("source_ref")
-  reviewedBy     String         @map("reviewed_by") @db.Uuid
+  // P07-01 (D70): a system-provisioned entry has no human reviewer. The CHECK
+  // "reviewed_by IS NOT NULL OR source_ref LIKE 'system:%'" and the migrator-only
+  // INSERT guard live in migration 029; a human edit still requires a reviewer.
+  reviewedBy     String?        @map("reviewed_by") @db.Uuid
   publishedAt    DateTime       @default(now()) @map("published_at") @db.Timestamptz(6)
   cityVersionId  String?        @map("city_version_id") @db.Uuid
   startMinute    Int?           @map("start_minute")
@@ -679,7 +682,7 @@ model ReferenceEntryVersion {
   entry          ReferenceEntry @relation("ReferenceEntryVersions", fields: [type, entryId], references: [type, id], onDelete: Restrict, onUpdate: Restrict)
   city           ServiceCity?   @relation("ReferenceEntryVersionCity", fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   cityVersion    ServiceCityVersion? @relation("ReferenceEntryVersionCityVersion", fields: [cityId, cityVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict)
-  reviewer       Staff          @relation("ReferenceEntryVersionReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  reviewer       Staff?         @relation("ReferenceEntryVersionReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
   currentFor     ReferenceEntry[] @relation("ReferenceEntryCurrentVersion")
   intakeProvenanceSources  RequestIntakeProvenance[] @relation("IntakeProvenanceSource")
   intakeProvenanceCallbacks RequestIntakeProvenance[] @relation("IntakeProvenanceCallback")
@@ -820,7 +823,12 @@ model RequestSession {
 // reference; unique(session_id, evidence_ref) makes a replay detectable.
 model ConsentRecord {
   id                String              @id @db.Uuid
-  sessionId         String              @map("session_id") @db.Uuid
+  // P07-01 (D4): one table, two owner branches. A row belongs either to a web
+  // session (source='FORM') or to a messenger endpoint (source='CHANNEL'), never to
+  // both and never to neither; the CHECK and the channel partial unique index live
+  // in migration 026. The web index keeps its original definition.
+  sessionId         String?             @map("session_id") @db.Uuid
+  channelEndpointId String?             @map("channel_endpoint_id") @db.Uuid
   documentId        String              @map("document_id") @db.Uuid
   documentVersionId String              @map("document_version_id") @db.Uuid
   purpose           String              @db.VarChar(32)
@@ -830,14 +838,22 @@ model ConsentRecord {
   evidenceRef       String              @map("evidence_ref") @db.Uuid
   occurredAt        DateTime            @default(now()) @map("occurred_at") @db.Timestamptz(6)
   supersedesId      String?             @map("supersedes_id") @db.Uuid
-  session           RequestSession      @relation(fields: [sessionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  session           RequestSession?     @relation(fields: [sessionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  channelEndpoint   ChannelEndpoint?    @relation("ChannelEndpointConsents", fields: [channelEndpointId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   documentVersion   LegalDocumentVersion @relation("ConsentDocumentVersion", fields: [documentId, documentVersionId, purpose], references: [documentId, id, purpose], onDelete: Restrict, onUpdate: Restrict)
   supersedes        ConsentRecord?      @relation("ConsentSupersedes", fields: [supersedesId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   supersededBy      ConsentRecord?      @relation("ConsentSupersedes")
   fileUploadIntents FileUploadIntent[]  @relation("FileUploadIntentConsent")
   sessionSubmits    RequestSessionSubmit[]
+  crossChannelBindings EndpointBinding[] @relation("EndpointBindingCrossConsent")
+  requestChannelOrigins RequestChannelOrigin[]
 
   @@unique([sessionId, evidenceRef], map: "consent_records_session_evidence_key")
+  // P07-01: the channel evidence index is PARTIAL (`WHERE channel_endpoint_id IS
+  // NOT NULL`), which Prisma cannot express — the same reason the other partial
+  // indexes of this project (open ownership periods, active bindings, company
+  // reference codes) are not declared here. It lives in migration 026 only, so
+  // `migrate diff` does not see a full index the database does not have.
   @@unique([supersedesId], map: "consent_records_supersedes_id_key")
   @@unique([id, sessionId, documentVersionId, purpose], map: "consent_records_intent_basis_key")
   // Migration 024: the exact six-column tuple an F submit edge pins its consent to.
@@ -1746,6 +1762,10 @@ model Request {
   channelChoice               RequestChannelChoice?
   assessmentCityPair          RequestCoverageAssessment[] @relation("RequestCoverageAssessmentCity")
   intakeProvenance            RequestIntakeProvenance?
+  // P07-01: origin, call policy and the proofs consumed by this request.
+  channelOrigin               RequestChannelOrigin?
+  callPolicy                  RequestCallPolicy?
+  consumedProofs              ChannelProof[]
 
   @@unique([publicNumber], map: "requests_public_number_key")
   @@unique([id, customerId], map: "requests_id_customer_id_key")
@@ -1876,6 +1896,9 @@ model RequestEvent {
   actorType        String   @map("actor_type") @db.VarChar(12)
   actorSessionId   String?  @map("actor_session_id") @db.Uuid
   actorStaffId     String?  @map("actor_staff_id") @db.Uuid
+  // P07-01 (D3): the channel account that issued the command. Exactly one actor
+  // column is set per row; the CHECK lives in migration 028.
+  actorChannelEndpointId String? @map("actor_channel_endpoint_id") @db.Uuid
   resultingVersion Int      @map("resulting_version")
   correlationId    String   @map("correlation_id") @db.Uuid
   details          Json     @default("{}")
@@ -1883,11 +1906,13 @@ model RequestEvent {
   request          Request @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_events_request_id_fkey")
   actorSession     RequestSession? @relation(fields: [actorSessionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_events_actor_session_id_fkey")
   actorStaff       Staff? @relation("RequestEventActor", fields: [actorStaffId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_events_actor_staff_id_fkey")
+  actorChannelEndpoint ChannelEndpoint? @relation("ChannelEndpointEvents", fields: [actorChannelEndpointId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_events_actor_channel_endpoint_fkey")
   // Inverse sides are lists even where SQL makes the pair unique: Prisma demands a
   // source-side unique to accept 1:1, and inventing one would add an index the
   // reviewed SQL does not have. The real uniqueness stays in migration 024.
   commandReceipts  RequestCommandReceipt[]
   sessionSubmits   RequestSessionSubmit[] @relation("RequestEventSessionSubmits")
+  callPolicy       RequestCallPolicy[] @relation("RequestCallPolicyEvent")
 
   @@unique([principal, operation, idempotencyKey], map: "request_events_principal_operation_key_key")
   @@unique([requestId, resultingVersion], map: "request_events_request_version_key")
@@ -2199,5 +2224,188 @@ model RequestIntakeProvenance {
   callback          ReferenceEntryVersion? @relation("IntakeProvenanceCallback", fields: [callbackEntryId, callbackType, callbackVersionId], references: [entryId, type, id], onDelete: Restrict, onUpdate: NoAction)
 
   @@map("request_intake_provenance")
+  @@schema("foundation")
+}
+
+// ---------------------------------------------------------------------------
+// P07-01 · channel identity (migrations 025–030, docs/P07-CORE-CONTRACT.md §1–§6)
+// ---------------------------------------------------------------------------
+// Five separate things, none derived from another: a platform endpoint, a number
+// proof, an endpoint↔identity binding, a request's origin in one identity's history,
+// and (P07-05) a right to send messages. Every table is append-only or has exactly
+// one named state transition; the triggers that enforce it live in migration SQL.
+
+// A configured bot/community connection. Only what the core needs to verify
+// provenance; credentials, readiness and publication belong to P07-ADM.
+model ChannelConnection {
+  id                   String @id @db.Uuid
+  provider             String @db.VarChar(8)
+  externalConnectionId String @map("external_connection_id") @db.VarChar(160)
+  environment          String @db.VarChar(16)
+  state                String @default("ACTIVE") @db.VarChar(16)
+  createdAt            DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  endpoints            ChannelEndpoint[]
+  proofs               ChannelProof[]
+  requestOrigins       RequestChannelOrigin[]
+
+  @@unique([provider, externalConnectionId, environment], map: "channel_connections_identity_key")
+  @@map("channel_connections")
+  @@schema("foundation")
+}
+
+// A platform account: provider + connection + subject. subject is the immutable
+// platform id as a string (Telegram ids never pass through `number`). Created
+// lazily by the intake service (D44), never by an adapter.
+model ChannelEndpoint {
+  id            String   @id @db.Uuid
+  connectionId  String   @map("connection_id") @db.Uuid
+  subject       String   @db.VarChar(160)
+  firstSeenAt   DateTime @default(dbgenerated("clock_timestamp()")) @map("first_seen_at") @db.Timestamptz(6)
+  lastSeenAt    DateTime @default(dbgenerated("clock_timestamp()")) @map("last_seen_at") @db.Timestamptz(6)
+  state         String   @default("ACTIVE") @db.VarChar(16)
+  connection    ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  bindings      EndpointBinding[]
+  proofs        ChannelProof[]
+  events        RequestEvent[] @relation("ChannelEndpointEvents")
+  consents      ConsentRecord[] @relation("ChannelEndpointConsents")
+  requestOrigins RequestChannelOrigin[]
+
+  @@unique([connectionId, subject], map: "channel_endpoints_subject_key")
+  @@map("channel_endpoints")
+  @@schema("foundation")
+}
+
+// The stable identity of a phone number. It survives number changes, new platforms
+// and group membership; the number itself lives in ownership periods below.
+model PhoneIdentity {
+  id          String @id @db.Uuid
+  createdAt   DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  numbers     PhoneIdentityNumber[]
+  bindings    EndpointBinding[]
+  activity    IdentityActivity?
+  requestOrigins RequestChannelOrigin[]
+
+  @@map("phone_identities")
+  @@schema("foundation")
+}
+
+// Ownership periods. The number is stored twice: an HMAC digest for lookup and
+// ciphertext readable only with a separately granted right. Exactly one OPEN period
+// per identity and per number value; closing is the only allowed update.
+model PhoneIdentityNumber {
+  id           String @id @db.Uuid
+  identityId   String @map("identity_id") @db.Uuid
+  numberDigest Bytes  @map("number_digest")
+  digestKeyId  String @map("digest_key_id") @db.VarChar(64)
+  numberKeyId  String @map("number_key_id") @db.VarChar(64)
+  numberNonce  Bytes  @map("number_nonce")
+  numberCipher Bytes  @map("number_cipher")
+  numberTag    Bytes  @map("number_tag")
+  aadContext   String @map("aad_context") @db.VarChar(128)
+  validFrom    DateTime @default(dbgenerated("clock_timestamp()")) @map("valid_from") @db.Timestamptz(6)
+  validTo      DateTime? @map("valid_to") @db.Timestamptz(6)
+  endedReason  String? @map("ended_reason") @db.VarChar(24)
+  identity     PhoneIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("phone_identity_numbers")
+  @@schema("foundation")
+}
+
+// endpoint ↔ identity. One ACTIVE binding per endpoint; an identity may hold several.
+// cross_channel_mode has NO default on purpose: an insert that forgets it fails
+// instead of silently becoming LOCAL_ONLY (migration 026).
+model EndpointBinding {
+  id                    String @id @db.Uuid
+  endpointId            String @map("endpoint_id") @db.Uuid
+  identityId            String @map("identity_id") @db.Uuid
+  bindingVersion        Int    @default(1) @map("binding_version")
+  state                 String @default("ACTIVE") @db.VarChar(16)
+  boundAt               DateTime @default(dbgenerated("clock_timestamp()")) @map("bound_at") @db.Timestamptz(6)
+  revokedAt             DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revokeReason          String? @map("revoke_reason") @db.VarChar(24)
+  crossChannelMode      String @map("cross_channel_mode") @db.VarChar(24)
+  crossChannelBasis     String? @map("cross_channel_basis") @db.VarChar(24)
+  crossChannelConsentId String? @map("cross_channel_consent_id") @db.Uuid
+  endpoint              ChannelEndpoint @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  identity              PhoneIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  crossChannelConsent   ConsentRecord? @relation("EndpointBindingCrossConsent", fields: [crossChannelConsentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  requestOrigins        RequestChannelOrigin[]
+
+  @@map("endpoint_bindings")
+  @@schema("foundation")
+}
+
+// Platform proof that a number belongs to the sender. The raw message is never
+// stored: only its digest and safe metadata. Unique per platform EVENT, so a
+// re-delivered webhook cannot create a second usable proof.
+model ChannelProof {
+  id               String @id @db.Uuid
+  connectionId     String @map("connection_id") @db.Uuid
+  endpointId       String @map("endpoint_id") @db.Uuid
+  method           String @db.VarChar(32)
+  numberDigest     Bytes  @map("number_digest")
+  payloadSha256    String @map("payload_sha256") @db.VarChar(64)
+  senderLinkKind   String @map("sender_link_kind") @db.VarChar(24)
+  issuedAt         DateTime @map("issued_at") @db.Timestamptz(6)
+  receivedAt       DateTime @map("received_at") @db.Timestamptz(6)
+  validUntil       DateTime @map("valid_until") @db.Timestamptz(6)
+  state            String @default("FRESH") @db.VarChar(16)
+  consumedByRequestId String? @map("consumed_by_request_id") @db.Uuid
+  connection       ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  endpoint         ChannelEndpoint @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  consumedByRequest Request? @relation(fields: [consumedByRequestId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  requestOrigins   RequestChannelOrigin[]
+
+  @@unique([connectionId, endpointId, payloadSha256], map: "channel_proofs_event_key")
+  @@map("channel_proofs")
+  @@schema("foundation")
+}
+
+// Monotone qualified activity per identity (not per endpoint, not per request).
+model IdentityActivity {
+  identityId      String @id @map("identity_id") @db.Uuid
+  lastQualifiedAt DateTime @map("last_qualified_at") @db.Timestamptz(6)
+  identity        PhoneIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("identity_activity")
+  @@schema("foundation")
+}
+
+// A request's immutable membership in one identity's history. Written once and
+// never updated: revoking access changes the binding, not the origin.
+model RequestChannelOrigin {
+  requestId    String @id @map("request_id") @db.Uuid
+  provider     String @db.VarChar(8)
+  connectionId String @map("connection_id") @db.Uuid
+  endpointId   String @map("endpoint_id") @db.Uuid
+  identityId   String @map("identity_id") @db.Uuid
+  proofId      String @map("proof_id") @db.Uuid
+  consentId    String @map("consent_id") @db.Uuid
+  bindingId    String @map("binding_id") @db.Uuid
+  createdAt    DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  request      Request @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  connection   ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  endpoint     ChannelEndpoint @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  identity     PhoneIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  proof        ChannelProof @relation(fields: [proofId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  consent      ConsentRecord @relation(fields: [consentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  binding      EndpointBinding @relation(fields: [bindingId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("request_channel_origins")
+  @@schema("foundation")
+}
+
+// A separate fact from a phone permission: DO_NOT_CALL is the customer's explicit
+// refusal, UNSPECIFIED is the absence of a tick — which is NOT a permission to call.
+model RequestCallPolicy {
+  requestId String @id @map("request_id") @db.Uuid
+  mode      String @db.VarChar(16)
+  source    String @db.VarChar(16)
+  eventId   String @map("event_id") @db.Uuid
+  createdAt DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  request   Request @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  event     RequestEvent @relation("RequestCallPolicyEvent", fields: [eventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("request_call_policies")
   @@schema("foundation")
 }

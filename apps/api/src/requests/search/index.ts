@@ -2,7 +2,7 @@ import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type { P05FContact } from '@fixlevelup/p03-contracts/p05';
 import type { GuardedPool } from '../../infrastructure/admission/pool-guard.js';
-import { requireRequestEffectsPool } from '../../infrastructure/admission/pool-guard.js';
+import { requireFormSessionPool, requireRequestEffectsPool } from '../../infrastructure/admission/pool-guard.js';
 import { readStoredContact } from '../card/contacts.js';
 import { lockConsent } from '../intake/basis.js';
 import type { StaffEvidence } from '../intake/basis.js';
@@ -18,10 +18,12 @@ const nullUuid = '00000000-0000-0000-0000-000000000000';
 
 export class ContactSearchIndex {
   private readonly key: Buffer;
+  private readonly hasChannelRequests: boolean;
 
   constructor(private readonly pool: GuardedPool, private readonly environment: string,
     private readonly generation: string, key: Uint8Array) {
     requireRequestEffectsPool(pool);
+    this.hasChannelRequests = requireFormSessionPool(pool) === 'P07';
     if (key.length !== 32 || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(generation)) {
       throw new Error('Invalid contact search key configuration');
     }
@@ -121,7 +123,8 @@ export class ContactSearchIndex {
           manual.id AS "evidenceId",manual.procedure_revision AS "procedureRevision",manual.valid_until AS "validUntil",
           ${livePhonePermission} AS "phoneEnabled"
         FROM foundation.requests AS request ${registryBasisJoins}
-        WHERE request.id > $1::uuid AND request.current_contact_revision_id IS NOT NULL AND ${registryVisibilitySql(true)}
+        WHERE request.id > $1::uuid AND request.current_contact_revision_id IS NOT NULL
+          AND ${registryVisibilitySql(true, this.hasChannelRequests)}
         ORDER BY request.id LIMIT 100`,[after]);
       for (const row of rows) {
         const evidence = readRegistryEvidence(row);

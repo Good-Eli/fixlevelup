@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type { SingleCityContext } from '../../settings/geography/city-context.js';
 import type { StaffEvidence } from '../intake/basis.js';
-import { REQUEST_RECEIPT_COMPLETE_SQL } from '../intake/effects.js';
+import { requestBasisSql } from './basis.js';
 import { deny } from '../intake/errors.js';
 import { isRegistryInstant } from './filters.js';
 import type { RegistryQuery } from './filters.js';
@@ -36,25 +36,13 @@ export const registryBasisJoins = `
   LEFT JOIN foundation.request_staff_evidence AS manual
     ON manual.request_id = request.id AND manual.purpose = 'MANUAL_INTAKE'`;
 
-export function registryVisibilitySql(requireCurrentDocument: boolean): string {
-  return `(EXISTS (
-    SELECT FROM foundation.consent_records AS consent
-    JOIN foundation.legal_documents AS document ON document.id = consent.document_id
-    JOIN foundation.request_events AS e ON e.id = submit.event_id AND e.request_id = submit.request_id
-      AND e.command = submit.submit_command AND e.principal = 'F:' || submit.session_id::text AND e.resulting_version = 1
-    JOIN foundation.request_command_receipts AS r ON r.event_id = e.id AND r.request_id = e.request_id
-      AND r.version = e.resulting_version AND r.correlation_id = e.correlation_id AND r.command = e.command
-      AND r.resulting_status = e.details->>'status' AND octet_length(r.fingerprint) = 32 AND r.version <= request.row_version
-    LEFT JOIN foundation.audit_logs AS a ON a.id = r.audit_id
-    LEFT JOIN foundation.outbox_events AS o ON o.id = r.outbox_id
-    WHERE consent.session_id = submit.session_id AND consent.id = submit.consent_id
-      AND consent.document_id = submit.document_id AND consent.document_version_id = submit.document_version_id
-      AND consent.purpose = 'REQUEST_PROCESSING' AND consent.action = 'GIVEN' AND consent.source = 'FORM'
-      AND document.purpose = 'REQUEST_PROCESSING' AND document.kind = 'CONSENT_FORM'
-      ${requireCurrentDocument ? 'AND document.current_version_id = consent.document_version_id' : ''}
-      AND NOT EXISTS (SELECT FROM foundation.consent_records AS revoked WHERE revoked.supersedes_id = consent.id)
-      AND ${REQUEST_RECEIPT_COMPLETE_SQL}
-  ) OR (submit.request_id IS NULL AND manual.valid_until > statement_timestamp()))`;
+/**
+ * The visibility predicate of every CRM read.
+ *
+ * The admitted profile controls whether the channel branch exists in the schema.
+ */
+export function registryVisibilitySql(requireCurrentDocument: boolean, hasChannelRequests: boolean): string {
+  return requestBasisSql(requireCurrentDocument, hasChannelRequests);
 }
 
 export function readRegistryEvidence(row: Pick<RegistryRow,'evidenceId'|'procedureRevision'|'validUntil'>): StaffEvidence | null {
@@ -85,7 +73,18 @@ const searchMatch = {
 const searchJoin = `JOIN p06_crm.contact_search AS token ON token.request_id=request.id AND token.city_id=request.city_id
   AND token.contact_revision_id=request.current_contact_revision_id`;
 
-/** A phone search may expose the association even without returning the phone itself. */
+/**
+ * A phone search may expose the association even without returning the phone itself.
+ *
+ * Deliberately UNCHANGED by P07-01. The call-policy conjunct of core §6.3 is a
+ * separate predicate (`callAllowedSql` in `registry/basis.ts`) that this slice only
+ * provides: the dashboard `activeCallback` and the phone search must keep their exact
+ * P05 semantics, and the `request_call_policies` table does not exist on the S3
+ * snapshot at all. P07-01 therefore composes it NOWHERE on a read path — the column
+ * exists, the rule is stated once, and the consumer that composes it belongs to a
+ * later slice that owns call decisions. `readRequestBasis` answers "may this request be
+ * seen", which is a different question from "may this person be called".
+ */
 export const livePhonePermission = `EXISTS (
   SELECT FROM foundation.request_preference_revisions AS preference
   JOIN foundation.phone_permission_events AS permission ON permission.request_id=preference.request_id
@@ -97,12 +96,12 @@ export const livePhonePermission = `EXISTS (
 
 export async function readRegistrySearch(client: PoolClient, cityId: string,
   query: { kind:'number'; key:string } | { kind:'name'|'phone'; key:Buffer },
-  isCurrent: ((evidence: StaffEvidence) => boolean) | undefined) {
+  isCurrent: ((evidence: StaffEvidence) => boolean) | undefined, hasChannelRequests = false) {
   const byContact = query.kind !== 'number';
   const from = `FROM foundation.requests AS request ${byContact ? searchJoin : ''}`;
   const selection = `SELECT ${registryVisibleFields} ${from} ${registryBasisJoins}
     WHERE request.city_id=$1 ${byContact ? 'AND token.city_id=$1' : ''} AND ${searchMatch[query.kind]}
-      AND ${registryVisibilitySql(byContact)} ${query.kind === 'phone' ? `AND ${livePhonePermission}` : ''}`;
+      AND ${registryVisibilitySql(byContact, hasChannelRequests)} ${query.kind === 'phone' ? `AND ${livePhonePermission}` : ''}`;
   const order = byContact ? 'token' : 'request';
   const wanted = await collectSearchMatches(client,selection,order,[cityId,query.key],isCurrent);
   if (!wanted.length) { return { items:[],manualEvidence:[],truncated:false }; }
@@ -156,7 +155,7 @@ function cursorPosition(cursor: string, scope: string): RegistryPosition {
 }
 
 async function scanRegistry(client: Pick<PoolClient, 'query'>, city: SingleCityContext, query: RegistryQuery,
-  after: RegistryPosition | null, scanSize: number) {
+  after: RegistryPosition | null, scanSize: number, hasChannelRequests: boolean) {
   const values: (string | number)[] = [city.cityId];
   const predicates = ['request.city_id = $1'];
   const bind = (value: string | number): string => '$' + String(values.push(value));
@@ -169,7 +168,10 @@ async function scanRegistry(client: Pick<PoolClient, 'query'>, city: SingleCityC
     ['preference.urgency =', query.urgency],
     ['preference.contact_mode =', query.contactMode === 'CHANNEL' ? 'MESSENGER' : query.contactMode],
     ['source.source_entry_id =', query.sourceId],
-    ['channel.provider =', query.provider],
+    // A channel request has no `request_channel_choices` row: its provider lives in
+    // the origin. Filtering on `channel.provider` alone would hide every `C` request
+    // from a provider filter (contract 7.2).
+    [hasChannelRequests ? 'coalesce(channel.provider, origin.provider) =' : 'channel.provider =', query.provider],
   ] as const;
   for (const [expression, value] of filters) {
     if (value !== null) { predicates.push(expression + ' ' + bind(value)); }
@@ -188,8 +190,9 @@ async function scanRegistry(client: Pick<PoolClient, 'query'>, city: SingleCityC
       ON preference.request_id = request.id AND preference.id = request.current_preference_revision_id
     LEFT JOIN foundation.request_intake_provenance AS source ON source.request_id = request.id
     LEFT JOIN foundation.request_channel_choices AS channel ON channel.request_id = request.id
+    ${hasChannelRequests ? 'LEFT JOIN foundation.request_channel_origins AS origin ON origin.request_id = request.id' : ''}
     ${registryBasisJoins}
-    WHERE ${predicates.join(' AND ')} AND ${registryVisibilitySql(false)}
+    WHERE ${predicates.join(' AND ')} AND ${registryVisibilitySql(false, hasChannelRequests)}
     ORDER BY request.created_at DESC, request.public_number DESC
     LIMIT ${bind(scanSize)}
   `, values);
@@ -198,7 +201,7 @@ async function scanRegistry(client: Pick<PoolClient, 'query'>, city: SingleCityC
 
 /** The caller authorizes the city and holds the legal document lock through the final proof. */
 export async function readVisibleRegistry(client: PoolClient, city: SingleCityContext, query: RegistryQuery,
-  isCurrent: ((evidence: StaffEvidence) => boolean) | undefined) {
+  isCurrent: ((evidence: StaffEvidence) => boolean) | undefined, hasChannelRequests = false) {
   const scope = cursorScope(city, query);
   let after = query.cursor === null ? null : cursorPosition(query.cursor, scope);
   const visible: RegistryItem[] = [];
@@ -208,7 +211,7 @@ export async function readVisibleRegistry(client: PoolClient, city: SingleCityCo
   while (visible.length <= query.limit) {
     const remaining = MAX_REGISTRY_CANDIDATES - scanned;
     const batchLimit = Math.min(scanSize, remaining + 1);
-    const rows = await scanRegistry(client, city, query, after, batchLimit);
+    const rows = await scanRegistry(client, city, query, after, batchLimit, hasChannelRequests);
     const exhausted = rows.length > remaining;
     const candidates = exhausted ? rows.slice(0, remaining) : rows;
     for (const row of candidates) {

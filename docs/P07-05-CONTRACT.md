@@ -66,8 +66,7 @@
 | Участник удалён из группы | — | нет: членство закрыто, подписка не действует |
 | Заявка удалённого участника | ему — да | оставшимся — нет (P07-04 §11.2.1) |
 
-Правило: «членство не создаёт подписку» и «галочка создаёт подписку» не противоречат друг другу — первое про отсутствие автоматической подписки, второе про явную. Формулировка «членство не создаёт подписку» сохраняется именно в этом смысле.
-3. **Перед каждой попыткой** заново читаются: активная привязка endpoint, действующее согласие `GIVEN` без отзыва, состояние подключения, наличие пользовательского взаимодействия и `route_version`. Отзыв между попытками отменяет отправку и фиксируется как `FAILED` с `failure_code='REVOKED'`.
+3. **Перед каждой попыткой** заново проверяются активная привязка endpoint получателя, действующее согласие `GIVEN`, состояние подключения, наличие пользовательского взаимодействия и `route_version`. Для групповой копии дополнительно проверяются действующее членство обеих идентичностей в одной группе, `notify_others` получателя и актуальная видимость полей. Копия использует разрешённый endpoint самого получателя и не меняет основной маршрут владельца. Отзыв между попытками отменяет отправку и фиксируется как `FAILED` с `failure_code='REVOKED'`.
 4. **Opt-in резерва** — единственный носитель настройки в этом срезе: `reserve_opt_in` в строке маршрута. Изменение настройки в профиле номера обновляет все маршруты этой идентичности и повышает `route_version` в одной транзакции. Opt-in недоступен, если у идентичности меньше двух привязанных мессенджеров с правом связи ([Е2, п. 4](P07-SCENARIOS.md#L429)); по умолчанию `false`.
 5. **Выбор резервного канала.** Только при подтверждённой недоступности основного и включённом opt-in; среди подходящих — канал с самым недавним действием клиента ([Е2, п. 5](P07-SCENARIOS.md#L430)). Резерв не может быть тем же endpoint, что основной.
 6. **Версия маршрута** повышается при смене канала, endpoint или opt-in. Попытка, чья `route_version` устарела, не отправляется.
@@ -163,7 +162,7 @@ reconciliation_key = sha256('p07-reconcile-v2'
 
 **Потеря lease в фазе C.** Если `complete(lease)` вернул `false`, обработчик не пишет второй исход: строка уже принадлежит другому worker'у. Записанный в этой транзакции исход откатывается вместе с ней, поэтому второй worker увидит `in_flight=true` и поведёт себя по строке «между B и C» — то есть без слепого повтора.
 
-**D34: неизвестный исход.** Если адаптер умеет уточнять статус (`capabilities().deliveryStatusQuery === true`) **и** принимает ключ сверки (`reconciliationKeySupport === true`), обработчик через паузу вызывает `adapter.queryDelivery(...)` по `reconciliation_key` и по ответу ставит `SENT` или `FAILED`. Если хотя бы одного признака нет — попытка остаётся `UNKNOWN`, автоматического повтора нет, факт виден менеджеру. Повтор по `UNKNOWN` — только ручное решение сотрудника.
+**D34: неизвестный исход.** Если адаптер одновременно поддерживает `deliveryStatusQuery` и `reconciliationKeySupport`, обработчик планирует отложенную сверку по сохранённому `reconciliation_key`. Сверка вызывает `adapter.queryDelivery(...)` вне транзакции. `SENT` требует подтверждения доставки и внешнего ID, `FAILED` — доказанной недоставки. Если необходимых данных нет или отсутствует один из флагов, попытка остаётся `UNKNOWN` и видна менеджеру. Автоматическая повторная отправка с неизвестным исходом запрещена. Паузы и пороги сверки относятся к Q18-3.
 
 **Метод уточнения статуса в порте адаптера.** В интерфейсе `send` его не хватало: без отдельного метода «уточнить, дошло ли» D34 невыполним. Добавлен в [контракт адаптеров §2](P07-ADAPTER-CONTRACT.md#2-общий-интерфейс-адаптера):
 
@@ -183,9 +182,15 @@ export interface DeliveryQuery {
 ```
 
 ```text
+canReconcile = capabilities.deliveryStatusQuery && capabilities.reconciliationKeySupport
+
 A: BEGIN; захват+lease; attempt FOR UPDATE;
      if attempt.state='SENT' → complete; COMMIT; return
-     if attempt.in_flight → пометить UNKNOWN, complete; COMMIT; return
+     if attempt.state='UNKNOWN' → complete; COMMIT; return
+     if attempt.in_flight:
+         пометить UNKNOWN, in_flight = false, settled_at = dbClock()
+         if canReconcile → поставить отложенную сверку по attempt.id
+         complete(lease); COMMIT; return
      attempt.in_flight = true;                      -- отметка ДО сетевого вызова
    COMMIT
 
@@ -193,14 +198,14 @@ B: result = adapter.send(route, message)          -- вне транзакции
 
 C: BEGIN;
      attempt → outcome / result.externalMessageId / in_flight = false
-     if outcome='UNKNOWN' and capabilities.deliveryStatusQuery:
-         статус = adapter.queryDelivery(route, id); уточнить исход
-         requery через паузу, уточнить исход
+     if outcome='UNKNOWN' and canReconcile:
+         поставить отложенную сверку по attempt.id
      complete(lease)                               -- false ⇒ rollback всей C
    COMMIT
 ```
 
 Обратный порядок (сначала `complete`) запрещён: он превращает сбой в потерянную доставку без возможности восстановления.
+Сверка ставится в очередь идемпотентно в той же транзакции, что и `UNKNOWN`. Её отдельный ключ события по `(attempt.id, RECONCILE)` отличается от ключей отправки и повтора. При захвате сверки повторно проверяются состояние `UNKNOWN`, наличие сохранённого ключа и оба флага адаптера. Сетевой запрос использует `queryDelivery(route, { reconciliationKey, externalMessageId })`. Запись результата защищена актуальным lease.
 3. **Payload недостаточен — читать состояние.** В payload только `requestId` и `version` ([effects.ts:110](../apps/api/src/requests/intake/effects.ts#L110)). Статус, маршрут и получатель читаются из БД в транзакции обработчика.
 4. **Восстановление после перезапуска.** Незавершённая строка остаётся `PENDING` с lease, который истечёт; после перезапуска она захватывается снова. Прерванная отправка даёт `PENDING`-попытку без `external_message_id`; повторная отправка допускается только если адаптер доказывает, что первая не принята, иначе попытка переводится в `UNKNOWN`.
 5. **Отсутствие маршрута** — не ошибка доставки: строка завершается без попытки (телефонная заявка до привязки, заявка без подтверждённого канала).
@@ -224,7 +229,7 @@ C: BEGIN;
 | Контекст | Сообщение по заявке требует действующего права; групповое — правил видимости переписки P07-04 |
 | Привязка сообщения к заявке | D27 требует `request_messages.request_id NOT NULL`. Клиентское письменное обращение по заявке атомарно создаёт сообщение и задачу на его обработку. Общее обращение создаёт `callback_requests(kind='GENERAL_INQUIRY', state='OPEN')` и зашифрованный текст в `inquiry_payloads` |
 
-Черновик P07-03 требует исходную F-сессию (D26). Для общего обращения из бота используется задача менеджеру. Для обращения по заявке серверная задача должна ссылаться на клиентское сообщение, создаваться в той же транзакции и сохранять исходный результат при повторе. Эта задача входит в 05b. Текущий DDL покрывает сообщения, общий запрос и обратный звонок. CRM-представление 06 использует готовую серверную проекцию задач 05b.
+Черновик P07-03 требует исходную F-сессию (D26). Для обращения из бота 05b создаёт серверную задачу. Письменное обращение по заявке использует вид `REQUEST_INQUIRY` и связь с клиентским сообщением по D64. CRM-представление 06 использует серверную проекцию задач 05b. Порядок обработки и маршрутизация остаются в Q20-2/3.
 
 ### 5.1.1. Связь сообщения с задачей (D64)
 
@@ -232,30 +237,14 @@ C: BEGIN;
 
 Решение владельца: **отдельная таблица связей**, а не колонка. Причина — задача может собирать несколько сообщений одного обращения (клиент пишет вдогонку, пока менеджер не взял задачу), а сообщение может порождать задачу повторно после закрытия прежней. Колонка в одной из таблиц выразила бы только связь «один-к-одному».
 
-```sql
--- 038 · D64: связь «сообщение ↔ задача». Многие-ко-многим по необходимости.
--- Создаётся после request_messages и callback_requests в той же миграции.
-CREATE TABLE foundation.request_message_tasks (
-    id                  uuid PRIMARY KEY,
-    message_id          uuid NOT NULL REFERENCES foundation.request_messages(id) ON DELETE RESTRICT,
-    callback_request_id uuid NOT NULL REFERENCES foundation.callback_requests(id) ON DELETE RESTRICT,
-    link_kind           varchar(24) NOT NULL,
-    created_at          timestamptz NOT NULL DEFAULT clock_timestamp(),
-    CONSTRAINT request_message_tasks_kind_check CHECK (
-        link_kind IN ('CREATED_TASK','ATTACHED_TO_OPEN_TASK')),
-    -- Одно сообщение не привязывается к одной задаче дважды.
-    CONSTRAINT request_message_tasks_pair_key UNIQUE (message_id, callback_request_id)
-);
-CREATE INDEX request_message_tasks_task_idx
-    ON foundation.request_message_tasks(callback_request_id, created_at DESC);
-```
+DDL в §6 создаёт таблицу связей после таблиц сообщений и задач.
 
 Правила:
 
 1. **Создание задачи и связь — одна транзакция с сообщением.** Иначе появится задача без сообщения или сообщение без задачи.
-2. **`CREATED_TASK`** — сообщение создало новую задачу; **`ATTACHED_TO_OPEN_TASK`** — привязано к уже открытой задаче той же идентичности (D52 ограничивает одну открытую задачу на `(identity_id, kind)`, поэтому второе сообщение не создаёт вторую задачу, а присоединяется).
-3. **Повтор не дублирует связь** — уникальность пары `(message_id, callback_request_id)`.
-4. **После закрытия задачи** новое сообщение создаёт новую задачу с `CREATED_TASK`; прежняя связь остаётся историей.
+2. **`CREATED_TASK`** обозначает исходное сообщение задачи. **`ATTACHED_TO_OPEN_TASK`** связывает новое сообщение с открытой задачей той же идентичности и той же заявки. Составные FK проверяют обе стороны связи. Одна открытая задача `REQUEST_INQUIRY` допускается на пару `(identity_id, request_id)`. Обратный звонок и общее обращение сохраняют ограничение D52 по `(identity_id, kind)`.
+3. **Повтор команды** возвращает исходные идентификаторы сообщения и задачи по тому же ключу и отпечатку. Уникальность пары `(message_id, callback_request_id)` защищает связь. Конкурентный запрос, проигравший вставку открытой задачи, перечитывает текущую задачу под блокировкой и присоединяет сообщение, пока она открыта. Выбор задачи и её закрытие используют общий порядок блокировок.
+4. **После закрытия** новое сообщение создаёт новую задачу. Отдельная разрешённая операция с новым ключом может открыть новую задачу и для прежнего сообщения. Повтор исходной операции возвращает исходную закрытую задачу. Связи сохраняют историю, а полномочия и порядок повторной обработки относятся к Q20.
 5. **Удаление запрещено** (`ON DELETE RESTRICT`): связь — часть аудита обработки.
 
 ```sql
@@ -353,6 +342,8 @@ CREATE INDEX notification_attempts_request_idx
 CREATE INDEX notification_attempts_undelivered_idx
     ON foundation.notification_attempts(request_id) WHERE state IN ('FAILED','UNKNOWN');
 
+```
+
 ### 6.1. Ключ доставки: событие, получатель, назначение (D51)
 
 **Проблема.** Спецификация различает доставку по событию, получателю и назначению ([P07-05-SPEC:18](P07-05-SPEC.md#L18)), а уникальность попытки была задана только по `(correlation_id, attempt_kind)`. Одно событие «заявка принята» уходит и клиенту, и в группу; одно событие «состав изменён» — нескольким участникам. При прежнем ключе вторая доставка считалась повтором первой и не создавалась: часть получателей не получила бы ничего, а исход одного получателя затирал бы исход другого.
@@ -372,6 +363,7 @@ CREATE INDEX notification_attempts_undelivered_idx
 4. **`correlation_id` остаётся общим** — по нему группируются все доставки одного события для аудита и диагностики.
 
 
+```sql
 -- 038_p07_messages_callback
 
 CREATE TABLE foundation.request_messages (
@@ -402,7 +394,8 @@ CREATE TABLE foundation.request_messages (
         WHEN 'STAFF' THEN 'STAFF:' || author_staff_id::text END),
     CONSTRAINT request_messages_fingerprint_check CHECK (octet_length(fingerprint) = 32),
     CONSTRAINT request_messages_version_check CHECK (request_version >= 1),
-    CONSTRAINT request_messages_idempotency_key UNIQUE (request_id, principal, idempotency_key)
+    CONSTRAINT request_messages_idempotency_key UNIQUE (request_id, principal, idempotency_key),
+    CONSTRAINT request_messages_task_scope_key UNIQUE (id, request_id, author_identity_id)
 );
 
 CREATE INDEX request_messages_client_idx
@@ -413,7 +406,7 @@ CREATE TABLE foundation.callback_requests (
     identity_id    uuid NOT NULL REFERENCES foundation.phone_identities(id) ON DELETE RESTRICT,
     request_id     uuid REFERENCES foundation.requests(id) ON DELETE RESTRICT,
     endpoint_id    uuid NOT NULL REFERENCES foundation.channel_endpoints(id) ON DELETE RESTRICT,
-    -- D27: CALLBACK — задача по заявке; GENERAL_INQUIRY — общее обращение без заявки.
+    -- D27/D64: обратный звонок, общее обращение и письменное обращение по заявке.
     kind           varchar(24) NOT NULL DEFAULT 'CALLBACK',
     state          varchar(12) NOT NULL DEFAULT 'OPEN',
     source         varchar(16) NOT NULL DEFAULT 'CHANNEL',
@@ -426,16 +419,16 @@ CREATE TABLE foundation.callback_requests (
     closed_at      timestamptz,
     close_reason   varchar(24),
     CONSTRAINT callback_requests_state_check CHECK (state IN ('OPEN','ASSIGNED','CLOSED','CANCELLED')),
-    CONSTRAINT callback_requests_kind_check CHECK (kind IN ('CALLBACK','GENERAL_INQUIRY')),
+    CONSTRAINT callback_requests_kind_check CHECK (kind IN ('CALLBACK','GENERAL_INQUIRY','REQUEST_INQUIRY')),
     CONSTRAINT callback_requests_source_check CHECK (source IN ('CHANNEL')),
     CONSTRAINT callback_requests_close_check CHECK ((state IN ('CLOSED','CANCELLED')) = (closed_at IS NOT NULL)),
     CONSTRAINT callback_requests_reason_check CHECK (
         close_reason IS NULL OR close_reason IN ('HANDLED','DUPLICATE','WITHDRAWN','FORBIDDEN')),
     CONSTRAINT callback_requests_fingerprint_check CHECK (octet_length(fingerprint) = 32),
     CONSTRAINT callback_requests_idempotency_key UNIQUE (endpoint_id, kind, idempotency_key),
-    -- CALLBACK всегда относится к заявке; общее обращение — никогда.
+    CONSTRAINT callback_requests_message_scope_key UNIQUE (id, request_id, identity_id, kind),
     CONSTRAINT callback_requests_kind_request_check CHECK (
-        (kind = 'CALLBACK' AND request_id IS NOT NULL)
+        (kind IN ('CALLBACK','REQUEST_INQUIRY') AND request_id IS NOT NULL)
      OR (kind = 'GENERAL_INQUIRY' AND request_id IS NULL))
 );
 
@@ -443,9 +436,40 @@ CREATE TABLE foundation.callback_requests (
 -- блокировать друг друга. Уникальность считается в пределах вида задачи.
 CREATE UNIQUE INDEX callback_requests_open_identity_key
     ON foundation.callback_requests(identity_id, kind)
-    WHERE state IN ('OPEN','ASSIGNED');
+    WHERE kind IN ('CALLBACK','GENERAL_INQUIRY') AND state IN ('OPEN','ASSIGNED');
+CREATE UNIQUE INDEX callback_requests_open_request_inquiry_key
+    ON foundation.callback_requests(identity_id, request_id)
+    WHERE kind = 'REQUEST_INQUIRY' AND state IN ('OPEN','ASSIGNED');
 CREATE INDEX callback_requests_rate_idx
     ON foundation.callback_requests(identity_id, created_at DESC);
+
+-- 038 · D64: связь «сообщение ↔ задача». Многие-ко-многим по необходимости.
+-- Создаётся после request_messages и callback_requests в той же миграции.
+CREATE TABLE foundation.request_message_tasks (
+    id                  uuid PRIMARY KEY,
+    message_id          uuid NOT NULL,
+    callback_request_id uuid NOT NULL,
+    request_id          uuid NOT NULL,
+    identity_id         uuid NOT NULL,
+    task_kind           varchar(24) NOT NULL DEFAULT 'REQUEST_INQUIRY',
+    link_kind           varchar(24) NOT NULL,
+    created_at          timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT request_message_tasks_task_kind_check CHECK (task_kind = 'REQUEST_INQUIRY'),
+    CONSTRAINT request_message_tasks_message_scope_fkey
+        FOREIGN KEY (message_id, request_id, identity_id)
+        REFERENCES foundation.request_messages(id, request_id, author_identity_id) ON DELETE RESTRICT,
+    CONSTRAINT request_message_tasks_task_scope_fkey
+        FOREIGN KEY (callback_request_id, request_id, identity_id, task_kind)
+        REFERENCES foundation.callback_requests(id, request_id, identity_id, kind) ON DELETE RESTRICT,
+    CONSTRAINT request_message_tasks_kind_check CHECK (
+        link_kind IN ('CREATED_TASK','ATTACHED_TO_OPEN_TASK')),
+    -- Одно сообщение не привязывается к одной задаче дважды.
+    CONSTRAINT request_message_tasks_pair_key UNIQUE (message_id, callback_request_id)
+);
+CREATE INDEX request_message_tasks_task_idx
+    ON foundation.request_message_tasks(callback_request_id, created_at DESC);
+CREATE UNIQUE INDEX request_message_tasks_one_origin_key
+    ON foundation.request_message_tasks(callback_request_id) WHERE link_kind = 'CREATED_TASK';
 
 -- D38: текст общего обращения хранится отдельно от данных заявки.
 CREATE TABLE foundation.inquiry_payloads (
@@ -480,7 +504,13 @@ GRANT UPDATE (state, closed_at, close_reason) ON foundation.callback_requests TO
 
 ## 7. TS-типы
 
+**Источники типов, которые здесь не объявляются.** `SendRoute`, `OutboundMessage`, `SendResult`, `DeliveryQuery`, `DeliveryStatus`, `AdapterCapabilities` — из [контракта адаптеров §2](P07-ADAPTER-CONTRACT.md#2-общий-интерфейс-адаптера); `ClientStatus` — из [ядра §8](P07-CORE-CONTRACT.md#8-словарь-клиентских-статусов-решение-d6). Ни один не переопределяется.
+
 ```ts
+import type { AdapterCapabilities, DeliveryQuery, DeliveryStatus, OutboundMessage,
+  SendResult, SendRoute } from './adapters.js';
+import type { ClientStatus } from './p07.js';
+
 export type NotificationChannel = 'TG' | 'VK' | 'MAX';
 export type AttemptKind = 'PRIMARY' | 'RESERVE';
 export type AttemptState = 'PENDING' | 'SENT' | 'FAILED' | 'UNKNOWN';
@@ -524,6 +554,7 @@ interface ContactTaskFields {
 export type CallbackRequest = ContactTaskFields & (
   | { readonly kind: 'CALLBACK'; readonly identityId: string; readonly requestId: string }
   | { readonly kind: 'GENERAL_INQUIRY'; readonly identityId: string; readonly requestId: null }
+  | { readonly kind: 'REQUEST_INQUIRY'; readonly identityId: string; readonly requestId: string }
 );
 ```
 
@@ -567,13 +598,15 @@ export type CallbackRequest = ContactTaskFields & (
 | Тест | Что доказывает |
 |---|---|
 | `p07-route-db.test.ts` | Один маршрут на заявку; смена канала повышает `route_version`; получатель — исходная идентичность |
-| `p07-attempt-db.test.ts` | Уникальность `(correlation_id, attempt_kind)`; повтор события не создаёт вторую попытку; `SENT` требует внешнего идентификатора |
+| `p07-attempt-db.test.ts` | Уникальность `(correlation_id, attempt_kind, endpoint_id, purpose)`; повтор события не создаёт вторую попытку; `SENT` требует внешнего идентификатора |
 | `p07-delivery-reserve.test.ts` | Резерв только после доказанной недоставки всех основных; один резерв; выбор канала с самым недавним действием |
 | `p07-delivery-revoke.test.ts` | Отзыв права между попытками отменяет отправку; `UNKNOWN` не повторяется автоматически |
 | `p07-outbox-handler.test.ts` | Идемпотентность при истечении lease; fencing; отсутствие дубля после перезапуска; строка без маршрута завершается без отправки |
+| Сверка доставки | Неизвестный ответ и восстановление после потери lease ставят одну отложенную сверку только при обоих флагах. Отсутствие одного флага или доказуемого результата оставляет `UNKNOWN`. Обработчик сверки не вызывает `send` |
 | `p07-outbox-backlog.test.ts` | Исторические `PENDING`-строки до `notificationsSince` завершаются без отправки |
 | `p07-messages-db.test.ts` | `INTERNAL` не попадает в клиентскую проекцию; `CLIENT` виден; автор и исходный номер различимы |
 | `p07-messages-replay.test.ts` | Повтор с тем же ключом возвращает исходный результат; другой ключ с тем же содержимым создаёт второе сообщение |
+| Связь письменного сообщения и задачи | Атомарная запись сообщения, задачи и связи. Конкурентные сообщения одного автора по одной заявке сходятся в одну открытую задачу. Другая заявка создаёт отдельную задачу. Составные FK отклоняют связь с другой заявкой, другой идентичностью или другим видом задачи. Повтор возвращает исходную связь даже после закрытия |
 | `p07-callback-db.test.ts` | Одно открытое задание на идентичность при конкурентных запросах; лимит частоты; `DO_NOT_CALL` блокирует |
 | Общее обращение и подтверждение номера | Без действующей подтверждённой связи бот предлагает подтвердить номер, текст и задача не сохраняются. Подтверждение само по себе не отправляет обращение. После отправки сохраняются одна задача на идентичность и зашифрованный текст. Повтор сохраняет результат после закрытия, конкурентные вызовы двух привязанных endpoint не создают дубликат, отзыв связи закрывает операцию |
 | Минимум событий уведомлений | Приём заявки и изменение видимого клиенту статуса создают соответствующий intent. Переход между внутренними статусами с одинаковой клиентской проекцией пропускается. Синтетические шаблоны работают только в изолированной проверке |

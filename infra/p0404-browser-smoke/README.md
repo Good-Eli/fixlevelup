@@ -11,7 +11,7 @@ The first command reuses the pinned P03 proof base and builds the production art
 
 ## Schema profile
 
-The current migration chain has 24 directories. This proof applies exactly the **reviewed pinned 21-migration prefix (S0)**, byte-verified against `SHA256SUMS`, and reports the excluded `20261123000100_request_intake_foundation`, `20261124000100_form_session_foundation`, `20261125000100_request_intake_effects` suffix explicitly. Any prefix/checksum drift refuses before a database is touched. `prisma migrate deploy` is not used because it would apply the excluded P05 migrations too.
+The current migration chain has 30 directories. This proof applies exactly the **reviewed pinned 21-migration prefix (S0)**, byte-verified against `SHA256SUMS`, and reports each of the excluded P05 (022–024) and P07 (025–030) migrations. The inventory validates the names and order of each supported chain and verifies the checksums of the applied prefix before touching a database.
 
 ## Admission
 
