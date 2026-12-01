@@ -58,6 +58,8 @@ const p03Migrations = [
 const catalogHistoryNames = [...p03Migrations, p04CatalogMigration];
 const pricingHistoryNames = [...catalogHistoryNames, '20261122000600_pricing_rules_ranges'];
 const catalogManagementNames = [...pricingHistoryNames, '20261122000700_catalog_management'];
+// Frozen P05 history through 024. P07 (025+) owns separate migration, restore
+// and runtime proofs; later migrations must not alter historical P05 assertions.
 const migrations = [...catalogManagementNames, '20261123000100_request_intake_foundation', formSessionMigration,
   requestEffectsMigration];
 const expectedChecks = [
@@ -124,7 +126,12 @@ const twentiethHistory = resolve(historyRoot, 'twentieth/migrations');
 const twentyFirstHistory = resolve(historyRoot, 'twentyfirst/migrations');
 const twentySecondHistory = resolve(historyRoot, 'twentysecond/migrations');
 const twentyThirdHistory = resolve(historyRoot, 'twentythird/migrations');
+const twentyFourthHistory = resolve(historyRoot, 'twentyfourth/migrations');
 const fifthHistory = resolve(historyRoot, 'fifth/migrations');
+function deployP05(database) {
+  return command(['migrate', 'deploy'], database, 0, undefined, twentyFourthHistory);
+}
+
 try {
   for (const database of [fresh, upgrade, upgradeSecond, upgradeThird, upgradeFourth, upgradeFifth, upgradeEighth, upgradeTwelfth, upgradeSeventeenth, collisionSeventeenth, shadow]) { await prepareDatabase(client, database, true); }
   console.log(`Isolated test databases: ${fresh}, ${upgrade}, ${upgradeSecond}, ${upgradeThird}, ${upgradeFourth}, ${upgradeFifth}, ${upgradeEighth}, ${upgradeTwelfth}, ${upgradeSeventeenth}, ${collisionSeventeenth}, ${shadow}`);
@@ -133,7 +140,7 @@ try {
     [fifteenthHistory, migrations.slice(0,15)], [sixteenthHistory, migrations.slice(0,16)], [seventeenthHistory, migrations.slice(0,17)],
     [eighteenthHistory, p03Migrations], [nineteenthHistory, catalogHistoryNames], [twentiethHistory, pricingHistoryNames],
     [twentyFirstHistory, catalogManagementNames], [twentySecondHistory, migrations.slice(0,22)],
-  [twentyThirdHistory, migrations.slice(0,23)]]) {
+  [twentyThirdHistory, migrations.slice(0,23)], [twentyFourthHistory, migrations]]) {
     mkdirSync(history, { recursive: true });
     cpSync(resolve(root, 'prisma/migrations/migration_lock.toml'), resolve(history, 'migration_lock.toml'));
     for (const name of names) { cpSync(resolve(root, 'prisma/migrations', name), resolve(history, name), { recursive: true }); }
@@ -244,16 +251,16 @@ try {
       // asserts the S2 guard surface, which 024 does not own and must not restate.
       await proveFormSessionUpgrade(eighthReader, catalogRuntime);
       console.log('023 form session foundation: populated upgrade guards: PASS');
-      command(['migrate', 'deploy'], upgradeEighth);
+      deployP05(upgradeEighth);
       {
         const history = await eighthReader.query('SELECT migration_name,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
         assert(history.rowCount === migrations.length
           && JSON.stringify(history.rows.map((entry) => entry.migration_name)) === JSON.stringify(migrations)
           && history.rows.every((entry) => entry.finished_at instanceof Date), '022+023+024 populated history mismatch');
       }
-      command(['migrate', 'deploy'], upgradeEighth);
-      command(['migrate', 'diff', '--from-migrations', '../../prisma/migrations', '--to-config-datasource', '--exit-code'], upgradeEighth, 0, shadow);
-      command(['migrate', 'diff', '--from-schema', '../../prisma/schema.prisma', '--to-config-datasource', '--exit-code'], upgradeEighth, 0);
+      deployP05(upgradeEighth);
+      command(['migrate', 'diff', '--from-migrations', twentyFourthHistory, '--to-config-datasource', '--exit-code'], upgradeEighth, 0, shadow);
+      command(['migrate', 'diff', '--from-schema', 'snapshots/p05-024-schema.prisma', '--to-config-datasource', '--exit-code'], upgradeEighth, 0);
       // P05-03/P05-04 (024): its own cap on the now fully populated chain — inert
       // S3 start, exact column ACL, history triggers, closed CHECKs and runtime
       // denials. Only 024 validators run after the full deploy.
@@ -280,7 +287,7 @@ try {
   const twelfthRuntime = connection('fixlevelup_runtime', passwords.fixlevelup_runtime, upgradeTwelfth);
   await twelfthRuntime.connect();
   try { await proveGeoAccessGrants(twelfthRuntime); } finally { await twelfthRuntime.end(); }
-  command(['migrate', 'deploy'], fresh);
+  deployP05(fresh);
   command(['migrate', 'deploy'], upgrade, 0, undefined, firstHistory);
   const upgraded = connection('fixlevelup_runtime', passwords.fixlevelup_runtime, upgrade);
   await upgraded.connect();
@@ -288,7 +295,7 @@ try {
   try {
     await upgraded.query('INSERT INTO foundation.outbox_events(id,event_id,event_type) VALUES($1,$2,$3)', [upgradeId, randomUUID(), 'TECHNICAL_UPGRADE']);
   } finally { await upgraded.end(); }
-  command(['migrate', 'deploy'], upgrade);
+  deployP05(upgrade);
   const reader = connection('fixlevelup_migrator', passwords.fixlevelup_migrator, upgrade);
   await reader.connect();
   try {
@@ -298,7 +305,7 @@ try {
       && event.lease_owner === null && event.lease_generation === '0' && event.lease_expires_at === null
       && event.next_attempt_at instanceof Date && event.last_error_code === null, 'First-to-latest upgrade lost data/defaults');
     const before = await reader.query('SELECT migration_name,checksum,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
-    command(['migrate', 'deploy'], upgrade);
+    deployP05(upgrade);
     const after = await reader.query('SELECT migration_name,checksum,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
     assert(JSON.stringify(before.rows) === JSON.stringify(after.rows) && after.rowCount === migrations.length
       && JSON.stringify(after.rows.map((entry) => entry.migration_name)) === JSON.stringify(migrations), 'Replay changed migration history');
@@ -319,7 +326,7 @@ try {
     }
     beforeRows = (await secondWriter.query('SELECT id,event_id,event_type,created_at,status,attempt_count,payload FROM foundation.outbox_events ORDER BY id')).rows;
   } finally { await secondWriter.end(); }
-  command(['migrate', 'deploy'], upgradeSecond);
+  deployP05(upgradeSecond);
   const secondReader = connection('fixlevelup_migrator', passwords.fixlevelup_migrator, upgradeSecond);
   await secondReader.connect();
   try {
@@ -344,7 +351,7 @@ try {
     thirdAuditBefore = (await thirdWriter.query('SELECT * FROM foundation.audit_logs ORDER BY id')).rows;
     thirdOutboxBefore = (await thirdWriter.query('SELECT * FROM foundation.outbox_events ORDER BY id')).rows;
   } finally { await thirdWriter.end(); }
-  command(['migrate', 'deploy'], upgradeThird);
+  deployP05(upgradeThird);
   const thirdReader = connection('fixlevelup_migrator', passwords.fixlevelup_migrator, upgradeThird);
   await thirdReader.connect();
   try {
@@ -354,11 +361,11 @@ try {
     const beforeReplay = await thirdReader.query('SELECT migration_name,checksum,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
     assert(beforeReplay.rowCount === migrations.length && JSON.stringify(beforeReplay.rows.map((entry) => entry.migration_name)) === JSON.stringify(migrations)
       && beforeReplay.rows.every((entry) => entry.finished_at !== null), 'Third-to-latest history mismatch');
-    command(['migrate', 'deploy'], upgradeThird);
+    deployP05(upgradeThird);
     const afterReplay = await thirdReader.query('SELECT migration_name,checksum,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
     assert(JSON.stringify(afterReplay.rows) === JSON.stringify(beforeReplay.rows), 'Third-to-latest replay changed history');
-    command(['migrate', 'diff', '--from-migrations', '../../prisma/migrations', '--to-config-datasource', '--exit-code'], upgradeThird, 0, shadow);
-    command(['migrate', 'diff', '--from-schema', '../../prisma/schema.prisma', '--to-config-datasource', '--exit-code'], upgradeThird);
+    command(['migrate', 'diff', '--from-migrations', twentyFourthHistory, '--to-config-datasource', '--exit-code'], upgradeThird, 0, shadow);
+    command(['migrate', 'diff', '--from-schema', 'snapshots/p05-024-schema.prisma', '--to-config-datasource', '--exit-code'], upgradeThird);
   } finally { await thirdReader.end(); }
   // Preserve synthetic staff, credentials, marker, audit and outbox across web auth migration.
   command(['migrate', 'deploy'], upgradeFourth, 0, undefined, fourthHistory);
@@ -375,7 +382,7 @@ try {
     const oldAudit = await fourthReader.query('SELECT * FROM foundation.audit_logs WHERE id=$1', [eventId]);
     const before = [];
     for (const table of tables) { before.push((await fourthReader.query(`SELECT * FROM foundation.${table} ORDER BY 1`)).rows); }
-    command(['migrate', 'deploy'], upgradeFourth);
+    deployP05(upgradeFourth);
     for (const [index, table] of tables.entries()) {
       const after = (await fourthReader.query(`SELECT * FROM foundation.${table} ORDER BY 1`)).rows;
       assert(JSON.stringify(after) === JSON.stringify(before[index]), `Fourth-to-latest upgrade changed ${table} data`);
@@ -388,11 +395,11 @@ try {
     const history = await fourthReader.query('SELECT migration_name,checksum,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
     assert(history.rowCount === migrations.length && JSON.stringify(history.rows.map((entry) => entry.migration_name)) === JSON.stringify(migrations)
       && history.rows.every((entry) => entry.finished_at !== null), 'Fourth-to-latest history mismatch');
-    command(['migrate', 'deploy'], upgradeFourth);
+    deployP05(upgradeFourth);
     const replay = await fourthReader.query('SELECT migration_name,checksum,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
     assert(JSON.stringify(replay.rows) === JSON.stringify(history.rows), 'Fourth-to-latest replay changed history');
-    command(['migrate', 'diff', '--from-migrations', '../../prisma/migrations', '--to-config-datasource', '--exit-code'], upgradeFourth, 0, shadow);
-    command(['migrate', 'diff', '--from-schema', '../../prisma/schema.prisma', '--to-config-datasource', '--exit-code'], upgradeFourth);
+    command(['migrate', 'diff', '--from-migrations', twentyFourthHistory, '--to-config-datasource', '--exit-code'], upgradeFourth, 0, shadow);
+    command(['migrate', 'diff', '--from-schema', 'snapshots/p05-024-schema.prisma', '--to-config-datasource', '--exit-code'], upgradeFourth);
   } finally { await fourthReader.end(); }
   // Preserve synthetic staff, credentials, web sessions and user permissions across the authorization migration.
   command(['migrate', 'deploy'], upgradeFifth, 0, undefined, fifthHistory);
@@ -412,7 +419,7 @@ try {
     const earlyWebSession = await fifthReader.query('SELECT id, staff_id, token_hash, auth_version, idle_expires_at, absolute_expires_at, revoked_at FROM foundation.web_sessions ORDER BY 1');
     const earlyBefore = [];
     for (const table of existingTablesStableEarly) { earlyBefore.push((await fifthReader.query(`SELECT * FROM foundation.${table} ORDER BY 1`)).rows); }
-    command(['migrate', 'deploy'], upgradeFifth);
+    deployP05(upgradeFifth);
     const earlyWebSessionAfter = await fifthReader.query('SELECT id, staff_id, token_hash, auth_version, idle_expires_at, absolute_expires_at, revoked_at FROM foundation.web_sessions ORDER BY 1');
     assert(JSON.stringify(earlyWebSessionAfter.rows) === JSON.stringify(earlyWebSession.rows), 'Fifth-to-latest upgrade changed web_sessions data');
     for (const [index, table] of existingTablesStableEarly.entries()) {
@@ -427,7 +434,7 @@ try {
     assert(fullHistoryRows.rowCount === migrations.length
       && JSON.stringify(fullHistoryRows.rows.map((entry) => entry.migration_name)) === JSON.stringify(migrations)
       && fullHistoryRows.rows.every((entry) => entry.finished_at !== null), 'Sixth history mismatch');
-    command(['migrate', 'deploy'], upgradeFifth);
+    deployP05(upgradeFifth);
     const fullHistoryReplay = await fifthReader.query('SELECT migration_name,checksum,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
     assert(JSON.stringify(fullHistoryReplay.rows) === JSON.stringify(fullHistoryRows.rows), 'Sixth-to-latest replay changed history');
     const replayWebSession = await fifthReader.query('SELECT id, staff_id, token_hash, auth_version, idle_expires_at, absolute_expires_at, revoked_at FROM foundation.web_sessions ORDER BY 1');
@@ -435,7 +442,7 @@ try {
     const fifthTables = ['staff', 'staff_web_credentials', 'user_permissions'];
     const fifthBefore = [];
     for (const table of fifthTables) { fifthBefore.push((await fifthReader.query(`SELECT * FROM foundation.${table} ORDER BY 1`)).rows); }
-    command(['migrate', 'deploy'], upgradeFifth);
+    deployP05(upgradeFifth);
     const eighthReplay = await fifthReader.query('SELECT migration_name,checksum,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
     assert(JSON.stringify(eighthReplay.rows) === JSON.stringify(fullHistoryRows.rows), 'Fifth-to-latest replay changed history');
     const fifthWebSessionAfterReplay = await fifthReader.query('SELECT id, staff_id, token_hash, auth_version, idle_expires_at, absolute_expires_at, revoked_at FROM foundation.web_sessions ORDER BY 1');
@@ -448,12 +455,12 @@ try {
       const after = (await fifthReader.query(`SELECT * FROM foundation.${table} ORDER BY 1`)).rows;
       assert(JSON.stringify(after) === JSON.stringify(fifthBefore[index]), `Fifth-to-latest replay changed ${table} data`);
     }
-    command(['migrate', 'diff', '--from-migrations', '../../prisma/migrations', '--to-config-datasource', '--exit-code'], upgradeFifth, 0, shadow);
-    command(['migrate', 'diff', '--from-schema', '../../prisma/schema.prisma', '--to-config-datasource', '--exit-code'], upgradeFifth);
+    command(['migrate', 'diff', '--from-migrations', twentyFourthHistory, '--to-config-datasource', '--exit-code'], upgradeFifth, 0, shadow);
+    command(['migrate', 'diff', '--from-schema', 'snapshots/p05-024-schema.prisma', '--to-config-datasource', '--exit-code'], upgradeFifth);
   } finally { await fifthReader.end(); }
   console.log(`Fresh/first-to-latest/second-to-latest/third-to-latest/fourth-to-latest/fifth-to-latest/eighth-to-latest/data preservation/replay (${migrations.length} migrations): PASS`);
-  command(['migrate', 'diff', '--from-migrations', '../../prisma/migrations', '--to-config-datasource', '--exit-code'], fresh, 0, shadow);
-  command(['migrate', 'diff', '--from-schema', '../../prisma/schema.prisma', '--to-config-datasource', '--exit-code'], fresh);
+  command(['migrate', 'diff', '--from-migrations', twentyFourthHistory, '--to-config-datasource', '--exit-code'], fresh, 0, shadow);
+  command(['migrate', 'diff', '--from-schema', 'snapshots/p05-024-schema.prisma', '--to-config-datasource', '--exit-code'], fresh);
   const runtimeStaffId = randomUUID();
   let reservationFixtures;
   const migration = connection('fixlevelup_migrator', passwords.fixlevelup_migrator, fresh);
@@ -462,7 +469,7 @@ try {
     const freshBefore = await migration.query('SELECT migration_name,checksum,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
     assert(freshBefore.rowCount === migrations.length && JSON.stringify(freshBefore.rows.map((entry) => entry.migration_name)) === JSON.stringify(migrations)
       && freshBefore.rows.every((entry) => entry.finished_at !== null), 'Fresh migration history mismatch');
-    command(['migrate', 'deploy'], fresh);
+    deployP05(fresh);
     const freshAfter = await migration.query('SELECT migration_name,checksum,finished_at FROM foundation._prisma_migrations ORDER BY migration_name');
     assert(JSON.stringify(freshAfter.rows) === JSON.stringify(freshBefore.rows), 'Fresh replay changed migration history');
     await migration.query('BEGIN');
@@ -481,9 +488,9 @@ try {
     const dueIndex = await migration.query("SELECT pg_get_indexdef(indexrelid) AS definition,indisvalid FROM pg_index WHERE indexrelid='foundation.outbox_events_due_idx'::regclass");
     assert(dueIndex.rows[0]?.indisvalid && dueIndex.rows[0].definition === 'CREATE INDEX outbox_events_due_idx ON foundation.outbox_events USING btree (status, next_attempt_at, created_at, id)', 'Due index mismatch');
     await migration.query('ALTER TABLE foundation.audit_logs ADD COLUMN p017a_drift_probe integer');
-    command(['migrate', 'diff', '--from-schema', '../../prisma/schema.prisma', '--to-config-datasource', '--exit-code'], fresh, 2);
+    command(['migrate', 'diff', '--from-schema', 'snapshots/p05-024-schema.prisma', '--to-config-datasource', '--exit-code'], fresh, 2);
     await migration.query('ALTER TABLE foundation.audit_logs DROP COLUMN p017a_drift_probe');
-    command(['migrate', 'diff', '--from-schema', '../../prisma/schema.prisma', '--to-config-datasource', '--exit-code'], fresh);
+    command(['migrate', 'diff', '--from-schema', 'snapshots/p05-024-schema.prisma', '--to-config-datasource', '--exit-code'], fresh);
     await proveRbacCutover(migration, ['geography.read','geography.manage','geography.publish','staff.geography.read','staff.geography.manage',
       ...settingsManagementCodes, ...catalogManagementCodes, ...requestEffectsCodes]);
     await proveRbacInvariants(migration);

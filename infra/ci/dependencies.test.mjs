@@ -168,11 +168,33 @@ test('fails audit at every severity including info even without advisory details
   }
 });
 
-test('audit parser rejects errors/missing fields and never projects raw advisory payload', () => {
+test('audit parser exposes only allow-listed advisory identity and versions, never raw payload', () => {
   const audit = cleanAudit();
-  audit.advisories = { 123: { paths: ['C:/Users/Secret'], title: 'token=secret' } };
-  assert.equal(normalizeAudit(audit, 1).clean, false);
-  assert.doesNotMatch(JSON.stringify(normalizeAudit(audit, 1)), /Secret|token/);
+  audit.advisories = {
+    123: {
+      id: 123,
+      module_name: '@example/vulnerable',
+      severity: 'critical',
+      url: 'https://github.com/advisories/GHSA-1234-abcd-efgh',
+      vulnerable_versions: '<1.2.3',
+      patched_versions: '>=1.2.3',
+      findings: [{ version: '1.2.2', paths: ['C:/Users/Secret'] }],
+      title: 'token=secret',
+    },
+  };
+  const normalized = normalizeAudit(audit, 1);
+  assert.equal(normalized.clean, false);
+  assert.deepEqual(normalized.advisories, [{
+    id: 'GHSA-1234-abcd-efgh',
+    package: '@example/vulnerable',
+    severity: 'critical',
+    vulnerableRange: '<1.2.3',
+    patchedRange: '>=1.2.3',
+    affectedVersions: ['1.2.2'],
+    fixAvailable: null,
+  }]);
+  assert.doesNotMatch(JSON.stringify(normalized), /Secret|token/);
+
   assert.throws(() => normalizeAudit({ error: 'registry unavailable' }, 1));
   assert.throws(() => normalizeAudit({ ...cleanAudit(), error: 'registry unavailable' }));
   assert.throws(() => normalizeAudit(cleanAudit(), 1));
