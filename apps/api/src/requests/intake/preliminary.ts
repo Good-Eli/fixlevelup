@@ -1454,17 +1454,15 @@ export async function issuePhoneLink(client: PoolClient, ports: PreliminaryPorts
  * and returns the ORIGINAL receipt — but only while the EXACT access of the original
  * chain is still in force (§4 п.7).
  *
- * EVERY unavailable context answers the same neutral `NOT_FOUND`, and it is decided
- * before the precondition and before any distinguishable identity verdict: an expired
- * or consumed invitation, a suspended connection, a disabled endpoint, a binding of
- * another identity, a number that is not the invited one, a proof that contradicts the
- * stored one or the caller's OWN stale proof must not be an oracle. A stale `If-Match`
- * therefore cannot confirm that the token once existed, and a foreign binding cannot be
- * told apart from a missing one. The ONE distinguishable answer kept on this path is
- * `CHANNEL_NOT_READY` for a connection row that EXISTS but contradicts the verified
- * provider/environment: that is a defect of this deployment, and an operator has to be
- * able to see it. It is decided before the invitation is even read, so it never depends
- * on the invitation, and a caller who does not hold the token never reaches it.
+ * EVERY unavailable or contradictory invitation context answers the same neutral
+ * `NOT_FOUND`, before the precondition and before any distinguishable identity verdict.
+ * This includes a suspended, unavailable or contradictory connection, a disabled
+ * endpoint, a foreign binding, a different number and stale or contradictory proof.
+ * `lockBindingConnection` and `requireBindingProof` deliberately fold their internal
+ * `CHANNEL_NOT_READY` / proof failures into `NOT_FOUND`; deployment diagnostics belong
+ * in operator-side logs, never in the response to the token holder. The invitation token
+ * itself is verified before consent/confirmation errors are returned, so a missing or
+ * foreign invitation cannot be distinguished by omitting those fields.
  *
  * The invitation deadline is judged TWICE, both times as the same neutral `NOT_FOUND`:
  * early, under the row lock of the invitation and BEFORE the precondition and the legal
@@ -1505,14 +1503,14 @@ export interface BindPhoneInput {
 export async function bindPhoneEndpoint(client: PoolClient, ports: PreliminaryPorts,
   input: BindPhoneInput): Promise<{ requestId: string; version: number; status: RequestStatus;
     eventId: string; publicNumber: string; replayed: boolean }> {
+  // The token is verified before any consent or invitation-state refusal: without it,
+  // both a foreign ID and a missing ID have exactly the same NOT_FOUND answer.
+  const probe = await invitationById(client, input.invitationId);
+  if (!probe || !invitationTokenMatches(ports.ring, probe, input.token)) { return deny('NOT_FOUND'); }
   if (!input.acceptedTerms) { return deny('LINK_CONFIRMATION_REQUIRED'); }
   const presentedVersion = input.consentDocumentVersionId?.toLowerCase();
   // Fail closed: an acceptance that does not name the text it accepted is not evidence.
   if (presentedVersion === undefined) { return deny('CONSENT_REQUIRED'); }
-  // The token is verified on an UNLOCKED read first: a foreign or missing token is one
-  // neutral answer, and no fence is taken for a caller who holds no invitation.
-  const probe = await invitationById(client, input.invitationId);
-  if (!probe || !invitationTokenMatches(ports.ring, probe, input.token)) { return deny('NOT_FOUND'); }
 
   // The global order of §5.1.2 / P07-02 §3.6: connection → number → endpoint, then the
   // identity decision (period/binding), and only after it the target request and its
