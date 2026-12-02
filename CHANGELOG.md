@@ -4,9 +4,9 @@
 
 - **Область:** ветка `p07/channel-identity-2026-12-01`; implementation candidate 03a/03b. Код изменён только в этой ветке; `main` не затронут.
 - **Исправления:** A3 `bindPhoneEndpoint` теперь проверяет одноразовый токен до выдачи различимых отказов по terms/consent; добавлены регрессии wrong-token × missing-consent. A1 `claimChannelLink` также проверяет token до deployment-environment diagnostics; добавлена регрессия для неверного и действующего токена.
-- **CI remediation:** старый run 46761603374 падал по внутреннему deadline тяжёлой P05 HTTPS phase (`lawful states 2/3`), а не в P07 DB/restore (243/243 passed в том историческом запуске). State matrix разделена с 3×6 на 6×3 свидетеля, роли — на четыре bounded-фазы. Проверяемый объём сохранён; pinned inventory поднят с 44/46/2 до 50/52/2.
-- **Коммиты remediation:** `a4a2f8e3` — последний code SHA на момент статического аудита; восемь коммитов после исходного candidate `d087ebc1`. Статус exact-SHA: GitHub Actions не создал run для `a4a2f8e`, commit statuses отсутствуют.
-- **Статус приёмки:** не PASS и не owner acceptance. P07-03a/03b остаются unchecked; P07 — 5/16 принятых срезов. Требуется полный exact-SHA Gate (migration/restore, 385 P07 DB, 50/52 HTTPS inventory, lint, typecheck, builds и browser proof); live-адаптеры и release R не включены.
+- **CI remediation:** старый run 46761603374 падал по внутреннему deadline тяжёлой P05 HTTPS phase (`lawful states 2/3`), а не в P07 DB/restore (243/243 passed в том историческом запуске). State matrix разделена с 3×6 на 6×3 свидетеля; роли — на четыре bounded-фазы и отдельную фазу четырёх F-origin форм. MANAGER/CUSTOM проверяются под собственными principals. Полный состав matrix сохранён; итоговый pinned inventory — 51/53/2.
+- **Коммиты remediation:** `e178ea27` — итоговый code/CI inventory SHA на момент статического аудита; 11 remediation commits после исходного candidate `d087ebc1`. Финальная перепроверка восстановила все 48 ролевых/F-origin ячеек. Статус exact-SHA: GitHub Actions не создал run для `e178ea2`, commit statuses отсутствуют.
+- **Статус приёмки:** не PASS и не owner acceptance. P07-03a/03b остаются unchecked; P07 — 5/16 принятых срезов. Требуется полный exact-SHA Gate (migration/restore, 385/385 P07 DB, 51/53 HTTPS inventory с двумя ожидаемыми skip, lint, typecheck, builds и browser proof); live-адаптеры и release R не включены.
 
 ## 02.12.2026 — P07-02 принят: продолжение истории, Б3.1 и смена номера
 
