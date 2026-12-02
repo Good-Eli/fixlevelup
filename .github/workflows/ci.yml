@@ -197,11 +197,21 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
+      max-parallel: 7
       matrix:
         include:
-          - suite: normative
-            pattern: 'F normative HTTPS matrix(?: inventory)?:'
-            expected: 6
+          - suite: normative-state-a
+            pattern: 'F normative HTTPS matrix: lawful states (?:1|2)/6'
+            expected: 2
+          - suite: normative-state-b
+            pattern: 'F normative HTTPS matrix: lawful states (?:3|4)/6'
+            expected: 2
+          - suite: normative-state-c
+            pattern: 'F normative HTTPS matrix: lawful states (?:5|6)/6'
+            expected: 2
+          - suite: normative-staff
+            pattern: 'F normative HTTPS matrix inventory:|F normative HTTPS matrix: (?:SYSTEM ADMIN GLOBAL role|SYSTEM ADMIN CITY role|SYSTEM MANAGER CITY role|CUSTOM CITY role|original F creation forms|scope, proof and unmapped-route denials)'
+            expected: 7
           - suite: city-admin
             pattern: 'CITY-RBAC × state × command: SYSTEM ADMIN CITY states '
             expected: 3
@@ -235,10 +245,10 @@ jobs:
       - name: Start the dedicated private PostgreSQL 18.7 P05 lab
         run: node infra/p05-lab/lab.mjs up --image=s3
       - name: Measure exact P05 S3 catalog pins on fresh PostgreSQL 18.7
-        if: matrix.suite == 'normative'
+        if: matrix.suite == 'normative-staff'
         run: node infra/p05-lab/lab.mjs s3measure
       - name: Run real F-01 DML and PHONE completeness guard
-        if: matrix.suite == 'normative'
+        if: matrix.suite == 'normative-staff'
         run: |
           set -euo pipefail
           node infra/p05-lab/lab.mjs s3test -- --maxWorkers 1 --testNamePattern 'P05 S3 database boundary for request capability grants|024 PHONE completeness guard' apps/api/tests/p05-bridge-profiles.test.ts apps/api/tests/p05-restore-drain.test.ts
