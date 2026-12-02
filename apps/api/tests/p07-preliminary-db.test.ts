@@ -894,15 +894,20 @@ p07DatabaseIntegration('P07-03b self-call code and phone request', () => {
     if (!request) { throw new Error('Missing request'); }
     const etag = requestRepresentation('C', request, true).etag;
     const subject = `tg-${randomBytes(6).toString('hex')}`;
-    const bind = async (input: { token?: string; accepted?: boolean }) =>
+    const bind = async (input: { token?: string; accepted?: boolean; omitVersion?: boolean }) =>
       await refusalOf(async () => await fixture.asRuntime((client) =>
         bindPhoneEndpoint(client, h.ports(), { invitationId: issued.invitationId,
           token: input.token ?? issued.token, channel: channelContext(tg.id, subject),
           proof: channelProof({ connectionId: tg.id, subject, number: issued.number }),
           key: randomUUID(), acceptedTerms: input.accepted ?? true,
           consentEvidenceRef: randomUUID(),
-          consentDocumentVersionId: fixture.consentDocumentVersionId, ifMatch: etag })));
+          ...(input.omitVersion ? {} : { consentDocumentVersionId: fixture.consentDocumentVersionId }),
+          ifMatch: etag })));
     expect(await bind({ token: `${issued.token}x` })).toBe('NOT_FOUND');
+    // A foreign invitation stays indistinguishable even when consent/confirmation is
+    // absent. Only a holder of the real token may receive these specific refusals.
+    expect(await bind({ token: `${issued.token}x`, accepted: false })).toBe('NOT_FOUND');
+    expect(await bind({ token: `${issued.token}x`, omitVersion: true })).toBe('NOT_FOUND');
     expect(await bind({ accepted: false })).toBe('LINK_CONFIRMATION_REQUIRED');
     // A proof of ANOTHER number is the same neutral answer as a missing invitation: the
     // platform must not learn which of the two facts failed (§4 п.7).
