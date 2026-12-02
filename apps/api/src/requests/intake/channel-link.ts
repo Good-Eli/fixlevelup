@@ -819,19 +819,15 @@ export async function claimChannelLink(client: PoolClient, ports: ChannelLinkPor
   // The token and the provider/connection are checked on an UNLOCKED read first, so
   // the number and endpoint fences are taken before the link row — the same order
   // Confirm uses. Only after those waits is the link locked and re-read.
-  // §2.2/§4.5: the TRUSTED context of the caller must name the platform environment this
-  // composition was provisioned for, BEFORE anything is written. `lockClaimConnection`
-  // only proves the context matches the stored connection row; without this check a
-  // caller could present a context whose environment agrees with a row but not with the
-  // configured namespace, and the candidate would then be fixed with a number digested
-  // under the wrong environment — a candidate Confirm could never honour.
-  if (input.channel.environment !== ports.channelEnvironment) { return deny('CHANNEL_NOT_READY'); }
   const probe = await linkById(client, input.linkId);
-  if (!probe) { return deny('NOT_FOUND'); }
-  if (!tokenMatches(ports.ring, probe, input.token)) { return deny('NOT_FOUND'); }
+  if (!probe || !tokenMatches(ports.ring, probe, input.token)) { return deny('NOT_FOUND'); }
   if (probe.provider !== input.channel.provider || probe.connection_id !== input.channel.connectionId) {
     return deny('NOT_FOUND');
   }
+  // The trusted context must name the configured channel namespace. Do this only
+  // after token verification: an unknown/foreign link never reveals deployment
+  // configuration, while a valid token with a mismatched namespace still fails closed.
+  if (input.channel.environment !== ports.channelEnvironment) { return deny('CHANNEL_NOT_READY'); }
   if (!input.acceptedTerms) { return deny('LINK_CONFIRMATION_REQUIRED'); }
   const number = requireProof(ports.ring, input.channel, input.proof);
   // §2.2 and the global order of §5.1.2: the CONNECTION is fenced and proven ACTIVE
