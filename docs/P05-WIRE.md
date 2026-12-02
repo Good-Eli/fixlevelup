@@ -10,7 +10,7 @@ runtime review, acceptance or deployment claim.
 
 ## P07-03
 
-The [P07-03 contract](P07-03-CONTRACT.md) defines application ports in composition T. P05 keeps the existing routes, DTOs, waiting codes and ETag grammar. Web linking uses the original F proof and P05 request ETag, then returns a safe command receipt. Preliminary call intake has its own lifecycle. Conversion reuses staff intake authority and evidence inside one transaction. See the [future binding transport](API.md#112-binding-provider-claim-и-подтверждение-исходной-f).
+The [P07-03 contract](P07-03-CONTRACT.md) defines application ports in composition T. P05 keeps the existing routes, DTOs, waiting codes and ETag grammar. Web linking uses the original F proof and P05 request ETag, then returns a safe command receipt. Preliminary call intake has its own lifecycle: a single city queue under `requests.preliminary.read`, which is effective automatically for managers within their assigned cities and needs no `requests.read`, while waiting-link requests never enter it. The list is a minimal projection; full draft data is revealed only by matching an active code. Conversion reuses staff intake authority and evidence inside one transaction and additionally requires `requests.create`. Phone intake binding is a separate `C` command, `BindPhoneRequestEndpoint`, not the late `BindAdditionalRequestEndpoint`. See the [future binding transport](API.md#112-binding-provider-claim-и-подтверждение-исходной-f).
 
 ## Boundaries
 
