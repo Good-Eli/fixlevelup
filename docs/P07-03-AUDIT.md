@@ -1,5 +1,26 @@
 # P07-03 — аудит готовности к написанию кода
 
+## Седьмой проход · CI cancellation, stale matrix checker и safe sharding · 02.12.2026
+
+**Срез:** CI implementation bf73fc2815260b389ff41d581f363a0201714003; прикладные A1/A3 token-order remediation остаются на a4a2f8e3. Ветка всё ещё требует exact-SHA Gate.
+
+**Разбор run 46935453619 (HEAD e7b41b8).** Весь workflow завершился cancelled; все основные jobs имели результат cancelled. Задание P05 acceptance прочитало MATRIX_RESULT=cancelled и упало на защитном test ... = success. Freeze получил cancelled для обязательных dependencies и отказался создавать manifest; upload закономерно не нашёл файлов. Это не assertion failure. Run длился примерно 10 мин 56 с от старта до завершения. GitHub API не сообщил инициатора отмены. В workflow cancel-in-progress: false, поэтому автоматическое вытеснение выполняющимся запуском по concurrency-group не подтверждено.
+
+**Новая находка CI-02.** После изменения нормативной матрицы p05-matrix-results.mjs и его unit fixture остались на старом контракте: три состояния, одна общая роль-фаза, полный inventory 42. Новый тестовый файл содержит шесть witness-фаз, четыре role-фазы, отдельные F-origin формы и inventory-проверку; всего 53 теста. Старый checker гарантированно отказал бы новому shard даже при успешных assertions. Исправлено: inventory 53 и точные наборы заголовков для трёх state-shard и одного staff-shard; unit fixture синхронизирован.
+
+**Основание для распараллеливания.** Исторический успешный run [46692797016](https://github.com/Good-Eli/fixlevelup/actions/runs/46692797016), commit b9a422c6, выполнил шесть normative HTTPS-сценариев за **634,50 с** (42/42 inventory, 6 PASS, 36 filtered). Это доказывает, что нормативная HTTPS-проверка — реальный bottleneck.
+
+**Изменение топологии CI.** Один нормативный job заменён четырьмя независимыми shard:
+- normative-state-a/b/c: по две state-фазы, три свидетеля в каждой;
+- normative-staff: inventory, четыре роли, четыре F-origin формы, denials и F-01;
+- три прежних CITY-RBAC shard сохранены. Итого 7 matrix jobs, max-parallel: 7;
+- каждый shard создаёт собственную PostgreSQL lab. F-01 и catalog measurement выполняются только в normative-staff, без повторного запуска в каждом shard;
+- внутри одного lab оставлен --maxWorkers 1: shared Vitest hooks/DB fixtures не распараллеливаются, чтобы не создать гонки очистки и общих таблиц.
+
+**Статический пересчёт:** 21 phase в test driver; нормативная часть покрыта 6 + 4 + 1 + 1 + inventory = 13 тестами; CITY-RBAC — 9 тестами / 432 oracle cells; полная матрица HTTPS содержит 53 теста, из которых на отдельный shard выбираются только закреплённые titles. Ожидаемые пороги workflow — 385/385 P07 DB и 51 passed / 53 total / 2 intentionally skipped для полного HTTPS suite. Это pins, а не фактические результаты нового запуска.
+
+**Статус:** точные заголовки скрипта, regex-фильтры workflow, количество shard и inventory unit fixture сверены статически. Exact-SHA Actions run для bf73fc пока отсутствует; новые shards, checker и P07 код динамически не прошли. P07-03a/03b не приняты. Предыдущий run 469354 отменён, не завершился тестовым FAIL.
+
 ## Шестой проход · перепроверка полноты HTTPS-матрицы · 02.12.2026
 
 **Срез кода и CI inventory:** `e178ea277df25b86673202efe23a45f6c741af0f`; ветка на этом снимке опережает `main` на 52 коммита, отставания нет.
