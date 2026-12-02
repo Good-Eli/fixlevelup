@@ -32,7 +32,7 @@ interface Ports {
    * otherwise truncate the walk. Witnesses and role shapes are independently
    * partitioned so one slow group cannot consume a whole case deadline. */
   phase: 'witnesses-0' | 'witnesses-1' | 'witnesses-2' | 'witnesses-3' | 'witnesses-4' | 'witnesses-5'
-    | 'roles-admin-global' | 'roles-admin-city' | 'roles-manager-city' | 'roles-custom-city' | 'denials'
+    | 'roles-admin-global' | 'roles-admin-city' | 'roles-manager-city' | 'roles-custom-city' | 'forms-f' | 'denials'
     | 'city-admin-0' | 'city-admin-1' | 'city-admin-2' | 'city-manager-0' | 'city-manager-1' | 'city-manager-2' | 'city-custom-0' | 'city-custom-1' | 'city-custom-2';
   contact: { readonly name:string; readonly phone:string }; address: { readonly street:string; readonly building:string };
   send: (method:'GET'|'POST', path:string, body?:unknown, headers?:Record<string,string>) => Promise<Reply>;
@@ -391,8 +391,8 @@ export async function proveHttpMatrix(p:Ports): Promise<number> {
     const roleMatrix = {
       'roles-admin-global': { scope: 'ADMIN GLOBAL', actor: actors.global, builder: actors.global, adminScope: 'GLOBAL' },
       'roles-admin-city': { scope: 'ADMIN CITY', actor: actors.cityAdmin, builder: actors.cityAdmin, adminScope: 'CITY' },
-      'roles-manager-city': { scope: 'MANAGER CITY', actor: actors.manager, builder: actors.global, adminScope: 'GLOBAL' },
-      'roles-custom-city': { scope: 'CUSTOM CITY', actor: actors.custom, builder: actors.global, adminScope: 'GLOBAL' },
+      'roles-manager-city': { scope: 'MANAGER CITY', actor: actors.manager, builder: actors.manager, adminScope: 'GLOBAL' },
+      'roles-custom-city': { scope: 'CUSTOM CITY', actor: actors.custom, builder: actors.custom, adminScope: 'GLOBAL' },
     } as const;
     const role = roleMatrix[p.phase as keyof typeof roleMatrix];
     if (role !== undefined) {
@@ -419,8 +419,16 @@ export async function proveHttpMatrix(p:Ports): Promise<number> {
           await applyMutation(target,initial,cmd,role.actor,(await view(target,role.actor,label)).etag,decision,label);
         }
       }
-      observed=role.scope === 'ADMIN GLOBAL' ? 9 : 13;
+      observed=role.scope === 'ADMIN GLOBAL' ? 5 : 13;
       p.progress('staff-role-group-complete',observed);
+      return observed;
+    }
+
+    if (p.phase==='forms-f') {
+      // Preserve the four F-origin creation cells from the original unsplit role walk.
+      for (const recipe of ['callback','TG','VK','MAX'] as const) { await create(recipe,'F'); }
+      observed=4;
+      p.progress('create-forms-complete',observed);
       return observed;
     }
 
