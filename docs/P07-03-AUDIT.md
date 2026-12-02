@@ -1,5 +1,31 @@
 # P07-03 — аудит готовности к написанию кода
 
+## Пятый проход · аудит implementation candidate · 02.12.2026
+
+**Срез кода:** `a4a2f8e3f4308904f1498cb1d6c53b9d0c0c174a` (ветка `p07/channel-identity-2026-12-01`). Исходный implementation candidate 03a/03b — `d087ebc1bdd9cc75bd38d777187500b4e2aa7a53`. Ветка опережает `main` на 44 коммита, отставания нет. `main` не изменялся.
+
+**Вердикт: исправления внесены; P07-03 НЕ ПРИНЯТ.** Это статический аудит реализации и разбор старого CI failure. На срезе `a4a2f8e` нет нового GitHub Actions run и нет commit statuses; dynamic PASS не заявляется. Исторический четвёртый проход ниже относится только к принятию документов, не к коду.
+
+### Находки и исправления
+
+| ID | Находка | Исправление |
+|---|---|---|
+| **CI-01** | Старый run [46761603374](https://github.com/Good-Eli/fixlevelup/actions/runs/46761603374), job `143051358924`, commit `4fca2d7`: P05 HTTPS suite — 43 теста, 40 passed / 1 failed / 2 skipped. Упал `F normative HTTPS matrix: lawful states 2/3` с `P05 HTTPS matrix work deadline reached`. Фаза из 6 свидетелей потратила около 275,8 с при внутреннем пороге 275 с; тест завершился примерно на 0,8 с позже защитного deadline. В том же job P07 DB/restore прошёл отдельно: 26 файлов, 243/243 теста. | Матрица разделена на 6 фаз по 3 свидетеля вместо 3 фаз по 6; четыре ролевых группы теперь отдельные bounded-фазы. Состав и сумма проверяемых ячеек сохранены. CI inventory обновлён с 44/46/2 до 50/52/2 (passed/total/skipped). Это исправляет перегруженную фазу, а не ослабляет assertions или увеличивает deadline. |
+| **A3-01** | `bindPhoneEndpoint` возвращал `LINK_CONFIRMATION_REQUIRED` / `CONSENT_REQUIRED` до проверки invitation token. Неверный токен позволял отличить отсутствие согласия от отсутствующей/чужой ссылки. | Перенесена проверка ID + token перед отказами по consent/terms. В DB-регрессии добавлены случаи неверного токена одновременно с отсутствием terms acceptance и версии согласия; оба обязаны вернуть `NOT_FOUND`. Валидный токен без terms по-прежнему получает `LINK_CONFIRMATION_REQUIRED`. |
+| **A1-01** | В экспортируемом `claimChannelLink` проверка configured channel environment стояла до HMAC token, вопреки token-first инварианту контракта и комментарию функции. Сервис дополнительно проверял токен в отдельной quota-транзакции, поэтому это не было причиной старого CI failure, но внутренняя операция не соблюдала собственную границу. | Environment-проверка перенесена после проверки ссылки, токена и provider/connection. Регрессия доказывает: неверный токен при несовпадающем environment даёт `NOT_FOUND`; валидный токен с таким environment — `CHANNEL_NOT_READY`. |
+
+### Объём статической проверки
+
+Проверены A1 Issue/Read/Claim/Confirm, A1.2 Create/List/Match/Cancel/Redeem, A3 CreatePhoneIntake/ConfirmPhoneCallback/IssuePhoneLink/BindPhoneRequestEndpoint/CancelPhoneLink; composition/service authorization, городские и capability-проверки; миграции 034/035 и DB-тесты; P05 matrix proof, её test driver и CI result pin. Дополнительно сверены одноразовые токены, durable quota boundaries, idempotency/replay, ETag/revision checks, encrypted candidate/draft snapshots, consent/evidence chain, workflow actor/effect guards, city scope, rollback/restore test coverage.
+
+### Что ещё не доказано
+
+- На новом code SHA `a4a2f8e` GitHub Actions не создал run; `fetch_commit_workflow_runs` и commit-status list пусты. Workflow объявляет `push` для всех веток, но фактической проверки этого SHA нет.
+- Не выполнены на этом SHA PostgreSQL migration/restore, P07 DB suites (пин 385), HTTPS matrix (50 passed / 52 total / 2 skipped), lint, typecheck, builds и browser proof. Существующий старый run не заменяет exact-SHA Gate.
+- 03a/03b остаются unchecked в [P07-PLAN](P07-PLAN.md); P07 остаётся 5/16 принятых срезов. Нет owner acceptance, подключения реальных Telegram/VK/MAX адаптеров, live-доказательств, миграции рабочей БД или перехода в release composition R.
+
+**Итог:** три подтверждённые находки исправлены в указанной ветке. До запуска полного Gate на конечном SHA и отдельной приёмки владельцем нельзя объявлять P07-03 или его 03a/03b завершёнными.
+
 ## Четвёртый проход · 02.12.2026 · независимый аудит gpt-6.2-sol
 
 **Итог: PASS. Документация P07-03 принята владельцем 02.12.2026.**
