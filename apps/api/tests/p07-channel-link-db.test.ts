@@ -963,12 +963,13 @@ p07DatabaseIntegration('P07-03a web channel link', () => {
     const attempt = await fixture.asRuntime((client) => spendClaimAttempt(client, ports(fixture),
       { linkId: link.linkId, token: link.token }));
     expect(attempt.admitted).toBe(true);
+    const acceptedVersion = await acceptedConsentVersion(fixture);
     const wrongToken = await fixture.asRuntime((client) => refusalOf(() => claimChannelLink(client,
       ports(fixture, { channelEnvironment: 'LIVE' }), {
         linkId: link.linkId, token: mintOther(), channel: context(tg.id, subject),
         proof: proofFor({ connectionId: tg.id, subject, number: raw }), key: randomUUID(),
         acceptedTerms: true, consentEvidenceRef: randomUUID(),
-        consentDocumentVersionId: acceptedConsentVersion(fixture), attempt,
+        consentDocumentVersionId: acceptedVersion, attempt,
       })));
     expect(wrongToken).toBe('NOT_FOUND');
     expect(await claimRefusal(link.linkId, link.token, raw, { subject,
