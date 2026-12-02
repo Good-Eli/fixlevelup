@@ -141,8 +141,9 @@ export async function writeAppliance(client: PoolClient, cfg: Snapshots, request
 }
 
 export async function writePreference(client: PoolClient, requestId: string, id: string, version: number, mode: DispatchBranch,
-  timezone: string, urgency?: P05Urgency, visit?: P05PreferredVisit): Promise<void> {
-  const windows = visit === undefined ? [] : [{ from: visit.from, to: visit.to, timezone }];
+  timezone: string, urgency?: P05Urgency, visit?: P05PreferredVisit,
+  inheritedWindows: readonly P05PreferredVisit[] = []): Promise<void> {
+  const windows = (visit === undefined ? inheritedWindows : [visit]).map(({ from, to }) => ({ from, to, timezone }));
   await client.query(`INSERT INTO foundation.request_preference_revisions(id,request_id,revision,urgency,preferred_windows,contact_mode)
     VALUES ($1,$2,$3,$4,$5::jsonb,$6)`, [id,requestId,version,urgency ?? null,JSON.stringify(windows),mode]);
 }

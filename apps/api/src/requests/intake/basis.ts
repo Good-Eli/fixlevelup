@@ -45,6 +45,24 @@ export async function lockConsent(client: PoolClient, prior?: ConsentBinding, mo
   return row?.id;
 }
 
+/**
+ * The legal fence of the live consent document, and the version it publishes.
+ *
+ * A path that must prove WHICH text the customer accepted takes this fence BEFORE it
+ * compares the presented version and before it writes the consent act. Comparing
+ * outside the lock would let a concurrent publication turn acceptance of an older text
+ * into acceptance of the newer one, which is exactly what D74 forbids.
+ */
+export async function lockLiveConsentDocument(client: PoolClient): Promise<{
+  readonly documentId: string; readonly documentVersionId: string;
+}> {
+  const { rows: [document] } = await client.query<{ id: string; current_version_id: string | null }>(
+    `SELECT id,current_version_id FROM foundation.legal_documents
+     WHERE purpose='REQUEST_PROCESSING' AND kind='CONSENT_FORM' FOR UPDATE`);
+  if (!document?.current_version_id) { return deny('CONSENT_REQUIRED'); }
+  return { documentId: document.id, documentVersionId: document.current_version_id };
+}
+
 export async function readConsent(client: PoolClient, target: { sessionId: string; documentId: string;
   evidenceId: string; documentVersionId: string }): Promise<(ConsentBinding & { current: boolean; granted: boolean }) | undefined> {
   return (await client.query<ConsentBinding & { current: boolean; granted: boolean }>(`SELECT c.id,c.document_id,c.document_version_id,
@@ -150,6 +168,23 @@ export interface Basis {
   readonly historicalLive: () => Promise<boolean>;
   readonly expiresAtMs: number | null;
   readonly manualEvidence?: StaffEvidence;
+  /**
+   * The CLIENT access a phone-request binding opened, reported beside the basis.
+   *
+   * `BindPhoneRequestEndpoint` writes an origin that names its own event, so the request
+   * has a second, client-facing door. That door is never a basis: contract §4.5 keeps the
+   * phone-service basis unchanged, and whether the client access is still effective is
+   * decided by the client read paths (§4.7), not by this projection.
+   */
+  readonly clientAccess?: ClientChannelAccess;
+}
+
+/** The origin a client binding created, as the staff projection reports it (§4.5, D73). */
+export interface ClientChannelAccess {
+  readonly endpointId: string;
+  readonly identityId: string;
+  readonly consentId: string;
+  readonly createdEventId: string;
 }
 
 /** The FORM base: the consent of one web session, exactly as P05 reads it. */
@@ -213,6 +248,31 @@ export async function channelBasisLive(client: PoolClient, requestId: string,
   return row?.live === true;
 }
 
+/** The one origin of a request, with the column that tells a CLIENT binding apart. */
+interface ChannelOrigin {
+  readonly endpointId: string;
+  readonly identityId: string;
+  readonly consentId: string;
+  readonly createdEventId: string | null;
+}
+
+/** Reads at most one origin: the table has one row per request. */
+async function channelOriginOf(client: PoolClient, requestId: string): Promise<ChannelOrigin | undefined> {
+  const { rows: [row] } = await client.query<{ endpoint_id: string; identity_id: string;
+    consent_id: string; created_event_id: string | null }>(
+    `SELECT endpoint_id,identity_id,consent_id,created_event_id
+      FROM foundation.request_channel_origins WHERE request_id=$1`, [requestId]);
+  return row && { endpointId: row.endpoint_id, identityId: row.identity_id,
+    consentId: row.consent_id, createdEventId: row.created_event_id };
+}
+
+/** A3 marks its origin with `created_event_id`; the A1/baseline chains leave it NULL. */
+function clientAccessOf(origin: ChannelOrigin | undefined): ClientChannelAccess | undefined {
+  if (!origin?.createdEventId) { return undefined; }
+  return Object.freeze({ endpointId: origin.endpointId, identityId: origin.identityId,
+    consentId: origin.consentId, createdEventId: origin.createdEventId });
+}
+
 /**
  * The basis of a staff-visible request, dispatched on its STRUCTURAL kind.
  *
@@ -225,9 +285,16 @@ export async function channelBasisLive(client: PoolClient, requestId: string,
  * P05 paths this slice must not touch, and would also forbid the closing commands P05
  * allows on a request with revoked consent.
  *
- * So the kind is detected structurally — a session edge is FORM, an origin is CHANNEL,
- * otherwise MANUAL — and each kind then reports its own liveness. A request with none of
- * the three is `NOT_FOUND`: it has no reviewed basis at all.
+ * So the kind is detected structurally — a session edge is FORM, manual evidence is
+ * MANUAL, otherwise an origin is CHANNEL — and each kind then reports its own liveness.
+ * A request with none of the three is `NOT_FOUND`: it has no reviewed basis at all.
+ *
+ * MANUAL is decided BEFORE the origin, and that order is the point of contract §4.5: a
+ * request a manager entered by phone is founded on the reviewed manual procedure, while
+ * `BindPhoneRequestEndpoint` adds a CLIENT door to that same request. Letting an origin
+ * win would let a customer's messenger binding replace the phone-service basis, and
+ * would drop `manualEvidence` from the projection — which is exactly how the
+ * authoritative re-check of a stale manual basis got skipped.
  *
  * A channel request has no session edge (migration 028 forbids one), which is exactly
  * why the old "edge-or-manual" choice sent it to the manual branch and refused it with
@@ -237,19 +304,21 @@ export async function channelBasisLive(client: PoolClient, requestId: string,
 export async function resolveStaffBasis(client: PoolClient, row: { readonly id: string },
   edge: SessionSubmit | undefined, port: StaffEvidencePort | undefined, hasChannelRequests = false): Promise<Basis> {
   if (edge) { return await formBasisOf(client, edge); }
-  if (hasChannelRequests) {
-    const { rows: [origin] } = await client.query<{ present: boolean }>(`SELECT true AS present
-      FROM foundation.request_channel_origins WHERE request_id=$1`, [row.id]);
-    if (origin) {
-      // The registry predicate rechecks consent and its evidence. Stale evidence
-      // yields a restricted projection for a request with a reviewed origin.
-      const live = async () => await channelBasisLive(client, row.id, hasChannelRequests);
-      const allowed = await live();
-      return { historical: allowed, current: allowed, expiresAtMs: null, historicalLive: live, recheck: live };
-    }
-  }
   const { rows: [manual] } = await client.query<{ present: boolean }>(`SELECT true AS present
     FROM foundation.request_staff_evidence WHERE request_id=$1 AND purpose='MANUAL_INTAKE'`, [row.id]);
-  if (!manual) { return deny('NOT_FOUND'); }
-  return await manualBasisOf(client, row, port);
+  // The origin table exists only on the channel-bearing profile, and an older profile
+  // must not even be asked for it.
+  const origin = hasChannelRequests ? await channelOriginOf(client, row.id) : undefined;
+  const clientAccess = clientAccessOf(origin);
+  if (manual) {
+    const basis = await manualBasisOf(client, row, port);
+    return clientAccess === undefined ? basis : { ...basis, clientAccess };
+  }
+  if (!origin) { return deny('NOT_FOUND'); }
+  // The registry predicate rechecks consent and its evidence. Stale evidence yields a
+  // restricted projection for a request with a reviewed origin.
+  const live = async () => await channelBasisLive(client, row.id, hasChannelRequests);
+  const allowed = await live();
+  return { historical: allowed, current: allowed, expiresAtMs: null, historicalLive: live, recheck: live,
+    ...(clientAccess === undefined ? {} : { clientAccess }) };
 }

@@ -48,6 +48,12 @@ const expectedP07Steps = [
   // P07-02b: one-time previous-account confirmation, number replacement, the versioned
   // MAX consent and the one-time use of the proofs of these operations.
   '20261202000200_p07_link_confirmations_number_change',
+  // P07-03a: the one-time web channel link, its single completion, the temporary
+  // candidate snapshot and the append-only link journal.
+  '20261203000100_p07_channel_link',
+  // P07-03b: the self-call code, the city queue, the phone invitation and the
+  // attestations of a phone request.
+  '20261203000200_p07_preliminary_phone_intake',
 ];
 function discoverAllMigrations(): readonly string[] {
   return readdirSync(migrationRoot, { withFileTypes: true })
@@ -64,14 +70,23 @@ function discoverMigrations(): readonly string[] {
 export const authFixtureMigrations = discoverMigrations();
 /** The same historical P05 snapshot, under its profile name (S3 = 24 migrations). */
 export const p05FixtureMigrations: readonly string[] = authFixtureMigrations;
-/** The full chain including the P07 family; the P07 profile is admitted on it. */
+/**
+ * The full chain including the P07 family; the P07 profile is admitted on it.
+ *
+ * The reviewed chain is asserted as an exact PREFIX and then sliced, exactly like
+ * `discoverMigrations` above slices the P05 prefix. A later slice that adds its own
+ * migration to `prisma/migrations` must not be applied by THIS fixture: the P07 physical
+ * pins were measured through `P07_HEAD`, so appending a newer migration would move the
+ * profile under the fixture and make every P07 assertion answer about a different
+ * schema. That slice owns its own head and its own fixture.
+ */
 export const p07FixtureMigrations: readonly string[] = (() => {
   const dirs = discoverAllMigrations();
   const expected = [...expectedSteps, ...expectedP07Steps];
-  if (dirs.length !== expected.length || !expected.every((step, i) => dirs[i] === step)) {
+  if (dirs.length < expected.length || !expected.every((step, i) => dirs[i] === step)) {
     throw new Error('Unexpected P07 fixture migration chain');
   }
-  return Object.freeze(dirs);
+  return Object.freeze(dirs.slice(0, expected.length));
 })();
 
 export async function migrateAuthFixture(db: Client, database: string, capBefore?: string): Promise<void> {

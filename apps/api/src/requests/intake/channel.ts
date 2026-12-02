@@ -372,6 +372,12 @@ export async function recordProof(client: PoolClient, input: {
  * The read is race-free here: step 7 already holds the endpoint row `FOR UPDATE`, so
  * two commands for one platform account are serialised before they reach this point.
  *
+ * The DOCUMENT lock taken below is the global external fence of the canonical order, and
+ * on this path it is already held: `decideContinuation` fences the document after the
+ * endpoint and before the first request row, and a `FOR UPDATE` on a row this transaction
+ * already locked is a no-op. That is what keeps `document → request` one direction here
+ * instead of the old `request → document` (Б2) followed by `document` (this call).
+ *
  * The version is compared, not trusted: a consent act recorded for an older text must
  * not authorise a request against the current one.
  */
@@ -533,7 +539,9 @@ export async function applyChannelSubmit(client: PoolClient, ports: ChannelSubmi
   // 6–10. The P07-02 decision (contract §3.2–§3.5): the proof is checked against this
   //     context and method, the number/endpoint locks are taken in the global order, and
   //     the ONE resolver decides whether this account continues an existing history or
-  //     is served separately. А2 keeps its own P07-01 command key and journal, so the
+  //     is served separately. The resolver also fences the consent DOCUMENT before it can
+  //     touch a request row, so Б2's request lock never precedes the document here.
+  //     А2 keeps its own P07-01 command key and journal, so the
   //     resolver runs without one (§3.7) — the replay path above already answered.
   const decision = await decideContinuation(client, {
     ring: ports.ring, keySlots: ports.keySlots, activityPolicy: ports.activityPolicy,
@@ -546,7 +554,9 @@ export async function applyChannelSubmit(client: PoolClient, ports: ChannelSubmi
   const endpointId = decision.endpointId;
   const proofId = decision.proofId;
   const number = decision.number;
-  // 11. The channel branch of the consent table.
+  // 11. The channel branch of the consent table. The document fence is already held by
+  //     step 6–10 (the resolver takes it before any request row), so this call cannot
+  //     invert the order against the F paths, which fence the document first too.
   const consent = await recordChannelConsent(client, { id: randomUUID(), endpointId,
     documentVersionId: submit.form.consent.documentVersionId, evidenceRef: submit.form.consent.evidenceRef });
   // 12–13. City and source label, both server-side.

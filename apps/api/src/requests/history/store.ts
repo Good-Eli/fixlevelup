@@ -101,10 +101,51 @@ interface HistoryRow {
   readonly createdAt: string;
 }
 
-/** D25's local and cross-channel reachability are independent. */
+/**
+ * D25's local and cross-channel reachability are independent.
+ *
+ * §4.7 adds a THIRD condition for a request whose access basis is the А3 phone
+ * binding (`origin.created_event_id IS NOT NULL`): the customer's own confirmation
+ * must still describe the CURRENT contact revision, and the origin's endpoint must
+ * still be the one bound to this identity. A stale origin stays for audit, but the
+ * client's access closes when the contact changes or the binding is revoked — an
+ * identity match alone is not enough, and neither is a cross-channel walk.
+ *
+ * "A suitable attestation exists" is NOT the question. The origin names ONE chain
+ * (`created_event_id`, `proof_id`, `endpoint_id`) and the read has to check that the
+ * attestation belongs to THAT chain: the same event, the same proof and the consumed
+ * invitation the event spent. `request_channel_origins` is keyed by `request_id`, so
+ * the join is deterministic — there is exactly one origin and one chain per request.
+ * Without the link a confirmation of some other binding of the same request (or of a
+ * superseded one) would keep this origin open.
+ */
 export const HISTORY_VISIBILITY_SQL = `(
-  (origin.endpoint_id=$2 AND EXISTS (SELECT FROM local_walk WHERE identity_id=origin.identity_id))
-  OR EXISTS (SELECT FROM cross_walk WHERE identity_id=origin.identity_id)
+  (
+    (origin.endpoint_id=$2 AND EXISTS (SELECT FROM local_walk WHERE identity_id=origin.identity_id))
+    OR EXISTS (SELECT FROM cross_walk WHERE identity_id=origin.identity_id)
+  )
+  AND (
+    origin.created_event_id IS NULL
+    OR (
+      EXISTS (SELECT FROM foundation.request_contact_attestations attestation
+        JOIN foundation.request_phone_link_challenges invitation
+          ON invitation.id=attestation.invitation_id
+        WHERE attestation.request_id=origin.request_id
+          AND attestation.contact_revision_id=request.current_contact_revision_id
+          AND attestation.state='CLIENT_CONFIRMED' AND attestation.source='CHANNEL'
+          AND attestation.event_id=origin.created_event_id
+          AND attestation.proof_id=origin.proof_id
+          AND invitation.request_id=origin.request_id
+          AND invitation.contact_revision_id=attestation.contact_revision_id
+          AND invitation.state='CONSUMED'
+          AND invitation.consumed_event_id=origin.created_event_id
+          AND invitation.consumed_proof_id=origin.proof_id
+          AND invitation.consumed_endpoint_id=origin.endpoint_id)
+      AND EXISTS (SELECT FROM active_bindings bound
+        WHERE bound.id=$3 AND bound.endpoint_id=origin.endpoint_id
+          AND bound.identity_id=origin.identity_id)
+    )
+  )
 )`;
 
 /** The database, not the supplied mode, determines which bases are still effective. */

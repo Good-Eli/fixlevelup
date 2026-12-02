@@ -97,6 +97,14 @@ export const P05_PROBLEM_STATUS = Object.freeze({
   FORM_ALREADY_SUBMITTED: 409,
   IDEMPOTENCY_KEY_REUSED: 409,
   COVERAGE_ASSESSMENT_STALE: 409,
+  // P07-03a: the five public link outcomes (docs/P07-03-CONTRACT.md §2).
+  // `LINK_SESSION_MISMATCH` is deliberately absent: it is an internal journal
+  // marker, so a foreign link and a missing one stay indistinguishable.
+  LINK_EXPIRED: 410,
+  LINK_ALREADY_USED: 409,
+  LINK_CLAIM_REQUIRED: 409,
+  LINK_CONFIRMATION_REQUIRED: 428,
+  LINK_CANDIDATE_CHANGED: 409,
   VERSION_MISMATCH: 412,
   BODY_TOO_LARGE: 413,
   UNSUPPORTED_MEDIA_TYPE: 415,

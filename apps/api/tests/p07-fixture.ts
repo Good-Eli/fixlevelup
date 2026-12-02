@@ -19,7 +19,7 @@
  * name that is not a freshly created disposable one (owned lifecycle in
  * `owned-test-database.ts`, which also drops the database when provisioning fails).
  */
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Client, Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { describe } from 'vitest';
@@ -482,4 +482,277 @@ export async function createCatalog(fixture: Pick<P07Fixture, 'staffId' | 'basis
 export async function sqlStateOf(run: () => Promise<unknown>): Promise<string> {
   try { await run(); } catch (error) { return (error as { code?: string }).code ?? 'UNKNOWN'; }
   return 'NO_ERROR';
+}
+
+/* -------------------------------------------------------------------------- */
+/* P07-03a: a submitted web request that waits for its messenger               */
+/* -------------------------------------------------------------------------- */
+
+export interface WaitingRequestSeed {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly eventId: string;
+  readonly catalogVersionId: string;
+  readonly optionVersionId: string;
+  /** The strong validator of the request the form would hold. */
+  readonly version: number;
+}
+
+/**
+ * One COMPLETE F-messenger intake aggregate: the request in
+ * `WAITING_TELEGRAM_LINK`/`WAITING_CHANNEL_LINK`, its four revisions with their
+ * payload cells, the provenance row, the submit edge, the saved channel choice and
+ * the one `CreateRepair` effect (event + audit + outbox + receipt).
+ *
+ * It is written exactly as the P05 form path writes it, because the deferred
+ * `request_effect_guard` re-checks the whole chain on commit: a shortcut would be
+ * refused by the very invariant the slice must not weaken.
+ */
+/**
+ * A request created the way a real C `CreateRepair` submit creates one.
+ *
+ * The origin guard admits exactly three chains, so a fixture that needs a visible
+ * channel request has to produce a REAL one: the C effect naming the endpoint, its
+ * receipt/audit/outbox, the revisions the intake guard demands and the origin that
+ * names that same chain. Seeding an origin on its own is precisely what the removed
+ * "this request never had a challenge" fallback used to allow.
+ */
+export async function createChannelRequest(
+  fixture: Pick<P07Fixture, 'basis' | 'cityId' | 'cityVersionId' | 'policyId' | 'staffId'>,
+  links: { readonly connectionId: string; readonly endpointId: string; readonly identityId: string;
+    readonly bindingId: string; readonly proofId: string; readonly consentId: string;
+    readonly numberDigest: Buffer; readonly provider?: 'TG' | 'VK' | 'MAX' },
+): Promise<string> {
+  const provider = links.provider ?? 'TG';
+  const requestId = randomUUID();
+  const customerId = randomUUID();
+  const eventId = randomUUID();
+  const correlationId = randomUUID();
+  const auditId = randomUUID();
+  const outboxId = randomUUID();
+  const categoryId = randomUUID();
+  const categoryVersionId = randomUUID();
+  const sourceEntryId = randomUUID();
+  const sourceVersionId = randomUUID();
+  const contactRevisionId = randomUUID();
+  const preferenceRevisionId = randomUUID();
+  const addressRevisionId = randomUUID();
+  const applianceRevisionId = randomUUID();
+  const details = JSON.stringify({ requestId, status: 'NEW', version: 1 });
+  await fixture.basis(async (client) => {
+    await client.query(`INSERT INTO foundation.catalog_directory_entries (id,kind,code)
+      VALUES ($1,'CATEGORY',$2)`, [categoryId, `p07-channel-category-${categoryId.slice(0, 8)}`]);
+    await client.query(`INSERT INTO foundation.catalog_directory_versions (id,entry_id,version,title,reviewed_by)
+      VALUES ($1,$2,1,'Синтетическая категория',$3)`, [categoryVersionId, categoryId, fixture.staffId]);
+    await client.query('UPDATE foundation.catalog_directory_entries SET current_version_id=$2 WHERE id=$1',
+      [categoryId, categoryVersionId]);
+    await client.query(`INSERT INTO foundation.reference_entries (id,type,scope,city_id,code)
+      VALUES ($1,'REQUEST_SOURCE','COMPANY',NULL,$2)`, [sourceEntryId, `CHANNEL_${sourceEntryId.slice(0, 8)}`]);
+    await client.query(`INSERT INTO foundation.reference_entry_versions
+        (id,entry_id,type,city_id,version,label,valid_from,source_ref,reviewed_by)
+      VALUES ($1,$2,'REQUEST_SOURCE',NULL,1,'Синтетический канал',clock_timestamp(),'system:p07-fixture',NULL)`,
+    [sourceVersionId, sourceEntryId]);
+    await client.query('UPDATE foundation.reference_entries SET current_version_id=$2 WHERE id=$1',
+      [sourceEntryId, sourceVersionId]);
+
+    await client.query('INSERT INTO foundation.customers(id) VALUES ($1)', [customerId]);
+    await client.query(`INSERT INTO foundation.requests
+        (id,customer_id,city_id,intake_city_version_id,workflow_package_id,intake_policy_revision_id,type,status,
+          current_contact_revision_id,current_address_revision_id,current_appliance_revision_id,
+          current_preference_revision_id)
+      VALUES ($1,$2,$3,$4,$5,$5,'REPAIR','NEW',$6,$7,$8,$9)`,
+    [requestId, customerId, fixture.cityId, fixture.cityVersionId, fixture.policyId,
+      contactRevisionId, addressRevisionId, applianceRevisionId, preferenceRevisionId]);
+    for (const [id, kind] of [[contactRevisionId, 'CONTACT'], [addressRevisionId, 'ADDRESS'],
+      [applianceRevisionId, 'DETAILS']] as const) {
+      await client.query(`INSERT INTO foundation.request_payload_cells
+          (id,request_id,kind,revision,key_id,wrapped_dek,nonce,ciphertext,auth_tag,aad_context)
+        VALUES ($1,$2,$3,1,'payload-2026-01',$4,$5,$6,$7,$8)`,
+      [id, requestId, kind, Buffer.alloc(0), randomBytes(12), randomBytes(32), randomBytes(16),
+        'p05/payload/v1/synthetic']);
+    }
+    // MESSENGER contact mode: the channel request is reachable through the platform
+    // account, so the PHONE branch of the intake guard (and its permission event) does
+    // not apply.
+    await client.query(`INSERT INTO foundation.request_contact_revisions
+        (id,request_id,revision,mode,payload_cell_id) VALUES ($1,$2,1,'MESSENGER',$1)`,
+    [contactRevisionId, requestId]);
+    await client.query(`INSERT INTO foundation.request_address_revisions
+        (id,request_id,revision,payload_cell_id) VALUES ($1,$2,1,$1)`, [addressRevisionId, requestId]);
+    await client.query(`INSERT INTO foundation.request_appliance_revisions
+        (id,request_id,revision,category_id,category_version_id,payload_cell_id)
+      VALUES ($1,$2,1,$3,$4,$1)`, [applianceRevisionId, requestId, categoryId, categoryVersionId]);
+    await client.query(`INSERT INTO foundation.request_preference_revisions
+        (id,request_id,revision,preferred_windows,contact_mode) VALUES ($1,$2,1,'[]'::jsonb,'MESSENGER')`,
+    [preferenceRevisionId, requestId]);
+    await client.query(`INSERT INTO foundation.request_intake_provenance
+        (request_id,source_entry_id,source_version_id) VALUES ($1,$2,$3)`,
+    [requestId, sourceEntryId, sourceVersionId]);
+    // The C effect: the endpoint is the actor, and the origin below names it back.
+    await client.query(`INSERT INTO foundation.request_events
+        (id,request_id,command,principal,operation,idempotency_key,actor_type,actor_channel_endpoint_id,
+          resulting_version,correlation_id,details)
+      VALUES ($1,$2,'CreateRepair',$3,'CreateRepair',$4,'C',$5,1,$6,$7::jsonb)`,
+    [eventId, requestId, `C:${links.endpointId}`, randomUUID(), links.endpointId, correlationId, details]);
+    await client.query(`INSERT INTO foundation.audit_logs(id,operation,correlation_id,details)
+      VALUES ($1,'CreateRepair',$2,$3::jsonb)`, [auditId, correlationId, details]);
+    await client.query(`INSERT INTO foundation.outbox_events(id,event_id,event_type,payload)
+      VALUES ($1,$2,'REQUEST_EFFECT_RECORDED',$3::jsonb)`,
+    [outboxId, eventId, JSON.stringify({ requestId, version: 1 })]);
+    await client.query(`INSERT INTO foundation.request_command_receipts
+        (event_id,request_id,version,correlation_id,command,key_id,fingerprint,resulting_status,audit_id,outbox_id)
+      VALUES ($1,$2,1,$3,'CreateRepair','hmac-2026-01',$4,'NEW',$5,$6)`,
+    [eventId, requestId, correlationId, randomBytes(32), auditId, outboxId]);
+    // The C intake guard demands a CLOSED origin loop: the proof is CONSUMED by this
+    // very request, and its digest is the one of an OPEN period of the identity. A
+    // fixture that skipped either would be seeding an origin the guard must refuse.
+    // One OPEN period per identity is a schema invariant, so a second request of the
+    // same number reuses the period instead of opening a rival one.
+    const open = await client.query<{ number_digest: Buffer }>(`SELECT number_digest
+      FROM foundation.phone_identity_numbers WHERE identity_id=$1 AND valid_to IS NULL`, [links.identityId]);
+    if (open.rows.length === 0) {
+      await client.query(`INSERT INTO foundation.phone_identity_numbers
+          (id,identity_id,number_digest,digest_key_id,number_key_id,number_nonce,number_cipher,number_tag,aad_context)
+        VALUES ($1,$2,$3,'digest-2026-01','number-2026-01',$4,$5,$6,'p07/number/v1')`,
+      [randomUUID(), links.identityId, links.numberDigest, randomBytes(12), randomBytes(32), randomBytes(16)]);
+    }
+    const digest = open.rows[0]?.number_digest ?? links.numberDigest;
+    await client.query(`INSERT INTO foundation.channel_proofs
+        (id,connection_id,endpoint_id,method,number_digest,payload_sha256,sender_link_kind,issued_at,received_at,
+          valid_until,state)
+      VALUES ($1,$2,$3,'TG_CONTACT_REQUEST',$4,$5,'TG_USER_ID_MATCH',clock_timestamp()-interval '60 seconds',
+        clock_timestamp()-interval '30 seconds',clock_timestamp()+interval '10 minutes','FRESH')`,
+    [links.proofId, links.connectionId, links.endpointId, digest,
+      randomBytes(32).toString('hex')]);
+    // A proof is born FRESH and only a transition may consume it, so the fixture takes
+    // the same transition the real C submit takes rather than inserting the end state.
+    await client.query(`UPDATE foundation.channel_proofs
+      SET state='CONSUMED',consumed_by_request_id=$2 WHERE id=$1 AND state='FRESH'`,
+    [links.proofId, requestId]);
+    await client.query(`INSERT INTO foundation.request_channel_origins
+        (request_id,provider,connection_id,endpoint_id,identity_id,proof_id,consent_id,binding_id)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [requestId, provider, links.connectionId, links.endpointId, links.identityId, links.proofId,
+      links.consentId, links.bindingId]);
+    // The intake guard of a customer repair also demands EXACTLY ONE call policy and no
+    // `request_channel_choices` row: a channel request is answered in the channel, so
+    // the "call me back" choice of the web form must not be present.
+    await client.query(`INSERT INTO foundation.request_call_policies (request_id,mode,source,event_id)
+      VALUES ($1,'DO_NOT_CALL','CUSTOMER_CHANNEL',$2)`, [requestId, eventId]);
+  });
+  return requestId;
+}
+
+export async function seedWaitingRequest(
+  fixture: Pick<P07Fixture, 'basis' | 'cityId' | 'cityVersionId' | 'policyId' | 'staffId'
+  | 'consentDocumentId' | 'consentDocumentVersionId'>,
+  options: { readonly provider?: 'TG' | 'VK' | 'MAX' } = {},
+): Promise<WaitingRequestSeed> {
+  const provider = options.provider ?? 'TG';
+  const status = provider === 'TG' ? 'WAITING_TELEGRAM_LINK' : 'WAITING_CHANNEL_LINK';
+  const requestId = randomUUID();
+  const sessionId = randomUUID();
+  const eventId = randomUUID();
+  const customerId = randomUUID();
+  const correlationId = randomUUID();
+  const auditId = randomUUID();
+  const outboxId = randomUUID();
+  const catalogVersionId = randomUUID();
+  const optionVersionId = randomUUID();
+  const contactRevisionId = randomUUID();
+  const preferenceRevisionId = randomUUID();
+  const addressRevisionId = randomUUID();
+  const applianceRevisionId = randomUUID();
+  const categoryId = randomUUID();
+  const categoryVersionId = randomUUID();
+  const sourceEntryId = randomUUID();
+  const sourceVersionId = randomUUID();
+  const formConsentId = randomUUID();
+  const details = JSON.stringify({ requestId, status, version: 1 });
+  await fixture.basis(async (client) => {
+    // A published CATEGORY the appliance revision can name.
+    await client.query(`INSERT INTO foundation.catalog_directory_entries (id,kind,code)
+      VALUES ($1,'CATEGORY',$2)`, [categoryId, `p07-category-${categoryId.slice(0, 8)}`]);
+    await client.query(`INSERT INTO foundation.catalog_directory_versions (id,entry_id,version,title,reviewed_by)
+      VALUES ($1,$2,1,'Синтетическая категория',$3)`, [categoryVersionId, categoryId, fixture.staffId]);
+    await client.query('UPDATE foundation.catalog_directory_entries SET current_version_id=$2 WHERE id=$1',
+      [categoryId, categoryVersionId]);
+    // A published REQUEST_SOURCE label for the provenance row.
+    await client.query(`INSERT INTO foundation.reference_entries (id,type,scope,city_id,code)
+      VALUES ($1,'REQUEST_SOURCE','COMPANY',NULL,$2)`, [sourceEntryId, `FORM_${sourceEntryId.slice(0, 8)}`]);
+    await client.query(`INSERT INTO foundation.reference_entry_versions
+        (id,entry_id,type,city_id,version,label,valid_from,source_ref,reviewed_by)
+      VALUES ($1,$2,'REQUEST_SOURCE',NULL,1,'Синтетический источник',clock_timestamp(),'system:p07-03-fixture',NULL)`,
+    [sourceVersionId, sourceEntryId]);
+    await client.query('UPDATE foundation.reference_entries SET current_version_id=$2 WHERE id=$1',
+      [sourceEntryId, sourceVersionId]);
+
+    await client.query('INSERT INTO foundation.customers(id) VALUES ($1)', [customerId]);
+    await client.query(`INSERT INTO foundation.requests
+        (id,customer_id,city_id,intake_city_version_id,workflow_package_id,intake_policy_revision_id,type,status,
+          current_contact_revision_id,current_address_revision_id,current_appliance_revision_id,
+          current_preference_revision_id)
+      VALUES ($1,$2,$3,$4,$5,$5,'REPAIR',$6,$7,$8,$9,$10)`,
+    [requestId, customerId, fixture.cityId, fixture.cityVersionId, fixture.policyId, status,
+      contactRevisionId, addressRevisionId, applianceRevisionId, preferenceRevisionId]);
+    for (const [id, kind] of [[contactRevisionId, 'CONTACT'], [addressRevisionId, 'ADDRESS'],
+      [applianceRevisionId, 'DETAILS']] as const) {
+      await client.query(`INSERT INTO foundation.request_payload_cells
+          (id,request_id,kind,revision,key_id,wrapped_dek,nonce,ciphertext,auth_tag,aad_context)
+        VALUES ($1,$2,$3,1,'payload-2026-01',$4,$5,$6,$7,$8)`,
+      [id, requestId, kind, Buffer.alloc(0), randomBytes(12), randomBytes(32), randomBytes(16),
+        'p05/payload/v1/synthetic']);
+    }
+    await client.query(`INSERT INTO foundation.request_contact_revisions
+        (id,request_id,revision,mode,payload_cell_id)
+      VALUES ($1,$2,1,'MESSENGER',$1)`, [contactRevisionId, requestId]);
+    await client.query(`INSERT INTO foundation.request_address_revisions
+        (id,request_id,revision,payload_cell_id) VALUES ($1,$2,1,$1)`, [addressRevisionId, requestId]);
+    await client.query(`INSERT INTO foundation.request_appliance_revisions
+        (id,request_id,revision,category_id,category_version_id,payload_cell_id)
+      VALUES ($1,$2,1,$3,$4,$1)`, [applianceRevisionId, requestId, categoryId, categoryVersionId]);
+    await client.query(`INSERT INTO foundation.request_preference_revisions
+        (id,request_id,revision,preferred_windows,contact_mode)
+      VALUES ($1,$2,1,'[]'::jsonb,'MESSENGER')`, [preferenceRevisionId, requestId]);
+    await client.query(`INSERT INTO foundation.request_intake_provenance
+        (request_id,source_entry_id,source_version_id) VALUES ($1,$2,$3)`,
+    [requestId, sourceEntryId, sourceVersionId]);
+    await client.query(`INSERT INTO foundation.request_channel_choices
+        (request_id,provider,catalog_version_id,option_version_id,readiness_basis_id)
+      VALUES ($1,$2,$3,$4,$5)`, [requestId, provider, catalogVersionId, optionVersionId, randomUUID()]);
+    // The form anchor and its consent act come BEFORE the event: the event names
+    // the session as its actor, and the submit edge is checked against both.
+    await client.query(`INSERT INTO foundation.request_sessions
+        (id,secret_hash,intake_city_id,intake_city_version_id,expires_at)
+      VALUES ($1,$2,$3,$4,clock_timestamp()+interval '1 hour')`,
+    [sessionId, createHash('sha256').update(sessionId, 'utf8').digest('hex'),
+      fixture.cityId, fixture.cityVersionId]);
+    await client.query(`INSERT INTO foundation.consent_records
+        (id,session_id,document_id,document_version_id,purpose,action,legal_basis,source,evidence_ref)
+      SELECT $1,$2,v.document_id,v.id,'REQUEST_PROCESSING','GIVEN',v.legal_basis,'FORM',$3
+      FROM foundation.legal_document_versions v
+      WHERE v.id=$4 AND v.document_id=$5`,
+    [formConsentId, sessionId, randomUUID(), fixture.consentDocumentVersionId, fixture.consentDocumentId]);
+    await client.query(`INSERT INTO foundation.request_events
+        (id,request_id,command,principal,operation,idempotency_key,actor_type,actor_session_id,
+          resulting_version,correlation_id,details)
+      VALUES ($1,$2,'CreateRepair',$3,'CreateRepair',$4,'F',$5,1,$6,$7::jsonb)`,
+    [eventId, requestId, `F:${sessionId}`, randomUUID(), sessionId, correlationId, details]);
+    await client.query(`INSERT INTO foundation.audit_logs(id,operation,correlation_id,details)
+      VALUES ($1,'CreateRepair',$2,$3::jsonb)`, [auditId, correlationId, details]);
+    await client.query(`INSERT INTO foundation.outbox_events(id,event_id,event_type,payload)
+      VALUES ($1,$2,'REQUEST_EFFECT_RECORDED',$3::jsonb)`,
+    [outboxId, eventId, JSON.stringify({ requestId, version: 1 })]);
+    await client.query(`INSERT INTO foundation.request_command_receipts
+        (event_id,request_id,version,correlation_id,command,key_id,fingerprint,resulting_status,audit_id,outbox_id)
+      VALUES ($1,$2,1,$3,'CreateRepair','hmac-2026-01',$4,$5,$6,$7)`,
+    [eventId, requestId, correlationId, randomBytes(32), status, auditId, outboxId]);
+    await client.query(`INSERT INTO foundation.request_session_submits
+        (session_id,request_id,customer_id,intake_city_id,intake_city_version_id,consent_id,document_id,
+          document_version_id,event_id,submit_command)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'CreateRepair')`,
+    [sessionId, requestId, customerId, fixture.cityId, fixture.cityVersionId, formConsentId,
+      fixture.consentDocumentId, fixture.consentDocumentVersionId, eventId]);
+  });
+  return { requestId, sessionId, eventId, catalogVersionId, optionVersionId, version: 1 };
 }

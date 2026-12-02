@@ -4,17 +4,18 @@ import { BadRequestException, ConflictException, ForbiddenException } from '@nes
 import type { PoolClient } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
-  P05_CAPABILITIES, P05_MODULE, P05_SCOPE_CONTRACT, PROTECTED_CAPABILITIES, STAFF_CAPABILITIES, isP05Capability,
-  isPermissionCode,
+  DERIVED_ONLY_CAPABILITIES, HISTORICAL_P05_CAPABILITIES, P05_CAPABILITIES, P05_MODULE, P05_SCOPE_CONTRACT,
+  PROTECTED_CAPABILITIES, STAFF_CAPABILITIES, isDerivedOnlyCapability, isP05Capability, isPermissionCode,
 } from '../src/authz/capability.js';
 import type { Capability, GeoGrant, P05Grant } from '../src/authz/capability.js';
 import {
-  AuthorizationService, P05CommitUnknown,
+  AuthorizationService, isP05ScopedWriteStatement, P05_SCOPED_WRITE_TABLES, P05CommitUnknown,
 } from '../src/authz/authorization.service.js';
 import type { AccessView, AuthorizationServiceApi, EffectiveRole, SessionProof, StaffWriteContext } from '../src/authz/authorization.service.js';
 import { effectiveP05Grants, p05GrantableScopes, requireNoP05CityExpansion } from '../src/authz/p05-grants.js';
 import {
-  catalogEntry, checkReplacement, grantableScopes, permissionReplacement, replacement,
+  catalogEntry, checkReplacement, DerivedOnlyGrantError, grantableScopes, P05_GRANT_DERIVED_ONLY,
+  permissionReplacement, replacement,
 } from '../src/roles/role-policy.js';
 import type { PermissionDto } from '../src/roles/role-policy.js';
 import { RolesService } from '../src/roles/index.js';
@@ -37,17 +38,26 @@ const custom = { id: roleId, type: 'CUSTOM', code: 'CUSTOM_A' } as const;
 const p05 = (code: P05Grant['code'], scope: P05Grant['scope'] = 'CITY'): P05Grant => ({ code, scope });
 
 describe('P05 capability contract', () => {
-  it('is exactly the seven closed ordinary codes in the fixed requests module', () => {
-    expect([...P05_CAPABILITIES]).toEqual([
+  it('keeps the seven historical ordinary codes closed and adds one derived-only code', () => {
+    // The seven accepted codes keep their exact order and their exact scope contract.
+    expect([...HISTORICAL_P05_CAPABILITIES]).toEqual([
       'requests.read', 'requests.create', 'requests.review', 'requests.coverage.assess',
       'requests.contact.manage', 'requests.ready', 'requests.cancel',
     ]);
+    // P07-03b adds exactly one more code, and it is the derived-only one.
+    expect([...P05_CAPABILITIES]).toEqual([...HISTORICAL_P05_CAPABILITIES, 'requests.preliminary.read']);
+    expect([...DERIVED_ONLY_CAPABILITIES]).toEqual(['requests.preliminary.read']);
     expect(P05_MODULE).toBe('requests');
-    for (const code of P05_CAPABILITIES) {
+    for (const code of HISTORICAL_P05_CAPABILITIES) {
       expect(isP05Capability(code)).toBe(true);
       expect(isPermissionCode(code)).toBe(true);
+      expect(isDerivedOnlyCapability(code)).toBe(false);
       expect(P05_SCOPE_CONTRACT[code]).toEqual(['CITY', 'GLOBAL']);
     }
+    // The new code is CITY-scoped and never GLOBAL: the queue belongs to a city.
+    expect(isP05Capability('requests.preliminary.read')).toBe(true);
+    expect(isDerivedOnlyCapability('requests.preliminary.read')).toBe(true);
+    expect(P05_SCOPE_CONTRACT['requests.preliminary.read']).toEqual(['CITY']);
     // A near miss, a nested variant and a foreign module string are not contract codes.
     for (const value of ['requests', 'requests.manage', 'requests.read.all', 'request.read', 'requests.publish', '']) {
       expect(isP05Capability(value)).toBe(false);
@@ -61,7 +71,7 @@ describe('P05 capability contract', () => {
   });
 
   it('stores GLOBAL only on the exact SYSTEM ADMIN role and CITY on manager/custom web roles', () => {
-    for (const code of P05_CAPABILITIES) {
+    for (const code of HISTORICAL_P05_CAPABILITIES) {
       expect(p05GrantableScopes(code, admin)).toEqual(['CITY', 'GLOBAL']);
       expect(p05GrantableScopes(code, manager)).toEqual(['CITY']);
       expect(p05GrantableScopes(code, custom)).toEqual(['CITY']);
@@ -69,6 +79,11 @@ describe('P05 capability contract', () => {
       expect(grantableScopes(code, admin)).toEqual(['CITY', 'GLOBAL']);
       expect(grantableScopes(code, manager)).toEqual(['CITY']);
       expect(grantableScopes(code, { type: 'SYSTEM', code: 'TECHNICIAN' })).toEqual([]);
+    }
+    // The derived-only code is storable on NO role at all: its authority is the live
+    // role plus the current city assignment, never a row.
+    for (const role of [admin, manager, custom, { type: 'SYSTEM', code: 'TECHNICIAN' }] as const) {
+      expect(p05GrantableScopes('requests.preliminary.read', role)).toEqual([]);
     }
   });
 
@@ -125,6 +140,14 @@ function authorizationFixture(options: GrantOptions = {}) {
       rows = [{ city_id: cityA }];
     } else if (sql.includes('FROM foundation.service_cities')) {
       rows = options.cityExists === false ? [] : [{ id: cityA }];
+    } else if (sql.startsWith('SELECT true AS present')) {
+      // A plain read issued by a scoped callback: reads are never restricted.
+      rows = [{ present: true }];
+    } else if (sql.includes('INSERT INTO foundation.intake_call_throttle_buckets')) {
+      // The two service writes a scoped command may perform (contract §1, O3).
+      rows = [{ bucket_type: 'MATCH_STAFF', counter: 1 }];
+    } else if (sql.includes('INSERT INTO foundation.intake_preliminary_match_attempts')) {
+      rows = [];
     } else { throw new Error(`Unexpected query: ${sql}`); }
     return Promise.resolve({ rows, rowCount: rows.length, command: sql });
   };
@@ -311,6 +334,140 @@ describe('P05 staff authorization port', () => {
   });
 });
 
+/**
+ * §1 O3 · the three 03b surfaces, and the two properties the audit found missing:
+ * a scoped command writes only the closed service set, and a clean read cannot write at
+ * all. `receiptTarget` is part of the call, so a caller cannot leave it to a comment.
+ */
+describe('P05 scoped command and clean read (P07-03b)', () => {
+  it('gives the clean read path a read-only client that refuses every write', async () => {
+    const { auth, statements } = authorizationFixture({ grants: [p05('requests.read', 'GLOBAL')] });
+    await expect(auth.withP05Read(crm, ['requests.read'], async ({ client, authorizeCity }) => {
+      await authorizeCity(cityA);
+      // A read passes; a write of any shape does not, and the command rolls back.
+      await client.query('SELECT id FROM foundation.intake_preliminary_requests WHERE city_id=$1', [cityA]);
+      await client.query("UPDATE foundation.intake_preliminary_requests SET state='OPEN' WHERE city_id=$1", [cityA]);
+      return 'escaped';
+    })).rejects.toMatchObject({ status: 500 });
+    expect(statements.some(({ sql }) => sql.startsWith('UPDATE'))).toBe(false);
+    expect(statements.at(-1)?.sql).toBe('ROLLBACK');
+    expect(statements.some(({ sql }) => sql === 'COMMIT')).toBe(false);
+    // A read path takes no receipt and never pins synchronous_commit.
+    expect(statements.some(({ sql }) => sql === 'SET LOCAL synchronous_commit=on')).toBe(false);
+  });
+
+  it('keeps the read path authorized: a missing code is still a 403', async () => {
+    const { auth } = authorizationFixture({ grants: [p05('requests.read', 'GLOBAL')] });
+    await expect(auth.withP05Read(crm, ['requests.preliminary.read'], async ({ authorizeCity }) => {
+      await authorizeCity(cityA);
+      return 'never';
+    })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('refuses a receipt target on the scoped path, which writes no receipt', async () => {
+    const { auth } = authorizationFixture({ grants: [p05('requests.read', 'GLOBAL')] });
+    const callback = vi.fn(() => Promise.resolve('never'));
+    for (const target of ['REQUEST', 'AGGREGATE'] as const) {
+      await expect(auth.withP05ScopedCommand(crm, ['requests.read'], target, callback))
+        .rejects.toBeInstanceOf(BadRequestException);
+    }
+    expect(callback).not.toHaveBeenCalled();
+    // The command path is the opposite: 'NONE' there would be an unauditable write.
+    await expect(auth.withP05Command(crm, ['requests.read'], 'NONE', callback))
+      .rejects.toBeInstanceOf(BadRequestException);
+    expect(callback).not.toHaveBeenCalled();
+  });
+
+  it('lets a scoped command read and spend quota, but refuses a write outside the closed set', async () => {
+    const { auth, statements } = authorizationFixture({ grants: [p05('requests.read', 'GLOBAL')] });
+    const result = await auth.withP05ScopedCommand(crm, ['requests.read'], 'NONE', async ({ client, authorizeCity }) => {
+      await authorizeCity(cityA);
+      // A read and one of the two service writes pass the guard untouched.
+      await client.query('SELECT true AS present FROM foundation.intake_preliminary_requests WHERE id=$1', [cityA]);
+      await client.query(`INSERT INTO foundation.intake_call_throttle_buckets
+        (bucket_type,bucket_key,window_start,window_length,counter)
+        VALUES ('MATCH_STAFF',$1,clock_timestamp(),interval '1 hour',1)
+        ON CONFLICT (bucket_type,bucket_key,window_start) DO UPDATE
+          SET counter = foundation.intake_call_throttle_buckets.counter + 1`, [cityA]);
+      await client.query(`INSERT INTO foundation.intake_preliminary_match_attempts
+        (id,staff_id,city_id,preliminary_id,outcome) VALUES ($1,$2,$3,NULL,'NOT_FOUND')`, [cityA, staffId, cityA]);
+      return 'matched';
+    });
+    expect(result).toBe('matched');
+    expect(statements.some(({ sql }) => sql.includes('intake_preliminary_match_attempts'))).toBe(true);
+    expect(statements.some(({ sql }) => sql === 'COMMIT')).toBe(true);
+  });
+
+  it('rolls the whole command back when a scoped callback writes a foreign table', async () => {
+    const { auth, statements } = authorizationFixture({ grants: [p05('requests.read', 'GLOBAL')] });
+    await expect(auth.withP05ScopedCommand(crm, ['requests.read'], 'NONE', async ({ client, authorizeCity }) => {
+      await authorizeCity(cityA);
+      // A request effect is not a service write: the scoped port must not become one.
+      await client.query("UPDATE foundation.requests SET status='CLOSED' WHERE id=$1", [cityA]);
+      return 'escaped';
+    })).rejects.toMatchObject({ status: 500 });
+    expect(statements.some(({ sql }) => sql.includes('UPDATE foundation.requests'))).toBe(false);
+    expect(statements.at(-1)?.sql).toBe('ROLLBACK');
+    expect(statements.some(({ sql }) => sql === 'COMMIT')).toBe(false);
+  });
+
+  it('exposes nothing but query inside the scoped transaction', async () => {
+    const { auth } = authorizationFixture({ grants: [p05('requests.read', 'GLOBAL')] });
+    const seen = await auth.withP05ScopedCommand(crm, ['requests.read'], 'NONE', async ({ client, authorizeCity }) => {
+      await authorizeCity(cityA);
+      const reachable = (member: string): string => {
+        try { return typeof Reflect.get(client, member); } catch { return 'refused'; }
+      };
+      return { release: reachable('release'), query: reachable('query') };
+    });
+    expect(seen).toEqual({ release: 'refused', query: 'function' });
+  });
+
+  it('names the closed write set and its statement rule as one contract', () => {
+    expect([...P05_SCOPED_WRITE_TABLES]).toEqual(['foundation.intake_call_throttle_buckets',
+      'foundation.intake_preliminary_match_attempts']);
+    expect(isP05ScopedWriteStatement('SELECT 1')).toBe(true);
+    expect(isP05ScopedWriteStatement('SELECT 1 FROM foundation.requests FOR UPDATE')).toBe(true);
+    expect(isP05ScopedWriteStatement("INSERT INTO foundation.intake_call_throttle_buckets VALUES (1)"))
+      .toBe(true);
+    // A write that names any other table — even beside an allowed one — is refused.
+    expect(isP05ScopedWriteStatement("UPDATE foundation.requests SET status='CLOSED'")).toBe(false);
+    expect(isP05ScopedWriteStatement(`UPDATE foundation.intake_call_throttle_buckets
+      SET counter=0 WHERE bucket_key IN (SELECT id::text FROM foundation.requests)`)).toBe(false);
+    expect(isP05ScopedWriteStatement("INSERT INTO foundation.request_events VALUES (1)")).toBe(false);
+    // DDL and maintenance are never a service write, whatever table they name.
+    expect(isP05ScopedWriteStatement('TRUNCATE foundation.intake_call_throttle_buckets')).toBe(false);
+    expect(isP05ScopedWriteStatement('ALTER TABLE foundation.intake_call_throttle_buckets DROP COLUMN counter'))
+      .toBe(false);
+    expect(isP05ScopedWriteStatement("DELETE FROM foundation.intake_preliminary_match_attempts WHERE id=$1"))
+      .toBe(true);
+  });
+});
+
+/**
+ * §1 O3 · the third surface: an ordinary command path that NAMES where its receipt goes.
+ */
+describe('P05 command path with an explicit receipt target', () => {
+  it('accepts AGGREGATE for a draft that has no request id and keeps every other property', async () => {
+    const { auth, statements } = authorizationFixture({ grants: [p05('requests.read', 'GLOBAL')] });
+    await expect(auth.withP05Command(crm, ['requests.read'], 'AGGREGATE', async ({ authorizeCity }) => {
+      await authorizeCity(cityA);
+      return 'cancelled';
+    })).resolves.toBe('cancelled');
+    expect(statements.some(({ sql }) => sql === 'SET LOCAL synchronous_commit=on')).toBe(true);
+    expect(statements.some(({ sql }) => sql === 'COMMIT')).toBe(true);
+    // The receipt target is declarative: the path never claims one of its own.
+    expect(statements.some(({ sql }) => sql.includes('request_command_receipts'))).toBe(false);
+  });
+
+  it('still fails closed when the command never names its target', async () => {
+    const { auth, statements } = authorizationFixture({ grants: [p05('requests.read', 'GLOBAL')] });
+    await expect(auth.withP05Command(crm, ['requests.read'], 'REQUEST', () => Promise.resolve('forgot')))
+      .rejects.toMatchObject({ status: 500 });
+    expect(statements.at(-1)?.sql).toBe('ROLLBACK');
+  });
+});
+
 describe('effective P05 grants on the locked snapshot', () => {
   it('reads only enabled grants of the current assignment joined to the ordinary requests catalog', async () => {
     const statements: { sql: string; params?: unknown[] }[] = [];
@@ -374,6 +531,42 @@ describe('role writer bridge for P05', () => {
     ]) {
       expect(() => permissionReplacement(body)).toThrow(BadRequestException);
     }
+  });
+
+  it('refuses to STORE a derived-only code with its exact refusal code', () => {
+    // Parsing refuses it whatever scope the body names: the code itself is the reason.
+    for (const scope of ['CITY', 'GLOBAL']) {
+      let parsed: unknown;
+      try { permissionReplacement({ permissions: [{ code: 'requests.preliminary.read', scope }] }); }
+      catch (error) { parsed = error; }
+      expect(parsed).toBeInstanceOf(DerivedOnlyGrantError);
+      expect(parsed).toBeInstanceOf(ForbiddenException);
+      expect((parsed as DerivedOnlyGrantError).code).toBe(P05_GRANT_DERIVED_ONLY);
+      expect((parsed as Error).message).toBe('P05_GRANT_DERIVED_ONLY');
+    }
+    // The locked-snapshot check refuses it too — before any target or actor reasoning,
+    // so an ADMIN target cannot turn the exact refusal into a generic 403.
+    for (const target of [admin, custom]) {
+      let checked: unknown;
+      try {
+        checkReplacement(actor(), target, catalog, [],
+          [{ code: 'requests.preliminary.read', scope: 'CITY' }]);
+      } catch (error) { checked = error; }
+      expect(checked).toBeInstanceOf(DerivedOnlyGrantError);
+      expect((checked as DerivedOnlyGrantError).code).toBe(P05_GRANT_DERIVED_ONLY);
+    }
+    // Retaining a drifted stored row is the same write, and the same refusal.
+    let retained: unknown;
+    try {
+      checkReplacement(actor(), custom, catalog, [{ code: 'requests.preliminary.read', scope: 'CITY' }],
+        [{ code: 'requests.preliminary.read', scope: 'CITY' }]);
+    } catch (error) { retained = error; }
+    expect(retained).toBeInstanceOf(DerivedOnlyGrantError);
+    // The seven ordinary codes keep the generic refusal, so nothing else changed.
+    expect(() => { checkReplacement(actor(), custom, catalog, [], [{ code: 'requests.review', scope: 'CITY' }]); })
+      .toThrow(ForbiddenException);
+    expect(() => { checkReplacement(actor(), custom, catalog, [], [{ code: 'requests.review', scope: 'CITY' }]); })
+      .not.toThrow(DerivedOnlyGrantError);
   });
 
   it('refuses a new or widened P05 grant and a silent omission, with no partial effect', () => {
@@ -579,7 +772,10 @@ describe('indirect P05 escalation safeguards', () => {
     expect(sql).toContain("r.status='ACTIVE'");
     expect(sql).toContain("rp.enabled AND rp.scope_type='CITY'");
     expect(sql).toContain('p.active AND NOT p.protected AND p.module=$2');
-    expect(statements[0]?.params).toEqual([staffId, 'requests', [...P05_CAPABILITIES]]);
+    // The exact SEVEN historical codes: the derived-only queue code is never stored,
+    // so it cannot widen with an assignment and is deliberately not in this list.
+    expect(statements[0]?.params).toEqual([staffId, 'requests', [...HISTORICAL_P05_CAPABILITIES]]);
+    expect(statements[0]?.params).not.toContain('requests.preliminary.read');
   });
 });
 

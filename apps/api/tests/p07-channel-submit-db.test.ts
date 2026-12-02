@@ -16,9 +16,12 @@
  * as an explicit gap in the slice report rather than pretended.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import type { PoolClient } from 'pg';
-import { p07DatabaseIntegration, startP07Database } from './p07-fixture.js';
+import {
+  bindEndpoint, createChannelConsent, createChannelRequest, createEndpoint, createIdentity,
+  p07DatabaseIntegration, sqlStateOf, startP07Database,
+} from './p07-fixture.js';
 import type { ConnectionRow, P07Fixture } from './p07-fixture.js';
 import type { KeyringConfig } from '../src/requests/crypto/keyring.js';
 import type { PayloadKeySlots } from '../src/requests/crypto/payload-key-directory.js';
@@ -28,6 +31,7 @@ import {
 } from '../src/requests/intake/channel.js';
 import { findChannelEvent } from '../src/requests/intake/effects.js';
 import { normalizeE164, numberDigest } from '../src/requests/identity/number.js';
+import { decideContinuation } from '../src/requests/identity/continuation.js';
 import type { P07ChannelContext, P07ChannelProof } from '@fixlevelup/p03-contracts/p07';
 import { RequestFailure } from '../src/requests/intake/errors.js';
 
@@ -462,5 +466,92 @@ p07DatabaseIntegration('P07 channel submit path', () => {
     // MAX requires consent; VK stays local because it takes no part in number proof.
     expect(modes.max).toBe('CONSENT_REQUIRED');
     expect(modes.vk).toBe('LOCAL_ONLY');
+  });
+
+  /* ------------------------------------------------------------------------ */
+  /* §4.1 steps 5–11 · one lock order: the document before any request row      */
+  /* ------------------------------------------------------------------------ */
+
+  /**
+   * The consent document is a GLOBAL external fence and belongs to no request.
+   *
+   * The C-submit path used to lock the identity's open request (Б2) inside the resolver
+   * and only afterwards take the document in `recordChannelConsent`, while the F paths
+   * fence the document BEFORE their request: `request → document` against
+   * `document → request`, the ABBA pair. Here the blocker holds the DOCUMENT; the submit
+   * must already hold the advisory fences and must NOT yet hold the request row.
+   *
+   * The probe is a `FOR UPDATE NOWAIT` on the request, not a `pg_locks` guess: row-level
+   * locks are not listed there as held locks, and a NOWAIT probe answers the question
+   * "does anybody else own this row" without blocking the test.
+   */
+  it('takes the consent document fence before the Б2 request row on C-submit', async () => {
+    const raw = number();
+    const subject = `tg-${randomBytes(6).toString('hex')}`;
+    const digest = numberDigest(KEYS, ENVIRONMENT, normalizeE164(raw));
+    // The Б2 ground: an identity that owns the number and still has an OPEN request of
+    // its own, built by the complete C `CreateRepair` aggregate the origin guard admits.
+    const owner = await createIdentity(fixture.migrator, { digest: digest.digest, digestKeyId: digest.keyId });
+    const originEndpoint = await createEndpoint(fixture.migrator, connection, `tg-origin-${randomUUID()}`);
+    const bindingId = await bindEndpoint(fixture.migrator, { endpointId: originEndpoint,
+      identityId: owner.identityId, provider: 'TG' });
+    const consentId = await createChannelConsent(fixture.migrator, fixture, { endpointId: originEndpoint });
+    const requestId = await createChannelRequest(fixture, { connectionId: connection.id,
+      endpointId: originEndpoint, identityId: owner.identityId, bindingId, proofId: randomUUID(),
+      consentId, numberDigest: digest.digest, provider: 'TG' });
+
+    const ctx = context(connection.id, subject);
+    const blocker = await fixture.migrator.connect();
+    let submitPid: number | undefined;
+    try {
+      await blocker.query('BEGIN');
+      // The document is held by THIS transaction, so the submit can only reach it after
+      // everything the canonical order puts before it.
+      await blocker.query(`SELECT id FROM foundation.legal_documents
+        WHERE purpose='REQUEST_PROCESSING' AND kind='CONSENT_FORM' FOR UPDATE`);
+      const pending = fixture.asRuntime(async (client) => {
+        submitPid = (await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
+        // Steps 5–11 of `applyChannelSubmit`, in its own order.
+        const locked = await lockConnection(client, ctx);
+        await lockChannelCommand(client, { connectionId: locked.id, subject, operation: 'CreateRepair',
+          key: randomUUID() });
+        const decision = await decideContinuation(client, { ring: KEYS, keySlots: keySlots(),
+          activityPolicy: () => ({ months: 6, revision: 'test-v1' }) },
+        { claim: { context: ctx, proof: proofFor({ connectionId: connection.id, subject, number: raw }) },
+          creatingRequest: true });
+        const consent = await recordChannelConsent(client, { id: randomUUID(),
+          endpointId: decision.endpointId, documentVersionId: fixture.consentDocumentVersionId,
+          evidenceRef: randomUUID() });
+        return { rule: decision.result.rule, identityId: decision.result.identityId, consentId: consent.id };
+      });
+      await vi.waitFor(async () => {
+        const { rows: [wait] } = await blocker.query<{ blocked: boolean }>(
+          'SELECT pg_backend_pid()=ANY(pg_blocking_pids($1::integer)) AS blocked', [submitPid]);
+        expect(wait?.blocked).toBe(true);
+      }, { timeout: 5_000 });
+      // While it waits for the document it is already past connection → number → endpoint:
+      // at least one advisory lock of the canonical order is held.
+      const { rows: [held] } = await blocker.query<{ held: boolean }>(`SELECT EXISTS (
+          SELECT FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
+          WHERE a.pid=$1 AND l.locktype='advisory' AND l.granted) AS held`, [submitPid]);
+      expect(held?.held).toBe(true);
+      // …and the Б2 request row is still FREE. Under the old order the resolver had
+      // already locked it before reaching the document, so this probe failed with 55P03
+      // and the pair `document ↔ request` was reachable.
+      const probe = await fixture.migrator.connect();
+      try {
+        expect(await sqlStateOf(() => probe.query(
+          'SELECT 1 FROM foundation.requests WHERE id=$1 FOR UPDATE NOWAIT', [requestId]))).toBe('NO_ERROR');
+      } finally { probe.release(); }
+      await blocker.query('ROLLBACK');
+      const outcome = await pending;
+      // The decision really was Б2, so the request row IS the row the old order locked.
+      expect(outcome.rule).toBe('B2');
+      expect(outcome.identityId).toBe(owner.identityId);
+      expect(outcome.consentId).toBeTruthy();
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      blocker.release();
+    }
   });
 });

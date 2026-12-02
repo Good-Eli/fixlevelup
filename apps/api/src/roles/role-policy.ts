@@ -1,8 +1,8 @@
 import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import {
-  GEO_SCOPE_CONTRACT, isCapability, isGeoCapability, isP03Capability, isP04Capability, isP05Capability, isPermissionCode,
-  P03_CAPABILITY_METADATA, P04_SCOPE_CONTRACT, P05_CAPABILITIES, P05_MODULE, P05_SCOPE_CONTRACT, p04Module, PERMISSION_CONTRACT,
-  PERMISSION_CODES, PROTECTED_CAPABILITIES,
+  GEO_SCOPE_CONTRACT, isCapability, isDerivedOnlyCapability, isGeoCapability, isP03Capability, isP04Capability,
+  isP05Capability, isPermissionCode, P03_CAPABILITY_METADATA, P04_SCOPE_CONTRACT, P05_CAPABILITIES, P05_MODULE,
+  P05_SCOPE_CONTRACT, p04Module, PERMISSION_CONTRACT, PERMISSION_CODES, PROTECTED_CAPABILITIES,
 } from '../authz/capability.js';
 import type { GeoCapability, GrantScope, P05Capability, PermissionCode } from '../authz/capability.js';
 import { isSystemAdmin } from '../authz/authorization.service.js';
@@ -12,6 +12,19 @@ import { holdsGlobalP04, p04GrantableScopes } from '../authz/p04-grants.js';
 import { p05GrantableScopes } from '../authz/p05-grants.js';
 
 export interface RoleGrant { code: PermissionCode; scope: GrantScope }
+/**
+ * The exact refusal of a derived-only P05 grant (contract P07-03 §1 O4, §3 D71).
+ *
+ * `requests.preliminary.read` is computed from the live role and the current city
+ * assignment, so a stored row would be a second, staler source of the same fact. The
+ * generic 403 said only "no"; a caller (and the client) needs to know that the grant is
+ * not delegable at all rather than that this actor may not delegate it.
+ */
+export const P05_GRANT_DERIVED_ONLY = 'P05_GRANT_DERIVED_ONLY' as const;
+export class DerivedOnlyGrantError extends ForbiddenException {
+  readonly code = P05_GRANT_DERIVED_ONLY;
+  constructor() { super(P05_GRANT_DERIVED_ONLY); this.name = 'DerivedOnlyGrantError'; }
+}
 export interface PermissionDto extends RoleGrant {
   description: string; module: string; protected: boolean;
   /** Every scope this code may legally carry. `scope` above is kept for existing clients
@@ -82,6 +95,9 @@ export function permissionReplacement(body: unknown): PermissionReplacement {
     const entry = fields(item, ['code', 'scope']);
     const code = entry['code'];
     if (!Object.hasOwn(entry, 'code') || !Object.hasOwn(entry, 'scope') || !isPermissionCode(code) || seen.has(code)) { throw new BadRequestException(); }
+    // Refused before the scope check: a derived-only code has NO storable scope, and the
+    // reason is the code itself, not this body's scope value.
+    if (isDerivedOnlyCapability(code)) { throw new DerivedOnlyGrantError(); }
     const scope = entry['scope'];
     // Parsing accepts every contract scope; the target-role and actor rules are applied
     // against the locked snapshot in checkReplacement.
@@ -141,6 +157,11 @@ function holdsGlobalGeo(actor: AccessView, code: GeoCapability): boolean {
 export function checkReplacement(actor: AccessView, target: EffectiveRole, catalog: readonly PermissionDto[],
   current: readonly RoleGrant[], desired: readonly RoleGrant[], revokeP05: readonly P05Capability[] = []): void {
   if (!isSystemAdmin(actor.role)) { throw new ForbiddenException(); }
+  // A derived-only code is storable on NO role, so this is decided before any actor or
+  // target reasoning: the refusal names the rule, not a delegation the actor lacks.
+  for (const grant of desired) {
+    if (isDerivedOnlyCapability(grant.code)) { throw new DerivedOnlyGrantError(); }
+  }
   const targetAdmin = isSystemAdmin(target);
   if (targetAdmin && PROTECTED_CAPABILITIES.some((code) => !desired.some((g) => g.code === code))) { throw new ForbiddenException(); }
   // P05 is a closed, operator-provisioned surface. The ordinary release composition

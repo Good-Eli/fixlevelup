@@ -57,7 +57,13 @@ export type ActorClass = 'F' | 'S' | 'T' | 'C' | 'System' | 'F+CLAIMANT';
 export type CommandName =
   | 'CreateCallback' | 'CreateRepair' | 'StartReview' | 'ConvertCallback' | 'ChangeDetails'
   | 'RecordCoverageAssessment' | 'ChangeContact' | 'ChooseCallback' | 'WithdrawPhonePermission'
-  | 'ReadyForDispatch' | 'CancelRequest';
+  | 'ReadyForDispatch' | 'CancelRequest'
+  // P07-03a/03b: the three commands that became executable in this build.
+  // `CompleteChannelLink` is the W → MANAGER_REVIEW transition of the original F
+  // session; `ConfirmPhoneCallback` and `BindPhoneRequestEndpoint` are same-state
+  // commands that only add evidence (a staff callback attestation, a verified
+  // private endpoint) and therefore keep the request status.
+  | 'CompleteChannelLink' | 'ConfirmPhoneCallback' | 'BindPhoneRequestEndpoint';
 
 /**
  * §6.2 late commands: normatively allowed later, never executable here. The list
@@ -66,7 +72,7 @@ export type CommandName =
  */
 export type LateCommandName =
   // channel link / endpoint binding
-  | 'CompleteChannelLink' | 'BindAdditionalRequestEndpoint' | 'RequireChannelLink'
+  | 'BindAdditionalRequestEndpoint' | 'RequireChannelLink'
   // assignment and appointment
   | 'Assign' | 'Acknowledge' | 'ConfirmAppointment' | 'RequestReschedule'
   | 'Reschedule' | 'Reassign' | 'Revoke' | 'Decline'
@@ -102,7 +108,7 @@ export type RegistryCommand = CommandName | LateCommandName;
  * treat the whole command name as late (or as executable).
  */
 export const LATE_COMMANDS: readonly LateCommandName[] = Object.freeze([
-  'CompleteChannelLink', 'BindAdditionalRequestEndpoint', 'RequireChannelLink',
+  'BindAdditionalRequestEndpoint', 'RequireChannelLink',
   'Assign', 'Acknowledge', 'ConfirmAppointment', 'RequestReschedule',
   'Reschedule', 'Reassign', 'Revoke', 'Decline',
   'Depart', 'Arrive', 'StartDiagnostics',
@@ -390,10 +396,18 @@ export const REGISTRY: readonly CommandSpec[] = [
   // and MANAGER_REVIEW→the corresponding W (only after a proven choice change
   // before the visit) = RequireChannelLink S. The C class therefore has NO
   // MANAGER_REVIEW cell.
-  lateRow({
+  //
+  // P07-03a made `CompleteChannelLink` EXECUTABLE. Its row stays at this position,
+  // because the first 16 rows are the frozen P05 §6.1 prefix, but its FORM is now an
+  // ordinary executable row: `awaitDependency: null`, `branch: null` and no
+  // `AWAIT_DEPENDENCY`. The name also left `LATE_COMMANDS`/`LateCommandName`, which
+  // is why that list has 48 names: it is the inventory of names with NO executable
+  // cell, and `ChooseCallback`/`CancelRequest` were never in it.
+  {
     command: 'CompleteChannelLink', actors: ['F+CLAIMANT'], from: W_STATUSES,
-    to: ['MANAGER_REVIEW'], awaitDependency: DEP_CHANNEL,
-  }),
+    requiresType: null, to: ['MANAGER_REVIEW'], targetSelector: null,
+    resultingType: null, decision: 'EXECUTABLE', awaitDependency: null, branch: null,
+  },
   lateRow({
     command: 'BindAdditionalRequestEndpoint', actors: ['F+CLAIMANT'], from: NON_TERMINAL_STATUSES,
     awaitDependency: DEP_CHANNEL,
@@ -634,6 +648,25 @@ export const REGISTRY: readonly CommandSpec[] = [
     command: 'ExpireWaitingLink', actors: ['System'], from: W_STATUSES,
     awaitDependency: DEP_EXPIRE,
   }),
+
+  /* --------------------------- P07-03b commands --------------------------- */
+  // Two same-state commands, added at the END so the P05 prefix and every late row
+  // above keep their positions. Both are non-terminal → SAME: they add evidence
+  // (a staff callback attestation; a verified private endpoint of a phone request)
+  // and raise the version, never the status. They are executable, so neither name
+  // is in `LATE_COMMANDS`.
+  {
+    command: 'ConfirmPhoneCallback', actors: ['S'], from: NON_TERMINAL_STATUSES,
+    requiresType: 'REPAIR', to: null, targetSelector: null,
+    resultingType: null, decision: 'EXECUTABLE', awaitDependency: null, branch: null,
+  },
+  {
+    // D73: the phone request is bound to the bot by its OWN command, not by the
+    // later `BindAdditionalRequestEndpoint` cell of §6.2, which stays late.
+    command: 'BindPhoneRequestEndpoint', actors: ['C'], from: NON_TERMINAL_STATUSES,
+    requiresType: 'REPAIR', to: null, targetSelector: null,
+    resultingType: null, decision: 'EXECUTABLE', awaitDependency: null, branch: null,
+  },
 ];
 
 export interface RegistryQuery {

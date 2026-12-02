@@ -19,7 +19,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import type { PoolClient } from 'pg';
-import { bindEndpoint, createEndpoint, createRequestWithEvent, p07DatabaseIntegration, startP07Database } from './p07-fixture.js';
+import { bindEndpoint, createChannelConsent, createEndpoint, createRequestWithEvent, p07DatabaseIntegration,
+  startP07Database } from './p07-fixture.js';
 import type { ConnectionRow, P07Fixture } from './p07-fixture.js';
 import type { KeyringConfig } from '../src/requests/crypto/keyring.js';
 import type { PayloadKeySlots } from '../src/requests/crypto/payload-key-directory.js';
@@ -136,6 +137,113 @@ p07DatabaseIntegration('P07-02 reissue (Б4)', () => {
   /** A request the manager accepted — the operation the verdict is bound to. */
   async function acceptedRequest(): Promise<string> { return await createRequestWithEvent(fixture); }
 
+  /**
+   * A channel request belonging to an ISOLATED history.
+   *
+   * The origin guard admits exactly three reviewed chains, and the effect guard admits a
+   * `C`/`CreateRepair` either through an ownership period of the origin identity or through
+   * the `ISOLATED` decision that created it. A history isolated before the review holds no
+   * number by definition, so the fixture's `createChannelRequest` — which always opens a
+   * period — would seed a state the isolation itself denies. This builder writes the same
+   * aggregate, naming the isolation decision instead of a period.
+   */
+  async function isolatedRequest(input: { readonly endpointId: string; readonly bindingId: string;
+    readonly identityId: string; readonly digest: Buffer }): Promise<string> {
+    const requestId = randomUUID();
+    const customerId = randomUUID();
+    const eventId = randomUUID();
+    const correlationId = randomUUID();
+    const auditId = randomUUID();
+    const outboxId = randomUUID();
+    const categoryId = randomUUID();
+    const categoryVersionId = randomUUID();
+    const sourceEntryId = randomUUID();
+    const sourceVersionId = randomUUID();
+    const contactRevisionId = randomUUID();
+    const preferenceRevisionId = randomUUID();
+    const addressRevisionId = randomUUID();
+    const applianceRevisionId = randomUUID();
+    const proofId = randomUUID();
+    const details = JSON.stringify({ requestId, status: 'NEW', version: 1 });
+    const consentId = await createChannelConsent(fixture.migrator, fixture, { endpointId: input.endpointId });
+    await fixture.basis(async (client) => {
+      await client.query(`INSERT INTO foundation.catalog_directory_entries (id,kind,code)
+        VALUES ($1,'CATEGORY',$2)`, [categoryId, `p07-isolated-category-${categoryId.slice(0, 8)}`]);
+      await client.query(`INSERT INTO foundation.catalog_directory_versions (id,entry_id,version,title,reviewed_by)
+        VALUES ($1,$2,1,'Синтетическая категория',$3)`, [categoryVersionId, categoryId, fixture.staffId]);
+      await client.query('UPDATE foundation.catalog_directory_entries SET current_version_id=$2 WHERE id=$1',
+        [categoryId, categoryVersionId]);
+      await client.query(`INSERT INTO foundation.reference_entries (id,type,scope,city_id,code)
+        VALUES ($1,'REQUEST_SOURCE','COMPANY',NULL,$2)`, [sourceEntryId, `CHANNEL_${sourceEntryId.slice(0, 8)}`]);
+      await client.query(`INSERT INTO foundation.reference_entry_versions
+          (id,entry_id,type,city_id,version,label,valid_from,source_ref,reviewed_by)
+        VALUES ($1,$2,'REQUEST_SOURCE',NULL,1,'Синтетический канал',clock_timestamp(),'system:p07-isolated',NULL)`,
+      [sourceVersionId, sourceEntryId]);
+      await client.query('UPDATE foundation.reference_entries SET current_version_id=$2 WHERE id=$1',
+        [sourceEntryId, sourceVersionId]);
+      await client.query('INSERT INTO foundation.customers(id) VALUES ($1)', [customerId]);
+      await client.query(`INSERT INTO foundation.requests
+          (id,customer_id,city_id,intake_city_version_id,workflow_package_id,intake_policy_revision_id,type,status,
+            current_contact_revision_id,current_address_revision_id,current_appliance_revision_id,
+            current_preference_revision_id)
+        VALUES ($1,$2,$3,$4,$5,$5,'REPAIR','NEW',$6,$7,$8,$9)`,
+      [requestId, customerId, fixture.cityId, fixture.cityVersionId, fixture.policyId,
+        contactRevisionId, addressRevisionId, applianceRevisionId, preferenceRevisionId]);
+      for (const [id, kind] of [[contactRevisionId, 'CONTACT'], [addressRevisionId, 'ADDRESS'],
+        [applianceRevisionId, 'DETAILS']] as const) {
+        await client.query(`INSERT INTO foundation.request_payload_cells
+            (id,request_id,kind,revision,key_id,wrapped_dek,nonce,ciphertext,auth_tag,aad_context)
+          VALUES ($1,$2,$3,1,'payload-2026-01',$4,$5,$6,$7,$8)`,
+        [id, requestId, kind, Buffer.alloc(0), randomBytes(12), randomBytes(32), randomBytes(16),
+          'p05/payload/v1/synthetic']);
+      }
+      await client.query(`INSERT INTO foundation.request_contact_revisions
+          (id,request_id,revision,mode,payload_cell_id) VALUES ($1,$2,1,'MESSENGER',$1)`,
+      [contactRevisionId, requestId]);
+      await client.query(`INSERT INTO foundation.request_address_revisions
+          (id,request_id,revision,payload_cell_id) VALUES ($1,$2,1,$1)`, [addressRevisionId, requestId]);
+      await client.query(`INSERT INTO foundation.request_appliance_revisions
+          (id,request_id,revision,category_id,category_version_id,payload_cell_id)
+        VALUES ($1,$2,1,$3,$4,$1)`, [applianceRevisionId, requestId, categoryId, categoryVersionId]);
+      await client.query(`INSERT INTO foundation.request_preference_revisions
+          (id,request_id,revision,preferred_windows,contact_mode) VALUES ($1,$2,1,'[]'::jsonb,'MESSENGER')`,
+      [preferenceRevisionId, requestId]);
+      await client.query(`INSERT INTO foundation.request_intake_provenance
+          (request_id,source_entry_id,source_version_id) VALUES ($1,$2,$3)`,
+      [requestId, sourceEntryId, sourceVersionId]);
+      await client.query(`INSERT INTO foundation.request_events
+          (id,request_id,command,principal,operation,idempotency_key,actor_type,actor_channel_endpoint_id,
+            resulting_version,correlation_id,details)
+        VALUES ($1,$2,'CreateRepair',$3,'CreateRepair',$4,'C',$5,1,$6,$7::jsonb)`,
+      [eventId, requestId, `C:${input.endpointId}`, randomUUID(), input.endpointId, correlationId, details]);
+      await client.query(`INSERT INTO foundation.audit_logs(id,operation,correlation_id,details)
+        VALUES ($1,'CreateRepair',$2,$3::jsonb)`, [auditId, correlationId, details]);
+      await client.query(`INSERT INTO foundation.outbox_events(id,event_id,event_type,payload)
+        VALUES ($1,$2,'REQUEST_EFFECT_RECORDED',$3::jsonb)`,
+      [outboxId, eventId, JSON.stringify({ requestId, version: 1 })]);
+      await client.query(`INSERT INTO foundation.request_command_receipts
+          (event_id,request_id,version,correlation_id,command,key_id,fingerprint,resulting_status,audit_id,outbox_id)
+        VALUES ($1,$2,1,$3,'CreateRepair','hmac-2026-01',$4,'NEW',$5,$6)`,
+      [eventId, requestId, correlationId, randomBytes(32), auditId, outboxId]);
+      await client.query(`INSERT INTO foundation.channel_proofs
+          (id,connection_id,endpoint_id,method,number_digest,payload_sha256,sender_link_kind,issued_at,received_at,
+            valid_until,state)
+        VALUES ($1,$2,$3,'TG_CONTACT_REQUEST',$4,$5,'TG_USER_ID_MATCH',clock_timestamp()-interval '60 seconds',
+          clock_timestamp()-interval '30 seconds',clock_timestamp()+interval '10 minutes','FRESH')`,
+      [proofId, connection.id, input.endpointId, input.digest, randomBytes(32).toString('hex')]);
+      // A proof is born FRESH and only a transition may consume it.
+      await client.query(`UPDATE foundation.channel_proofs
+        SET state='CONSUMED',consumed_by_request_id=$2 WHERE id=$1 AND state='FRESH'`, [proofId, requestId]);
+      await client.query(`INSERT INTO foundation.request_channel_origins
+          (request_id,provider,connection_id,endpoint_id,identity_id,proof_id,consent_id,binding_id)
+        VALUES ($1,'TG',$2,$3,$4,$5,$6,$7)`,
+      [requestId, connection.id, input.endpointId, input.identityId, proofId, consentId, input.bindingId]);
+      await client.query(`INSERT INTO foundation.request_call_policies (request_id,mode,source,event_id)
+        VALUES ($1,'DO_NOT_CALL','CUSTOMER_CHANNEL',$2)`, [requestId, eventId]);
+    });
+    return requestId;
+  }
+
   /** The tuple a reviewer would have approved for this exact operation. */
   function approve(evidenceRef: string, overrides: Partial<ReissueVerdict> = {}): void {
     verdicts.set(evidenceRef, { staffId, cityId: fixture.cityId, requestId: randomUUID(),
@@ -220,19 +328,11 @@ p07DatabaseIntegration('P07-02 reissue (Б4)', () => {
     const first = await fixture.asRuntime((client) => decideContinuation(client, portsWithReissue,
       { claim: claim(newSubject, raw) }));
     expect(first.result.outcome).toBe('ISOLATED');
-    // The request they created before the review keeps its ORIGINAL attribution.
-    const requestId = await acceptedRequest();
-    const { createChannelConsent, createProof } = await import('./p07-fixture.js');
-    const consentId = await createChannelConsent(fixture.migrator, fixture, { endpointId: first.endpointId });
-    const originProofId = await createProof(fixture.migrator, { connection, endpointId: first.endpointId,
-      digest: numberDigest(KEYS, ENVIRONMENT, normalizeE164(raw)).digest });
-    await fixture.basis(async (client) => {
-      await client.query(`INSERT INTO foundation.request_channel_origins
-          (request_id,provider,connection_id,endpoint_id,identity_id,proof_id,consent_id,binding_id)
-        VALUES ($1,'TG',$2,$3,$4,$5,$6,$7)`,
-      [requestId, connection.id, first.endpointId, first.result.identityId, originProofId, consentId,
-        first.bindingId]);
-    });
+    // The request they created before the review keeps its ORIGINAL attribution. The
+    // origin is admitted only inside a reviewed chain, and an isolated history holds no
+    // number period, so the aggregate names the isolation decision instead.
+    const requestId = await isolatedRequest({ endpointId: first.endpointId, bindingId: first.bindingId,
+      identityId: first.result.identityId, digest: numberDigest(KEYS, ENVIRONMENT, normalizeE164(raw)).digest });
     const differentSubject = subject();
     const differentEndpoint = await createEndpoint(fixture.migrator, connection, differentSubject);
     const wrongEvidence = randomUUID();

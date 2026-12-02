@@ -24,9 +24,9 @@ import { P05_CHAIN_FUNCTIONS, P05_CHAIN_TABLES, S3_CODES } from './p05-profile-c
 
 type CatalogClient = Pick<Client, 'query'>;
 
-export const P07_HEAD = '20261202000200_p07_link_confirmations_number_change';
+export const P07_HEAD = '20261203000200_p07_preliminary_phone_intake';
 
-/** Tables created by migrations 025–030 and extended by the P07-02 slices. */
+/** Tables created by migrations 025–030 and extended by the P07-02/P07-03 slices. */
 export const P07_TABLES = Object.freeze([
   'channel_connections', 'channel_endpoints', 'phone_identities', 'phone_identity_numbers',
   'endpoint_bindings', 'channel_proofs', 'identity_activity', 'request_channel_origins',
@@ -36,6 +36,16 @@ export const P07_TABLES = Object.freeze([
   // P07-02b (033).
   'channel_link_confirmations', 'channel_link_proof_presentations', 'identity_number_changes',
   'channel_binding_consent_changes', 'number_action_proof_uses',
+  // P07-03a (034): the one-time web link, its single completion, the temporary
+  // candidate snapshot and the append-only link journal.
+  'channel_link_challenges', 'channel_link_completions', 'channel_link_candidate_payloads',
+  'channel_link_operations',
+  // P07-03b (035): the self-call draft and its code, the city queue, the phone
+  // invitation, the contact attestations and the queue command journal.
+  'intake_preliminary_requests', 'intake_preliminary_payloads', 'intake_preliminary_contexts',
+  'intake_call_codes', 'intake_call_throttle_buckets', 'intake_preliminary_match_attempts',
+  'intake_preliminary_conversions', 'request_phone_link_challenges',
+  'request_contact_attestations', 'intake_call_operations', 'intake_preliminary_file_cleanup',
 ]);
 
 /** Guard and lock-key functions the P07 slice owns. */
@@ -48,14 +58,34 @@ export const P07_FUNCTIONS = Object.freeze([
   'p07_add_calendar_months', 'p07_endpoint_lock_key',
   // P07-02b (033): the two guards of the confirmation request and its presentations.
   'channel_link_confirmations_guard', 'channel_link_proof_presentations_guard',
+  // P07-03a (034): the link transition guard, the saved-choice guard, the
+  // temporary-snapshot guard, the completion guard, the candidate-pair invariant,
+  // the reverse origin guard, and the two procedures the runtime may call.
+  'channel_link_challenges_guard', 'channel_link_challenges_choice_guard',
+  'channel_link_candidate_payloads_guard',
+  'channel_link_completions_guard', 'channel_link_candidate_pair_guard',
+  'request_channel_origins_chain_guard',
+  'channel_link_clear_candidate', 'channel_link_expire',
+  // P07-03b (035): the draft, code, invitation and attestation guards, the reciprocal
+  // conversion-edge guard, the derived-only storage ban and the narrow purge procedure.
+  'intake_preliminary_requests_guard', 'intake_preliminary_payloads_guard',
+  'intake_call_codes_guard', 'request_phone_link_challenges_guard',
+  'request_contact_attestations_guard', 'intake_preliminary_conversions_guard',
+  'request_files_preliminary_guard',
+  'request_role_permissions_derived_only_guard', 'intake_preliminary_contexts_guard',
+  'intake_preliminary_purge', 'intake_preliminary_maintain',
 ]);
 
 /**
- * The permission catalogue rows the intake path actually consults. Re-exported from
- * the S3 list rather than re-typed: two hand-kept lists drift, and a drifted list
- * silently weakens the fact.
+ * The permission catalogue rows the intake path actually consults.
+ *
+ * The seven historical codes are re-exported from the S3 list rather than re-typed:
+ * two hand-kept lists drift, and a drifted list silently weakens the fact. The
+ * derived-only code of D71/D72 is appended explicitly, because its row is part of the
+ * physical contract too — a deactivated or missing `requests.preliminary.read` row
+ * removes the whole queue capability, and a pin that ignored it would not notice.
  */
-export const P07_CATALOG_CODES = S3_CODES;
+export const P07_CATALOG_CODES = Object.freeze([...S3_CODES, 'requests.preliminary.read']);
 
 /** The one sequence the intake write path depends on. */
 export const P07_SEQUENCES = Object.freeze(['request_public_numbers']);
@@ -113,6 +143,8 @@ export const P07_MIGRATIONS = Object.freeze([
   '20261201000600_p07_acl',
   '20261201000700_p07_request_effect_actor_guard',
   '20261202000100_p07_identity_continuations',
+  '20261202000200_p07_link_confirmations_number_change',
+  '20261203000100_p07_channel_link',
   P07_HEAD,
 ]);
 /**
@@ -123,7 +155,7 @@ export const P07_MIGRATIONS = Object.freeze([
 export const P07_EXPECTED_MIGRATION_COUNT = 24 + P07_MIGRATIONS.length;
 
 /** SHA-256 of the reviewed migration name:checksum entries, sorted by name and joined by LF. */
-export const P07_HISTORY_MANIFEST_DIGEST = '14193156a22feb331e14d92790163e1002ca52449342b51c3af62a00c6d8a931';
+export const P07_HISTORY_MANIFEST_DIGEST = 'af200d27320f1f70221832857d53f59d9e0acaa383678dfe24583c7dfbccca56';
 
 const P07_SQL = `WITH tables AS (
     SELECT * FROM pg_class WHERE relnamespace='foundation'::regnamespace AND relname=ANY($1::text[])
@@ -523,8 +555,8 @@ const P07_ENFORCEMENT_SQL = `WITH tables AS (
  * granted to the two roles). An empty pin is a refusal, not a pass.
  */
 const P07_PINS = Object.freeze({
-  metadata: 'd47617b1e068eef38051ddfea42f5b5a588e26ac82ab388dee4eb1cd31535f86',
-  enforcement: '19cd4b5ce209e5d5ecb6cfef77facf091f316c374e304458637b7e56861e68ed',
+  metadata: '7fa135a1b0017bce194c60189c89cc3559cb2215e4319dd4e0e6c183f956f610',
+  enforcement: '97f66f085ef2324e2c6bbf8f84ee05e7ee8b8af05852ede2260b08075b5e9d94',
 });
 
 export const P07_PHYSICAL_CONTRACT_DIGEST = createHash('sha256')

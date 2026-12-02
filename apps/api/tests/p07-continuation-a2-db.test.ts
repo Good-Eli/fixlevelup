@@ -16,8 +16,8 @@ import { RequestFailure } from '../src/requests/intake/errors.js';
 import { createRequestRow, writeAddress, writeAppliance, writeChannelPreference, writeContact } from '../src/requests/intake/store.js';
 import { decide } from '../src/requests/workflow/registry.js';
 import {
-  bindEndpoint, createCatalog, createChannelConsent, createConnection, createEndpoint, createIdentity, createProof,
-  createRequestWithEvent, p07DatabaseIntegration, startP07Database,
+  bindEndpoint, createCatalog, createChannelConsent, createChannelRequest, createConnection, createEndpoint,
+  createIdentity, createProof, p07DatabaseIntegration, startP07Database,
 } from './p07-fixture.js';
 import type { ConnectionRow, P07Fixture, Sql } from './p07-fixture.js';
 
@@ -158,19 +158,20 @@ p07DatabaseIntegration('P07 A2 for isolated histories', () => {
 
   it('returns the isolated endpoint’s request but not the number owner’s history', async () => {
     const { owner, receipt, origin } = await submitIsolated('tg-a2-local-history', '+12025550112');
-    const ownerRequestId = await createRequestWithEvent(fixture);
     // Seed this projection after A2 so an OPEN owner request cannot trigger B2 instead of isolation.
-    const ownerOrigin = await fixture.basis(async (client) => {
-      const endpointId = await createEndpoint(client, connection, 'tg-a2-number-owner');
-      const bindingId = await bindEndpoint(client, { endpointId, identityId: owner.identityId, provider: 'TG' });
-      const consentId = await createChannelConsent(client, fixture, { endpointId });
-      const proofId = await createProof(client, { connection, endpointId, digest: owner.digest });
-      const ownerOrigin = { endpointId, bindingId, consentId, proofId, identityId: owner.identityId };
-      await client.query(`UPDATE foundation.channel_proofs SET state='CONSUMED',consumed_by_request_id=$2 WHERE id=$1`,
-        [proofId, ownerRequestId]);
-      await insertOrigin(client, ownerRequestId, ownerOrigin);
-      return ownerOrigin;
-    });
+    const ownerEndpointId = await createEndpoint(fixture.migrator, connection, 'tg-a2-number-owner');
+    const ownerBindingId = await bindEndpoint(fixture.migrator, { endpointId: ownerEndpointId,
+      identityId: owner.identityId, provider: 'TG' });
+    const ownerConsentId = await createChannelConsent(fixture.migrator, fixture, { endpointId: ownerEndpointId });
+    // An origin is admitted only inside a reviewed chain, so the owner's request is the
+    // fixture's complete C `CreateRepair` aggregate: the owner holds the open period of
+    // this number, which is exactly the chain the guard re-checks.
+    const ownerProofId = randomUUID();
+    const ownerRequestId = await createChannelRequest(fixture, { connectionId: connection.id,
+      endpointId: ownerEndpointId, identityId: owner.identityId, bindingId: ownerBindingId,
+      proofId: ownerProofId, consentId: ownerConsentId, numberDigest: owner.digest, provider: 'TG' });
+    const ownerOrigin = { endpointId: ownerEndpointId, bindingId: ownerBindingId, consentId: ownerConsentId,
+      proofId: ownerProofId, identityId: owner.identityId };
     const { rows: [ownerRequest] } = await fixture.migrator.query<{ public_number: string }>(
       'SELECT public_number::text FROM foundation.requests WHERE id=$1', [ownerRequestId]);
     if (!ownerRequest) { throw new Error('Missing owner request'); }

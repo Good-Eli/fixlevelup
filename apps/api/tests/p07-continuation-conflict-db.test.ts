@@ -4,14 +4,16 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { P07ChannelContext, P07ChannelProof } from '@fixlevelup/p03-contracts/p07';
 import type { KeyringConfig } from '../src/requests/crypto/keyring.js';
 import type { PayloadKeySlots } from '../src/requests/crypto/payload-key-directory.js';
-import { activeBindingOf, decideContinuation, openPeriodOf, recordReissue } from '../src/requests/identity/continuation.js';
+import { activeBindingOf, confirmedOriginOwnership, decideContinuation, openPeriodOf,
+  recordReissue } from '../src/requests/identity/continuation.js';
 import type { ChannelClaim, ContinuationPorts, ReissueVerdict } from '../src/requests/identity/continuation.js';
 import { normalizeE164, numberDigest } from '../src/requests/identity/number.js';
 import { RequestFailure } from '../src/requests/intake/errors.js';
+import { requireProof } from '../src/requests/intake/channel.js';
 import type { RequestFailureCode } from '../src/requests/intake/errors.js';
 import {
-  bindEndpoint, createConnection, createEndpoint, createIdentity, createProof, createRequestWithEvent,
-  p07DatabaseIntegration, startP07Database,
+  bindEndpoint, createChannelConsent, createChannelRequest, createConnection, createEndpoint, createIdentity,
+  createProof, createRequestWithEvent, p07DatabaseIntegration, startP07Database,
 } from './p07-fixture.js';
 import type { ConnectionRow, P07Fixture } from './p07-fixture.js';
 
@@ -85,6 +87,56 @@ p07DatabaseIntegration('P07 continuation conflicts', () => {
              (SELECT count(*) FROM foundation.identity_activity)::int AS activity`);
     return row;
   }
+
+  /**
+   * §2.4: the real А1 basis, not a scripted stub.
+   *
+   * It must be built from confirmed evidence only: an origin whose binding is still the
+   * ACTIVE binding of that endpoint and identity, and whose proof carries the presented
+   * number's digest. A foreign endpoint contributes nothing, so the ordinary decision
+   * stands instead of a conflict the caller cannot justify.
+   */
+  it('derives the А1 ownership basis from confirmed origin evidence only', async () => {
+    const claim = claimFor('tg-confirmed-owner', '+12025550111');
+    const owner = await openOwnership(claim.proof.number);
+    const claimNumber = requireProof(ports.ring, claim.context, claim.proof);
+    const endpointId = await createEndpoint(fixture.migrator, connection,
+      `tg-owner-${randomUUID()}`);
+    const bindingId = await bindEndpoint(fixture.migrator, { endpointId,
+      identityId: owner.identityId, provider: connection.provider });
+    const consentId = await createChannelConsent(fixture.migrator, fixture, { endpointId });
+    const proofId = randomUUID();
+    await createChannelRequest(fixture, { connectionId: connection.id, endpointId,
+      identityId: owner.identityId, bindingId, proofId, consentId,
+      numberDigest: digestOf(claim.proof.number).digest });
+    // The basis names the identity the confirmed edge belongs to.
+    expect(await fixture.basis((client) => confirmedOriginOwnership().resolve(client, {
+      number: claimNumber, endpointId }))).toEqual({ kind: 'SINGLE', identityId: owner.identityId });
+    // An endpoint with no confirmed edge contributes NO basis, so P07-02 decides normally
+    // instead of being handed a conflict it cannot justify.
+    const stranger = await createEndpoint(fixture.migrator, connection, `tg-stranger-${randomUUID()}`);
+    expect(await fixture.basis((client) => confirmedOriginOwnership().resolve(client, {
+      number: claimNumber, endpointId: stranger }))).toBeUndefined();
+    // A different number has no confirmed edge either: the digest is part of the basis.
+    expect(await fixture.basis((client) => confirmedOriginOwnership().resolve(client, {
+      number: { ...claimNumber, digest: digestOf('+12025550199').digest }, endpointId })))
+      .toBeUndefined();
+    // The endpoint is then re-bound to a DIFFERENT identity: the confirmed edge still names
+    // the old owner, so the basis must report the conflict instead of answering for the
+    // newcomer (§3.5). This is the case the resolver refuses as IDENTITY_CONFLICT.
+    const intruder = await fixture.basis((client) => createIdentity(client, {
+      digest: digestOf('+12025550188').digest, digestKeyId: 'digest-2026-01' }));
+    await fixture.basis(async (client) => {
+      await client.query(`UPDATE foundation.endpoint_bindings
+        SET state='REVOKED', binding_version=binding_version+1, revoke_reason='CUSTOMER'
+        WHERE id=$1`, [bindingId]);
+    });
+    await bindEndpoint(fixture.migrator, { endpointId, identityId: intruder.identityId,
+      provider: connection.provider });
+    expect(await fixture.basis((client) => confirmedOriginOwnership().resolve(client, {
+      number: claimNumber, endpointId })))
+      .toEqual({ kind: 'FOREIGN', identityId: owner.identityId });
+  });
 
   it('isolates a never-bound endpoint when only the ownership basis is ambiguous', async () => {
     const claim = claimFor('tg-ambiguous-owner', '+12025550101');

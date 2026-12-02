@@ -68,6 +68,10 @@ export const EXCLUDED_P07_MIGRATIONS = Object.freeze([
   '20261201000700_p07_request_effect_actor_guard',
   '20261202000100_p07_identity_continuations',
   '20261202000200_p07_link_confirmations_number_change',
+  // P07-03a: the one-time web channel link and its append-only journal.
+  '20261203000100_p07_channel_link',
+  // P07-03b: the self-call code, the city queue, the phone invitation and its attestations.
+  '20261203000200_p07_preliminary_phone_intake',
 ]);
 const P05_CHAIN_LENGTH = PINNED_COUNT + EXCLUDED_P05_MIGRATIONS.length;
 const P07_01_CHAIN_LENGTH = 31;

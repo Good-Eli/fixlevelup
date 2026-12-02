@@ -16,7 +16,9 @@
  *
  *   1. **One lock order.** connection → number → endpoint → rows (§3.6). Every P07
  *      slice walks it, so a continuation and an intake of the same number serialise
- *      instead of deadlocking in opposite directions.
+ *      instead of deadlocking in opposite directions. The consent document is a global
+ *      external fence and is taken here BEFORE any request row, so no caller can invert
+ *      the `document ↔ request` pair on its own.
  *   2. **A reissue is checked BEFORE the open period** (§3.4, D57). After a reissue the
  *      open period belongs to somebody else; reading it first would hand a stranger's
  *      history to the new holder. The signal is the CLOSED period with
@@ -49,9 +51,11 @@ import type { P07ChannelContext, P07ChannelProof } from '@fixlevelup/p03-contrac
 import { canonicalJson } from '../../infrastructure/admission/proof.js';
 import type { KeyringConfig } from '../crypto/keyring.js';
 import { idempotencyHmac, verifyIdempotencyHmac } from '../crypto/payload-cipher.js';
+import { bindingSuccessorCtes } from './binding-successors.js';
 import type { PayloadKeySlots } from '../crypto/payload-key-directory.js';
 import { NUMBER_LOCK_SPACE } from './number.js';
 import { deny, RequestFailure } from '../intake/errors.js';
+import { lockConsent } from '../intake/basis.js';
 import { lockChannelEndpoint, lockConnection, recordProof, requireProof, resolveBinding, resolveIdentity,
   touchChannelEndpoint, touchIdentityActivity } from '../intake/channel.js';
 import type { ResolvedNumber } from '../intake/channel.js';
@@ -641,6 +645,105 @@ export interface OwnershipBasisPort {
 }
 
 /**
+ * §2.4: the trusted ownership basis А1 hands to the P07-02 resolver.
+ *
+ * The basis is built ONLY from evidence that was already recorded and confirmed. It is
+ * deliberately NOT restricted to open requests: §2.4 says "ранее зафиксированных
+ * подтверждённых origin и актуального binding" — a confirmed history whose request has
+ * since closed is still evidence of who owned the number, and dropping it would hand a
+ * number back to whoever presents it next.
+ *
+ * The evidence must still be ALIVE, though, because a stale edge is not a basis:
+ *
+ *   * the binding named by the origin must be the ACTIVE binding of that very endpoint
+ *     and identity, so a revoked or re-bound account contributes nothing;
+ *   * the proof must belong to that endpoint and carry the presented number's digest;
+ *   * an А3 origin (one that names its creating event) must still hold its
+ *     `CLIENT_CONFIRMED` attestation ON THE CURRENT contact revision and must not have
+ *     been superseded by a revoked consent — otherwise the customer withdrew exactly the
+ *     confirmation that edge was built on.
+ *
+ * The CURRENT candidate and the number typed into F are never part of the basis: they are
+ * what is being decided, so admitting them would let a claim vouch for itself. The port is
+ * READ-ONLY and takes no lock of its own; the caller already holds the §5.1.2 fences for
+ * the rows this reads.
+ *
+ * The verdict distinguishes the three outcomes the resolver needs:
+ *   * `undefined` — no confirmed basis, so the ordinary P07-02 decision stands;
+ *   * `FOREIGN` — the basis names an identity OTHER than the endpoint's current binding,
+ *     which is the conflict §3.5 refuses;
+ *   * `SINGLE` — the basis agrees with the endpoint's own binding;
+ *   * `AMBIGUOUS` — the confirmed evidence contradicts itself, and the caller must refuse
+ *     rather than pick one of two identities that both claim the number.
+ */
+export function confirmedOriginOwnership(): OwnershipBasisPort {
+  return {
+    resolve: async (client, input) => {
+      const { rows } = await client.query<{ identity_id: string }>(`
+        SELECT DISTINCT origin.identity_id
+          FROM foundation.request_channel_origins origin
+          JOIN foundation.requests request ON request.id=origin.request_id
+         WHERE origin.endpoint_id=$1
+           AND origin.proof_id IS NOT NULL
+           AND origin.binding_id IS NOT NULL
+           AND EXISTS (SELECT FROM foundation.channel_proofs proof
+                 WHERE proof.id=origin.proof_id AND proof.endpoint_id=origin.endpoint_id
+                   AND proof.number_digest=$2::bytea)
+           AND (origin.created_event_id IS NULL OR (
+                 EXISTS (SELECT FROM foundation.request_contact_attestations attestation
+                   WHERE attestation.request_id=origin.request_id
+                     AND attestation.event_id=origin.created_event_id
+                     AND attestation.proof_id=origin.proof_id
+                     AND attestation.contact_revision_id=request.current_contact_revision_id
+                     AND attestation.state='CLIENT_CONFIRMED' AND attestation.source='CHANNEL')
+                 -- The withdrawal must be the withdrawal of THIS origin's consent. Joining
+                 -- on the endpoint alone would discard every А3 whose endpoint ever had a
+                 -- consent revoked, including one confirmed again afterwards.
+                 AND NOT EXISTS (SELECT FROM foundation.consent_records revoked
+                   WHERE revoked.supersedes_id=origin.consent_id
+                     AND revoked.purpose='REQUEST_PROCESSING')))`,
+      [input.endpointId, input.number.digest]);
+      const identities = [...new Set(rows.map((row) => row.identity_id))];
+      // No confirmed evidence: the ordinary decision of P07-02 applies.
+      if (identities.length === 0) { return undefined; }
+      // Conflicting confirmed evidence is not a basis: refuse rather than pick a side.
+      if (identities.length > 1) { return { kind: 'AMBIGUOUS' }; }
+      const [identityId] = identities;
+      if (identityId === undefined) { return undefined; }
+      const { rows: [own] } = await client.query<{ id: string; identity_id: string }>(
+        `SELECT id,identity_id FROM foundation.endpoint_bindings
+          WHERE endpoint_id=$1 AND state='ACTIVE'`, [input.endpointId]);
+      // No live binding: nothing contradicts the confirmed evidence.
+      if (!own) { return { kind: 'SINGLE', identityId }; }
+      if (own.identity_id === identityId) { return { kind: 'SINGLE', identityId }; }
+      /*
+       * The endpoint is now bound to a DIFFERENT identity. That is either the conflict
+       * §3.5 refuses, or a LAWFUL Б3.1 continuation: the customer proved they own the
+       * prior account, so the old binding was revoked `CONTINUATION` and replaced by one
+       * for the confirmed identity. In the second case the confirmed evidence has not
+       * been contradicted — it has been superseded by the very confirmation it led to,
+       * and answering FOREIGN would block the lawful path it created.
+       *
+       * `binding_chain` is the reviewed graph of those lawful same-endpoint successors
+       * (D25), so an edge whose prior identity is the one this origin names, landing on
+       * the binding that is ACTIVE now, is exactly that supersession.
+       */
+      // NOTE the parameter order: `bindingSuccessorCtes('endpoint')` binds the endpoint as
+      // `$2`, so the endpoint must be the SECOND parameter here. The graph is RECURSIVE
+      // (`binding_chain` walks the replacement edges), which is why the keyword is
+      // `WITH RECURSIVE` — the same shape `history/store.ts` uses.
+      const { rows: [superseded] } = await client.query<{ prior_identity_id: string }>(
+        `WITH RECURSIVE ${bindingSuccessorCtes('endpoint')}
+         SELECT chain.prior_identity_id FROM binding_chain chain
+          WHERE chain.binding_id=$3 AND chain.prior_identity_id=$1`,
+      [identityId, input.endpointId, own.id]);
+      if (superseded) { return { kind: 'SINGLE', identityId: own.identity_id }; }
+      return { kind: 'FOREIGN', identityId };
+    },
+  };
+}
+
+/**
  * The number a binding currently stands for (§3.2 step 2).
  *
  * Two shapes, and they are different facts:
@@ -693,9 +796,11 @@ export interface DecideInput {
 /**
  * §3.2–§3.5 as ONE function, on the caller's transaction.
  *
- * The caller owns its own outer fences (city, consent, workflow) and its own
- * idempotency if it has one; this function takes exactly the P07 locks it needs, in the
- * global order, and writes the decision. It never writes a request: the intake path
+ * The caller owns its own outer fences (city, workflow) and its own idempotency if it
+ * has one; this function takes exactly the P07 locks it needs, in the global order, and
+ * writes the decision. The consent DOCUMENT fence belongs to that global order, so this
+ * function takes it too — before any request row — and a caller that needs the accepted
+ * text re-locks the row it already holds. It never writes a request: the intake path
  * does that with the state returned here, so the same rules serve both «create a
  * request» and «decide the history».
  *
@@ -714,6 +819,23 @@ export async function decideContinuation(client: PoolClient, ports: Continuation
 
   const endpoint = await lockChannelEndpoint(client, { id: randomUUID(), connectionId: connection.id,
     subject: context.subject });
+  /*
+   * The consent DOCUMENT is a GLOBAL external fence, not a property of any request, so it
+   * is taken HERE — after the advisory fences and the endpoint row, before the first
+   * request row of ANY caller (§3.6: advisory fences, then rows).
+   *
+   * Why here and not in the callers: C-submit, CONFIRM and Bind each reach the document
+   * later through `recordChannelConsent` / `lockLiveConsentDocument`, while the F paths
+   * fence the document before their request. Locking it after Б2's request row therefore
+   * produced the `request → document` vs `document → request` ABBA cycle, and taking it
+   * before the number lock would produce the mirror cycle with Bind, which locks the
+   * number first. One position for every resolver caller removes both. The row lock is
+   * reentrant within a transaction, so those later calls re-lock what is already held.
+   *
+   * The result is deliberately ignored: this is a FENCE, not a consent requirement. A
+   * caller that must prove the accepted text still refuses on its own.
+   */
+  await lockConsent(client);
   /*
    * §3.5: two contradictory fresh proofs of this endpoint. The refusal is taken BEFORE the
    * proof row and before every decision, so nothing at all is written — not even a proof

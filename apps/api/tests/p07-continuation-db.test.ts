@@ -15,7 +15,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { PoolClient } from 'pg';
-import { p07DatabaseIntegration, startP07Database } from './p07-fixture.js';
+import {
+  bindEndpoint, createChannelConsent, createChannelRequest, createEndpoint, p07DatabaseIntegration, startP07Database,
+} from './p07-fixture.js';
 import type { ConnectionRow, P07Fixture } from './p07-fixture.js';
 import type { KeyringConfig } from '../src/requests/crypto/keyring.js';
 import type { PayloadKeySlots } from '../src/requests/crypto/payload-key-directory.js';
@@ -134,39 +136,17 @@ p07DatabaseIntegration('P07-02 continuation rules', () => {
 
   /** An open request whose PROVENANCE is this identity — the Б2 ground. */
   async function ownOpenRequest(identityId: string, raw: string): Promise<string> {
-    // The request aggregate requires a durable command at its version, so the fixture
-    // builds the row through the SAME helper every P07 suite uses. The helper writes a
-    // `NEW` request, which is inside the OPEN set (§3.1) without any further edit.
-    const { createRequestWithEvent } = await import('./p07-fixture.js');
-    const requestId = await createRequestWithEvent(fixture);
-    await fixture.basis(async (client) => {
-      // The origin is the provenance of a request. Its other links are not read by the
-      // resolver, so the fixture names the minimum the FK graph requires.
-      const endpointId = randomUUID();
-      await client.query(`INSERT INTO foundation.channel_endpoints(id,connection_id,subject,state)
-        VALUES ($1,$2,$3,'ACTIVE')`, [endpointId, connection.id, `tg-origin-${endpointId.slice(0, 8)}`]);
-      const bindingId = randomUUID();
-      await client.query(`INSERT INTO foundation.endpoint_bindings
-          (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis)
-        VALUES ($1,$2,$3,1,'ACTIVE','ALLOWED','PLATFORM_UNRESTRICTED')`, [bindingId, endpointId, identityId]);
-      const proofId = randomUUID();
-      await client.query(`INSERT INTO foundation.channel_proofs
-          (id,connection_id,endpoint_id,method,number_digest,payload_sha256,sender_link_kind,issued_at,received_at,valid_until,state)
-        VALUES ($1,$2,$3,'TG_CONTACT_REQUEST',$4,$5,'TG_USER_ID_MATCH',now()-interval '2 min',now()-interval '1 min',now()+interval '10 min','FRESH')`,
-      [proofId, connection.id, endpointId, numberDigest(KEYS, ENVIRONMENT, normalizeE164(raw)).digest,
-        randomBytes(32).toString('hex')]);
-      const consentId = randomUUID();
-      await client.query(`INSERT INTO foundation.consent_records
-          (id,session_id,channel_endpoint_id,document_id,document_version_id,purpose,action,legal_basis,source,evidence_ref)
-        SELECT $1,NULL,$2,document_id,id,'REQUEST_PROCESSING','GIVEN',legal_basis,'CHANNEL',$3
-        FROM foundation.legal_document_versions WHERE id=$4`,
-      [consentId, endpointId, randomUUID(), fixture.consentDocumentVersionId]);
-      await client.query(`INSERT INTO foundation.request_channel_origins
-          (request_id,provider,connection_id,endpoint_id,identity_id,proof_id,consent_id,binding_id)
-        VALUES ($1,'TG',$2,$3,$4,$5,$6,$7)`,
-      [requestId, connection.id, endpointId, identityId, proofId, consentId, bindingId]);
-    });
-    return requestId;
+    // An origin is admitted only inside one of the three reviewed chains, so the request
+    // is built by the fixture's complete C `CreateRepair` aggregate instead of a bare row
+    // plus an origin. The helper writes a `NEW` request, which is inside the OPEN set
+    // (§3.1) without any further edit, and reuses the ownership period `ownedIdentity`
+    // opened for this number.
+    const endpointId = await createEndpoint(fixture.migrator, connection, `tg-origin-${randomUUID()}`);
+    const bindingId = await bindEndpoint(fixture.migrator, { endpointId, identityId, provider: connection.provider });
+    const consentId = await createChannelConsent(fixture.migrator, fixture, { endpointId });
+    return await createChannelRequest(fixture, { connectionId: connection.id, endpointId, identityId, bindingId,
+      proofId: randomUUID(), consentId, numberDigest: numberDigest(KEYS, ENVIRONMENT, normalizeE164(raw)).digest,
+      provider: connection.provider });
   }
 
   it('continues an existing history under Б2 while its own request is open', async () => {

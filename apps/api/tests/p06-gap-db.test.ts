@@ -24,7 +24,7 @@ import { resolve } from 'node:path';
 import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { decodeP05ManualRequest } from '@fixlevelup/p03-contracts/p05';
-import { P05_CAPABILITIES } from '../src/authz/capability.js';
+import { HISTORICAL_P05_CAPABILITIES } from '../src/authz/capability.js';
 import { lockAccessPolicy } from '../src/authz/rbac-lock.js';
 import { canonicalJson } from '../src/infrastructure/admission/proof.js';
 import { loadKeyring } from '../src/requests/crypto/keyring.js';
@@ -90,7 +90,7 @@ describe.runIf(enabled)('P06 gap: runtime SQL grants and DB-enforced comment bou
     offers = await RequestOfferFixture.attach(lab, { provider: 'TG' });
     await lab.db.query(`INSERT INTO foundation.role_permissions(role_id,permission_code,scope_type)
       SELECT r.id,c,'GLOBAL' FROM foundation.roles r CROSS JOIN unnest($1::text[]) c WHERE r.role_type='SYSTEM' AND r.code='ADMIN'`,
-    [P05_CAPABILITIES]);
+    [HISTORICAL_P05_CAPABILITIES]);
     const dir = mkdtempSync(resolve(tmpdir(), 'p06-gap-db-tls-'));
     try {
       const pem = resolve(dir, 'server.pem');

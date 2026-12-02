@@ -62,7 +62,7 @@ import {
   verifyAttachmentRuntime,
 } from '../file-lifecycle/authorization.js';
 import type { AttachmentRuntimeLock } from '../file-lifecycle/authorization.js';
-import type { FFile, ImageMime, RuntimeEpoch } from '../file-lifecycle/contract.js';
+import type { ImageMime, RuntimeEpoch } from '../file-lifecycle/contract.js';
 import { isLifecycleError, refuseLifecycle } from '../file-lifecycle/errors.js';
 import { canonicalUuid, ownFields, positive, snapshotDate, snapshotEpoch } from '../file-lifecycle/input.js';
 import { selectPublication } from '../file-lifecycle/publication.js';
@@ -122,12 +122,16 @@ interface LockedAttachmentRuntime {
 
 const lockedRuntimes = new WeakMap<object, LockedAttachmentRuntime>();
 
-interface AttachmentCommand {
-  readonly requestId: string;
-  readonly session: FileOwnerSessionProof;
+interface AttachmentBasis {
+  readonly session: Pick<FileOwnerSessionProof, 'sessionId'>;
   readonly consentEvidenceId: string;
   readonly consentDocumentVersionId: string;
   readonly fileIds: readonly string[];
+}
+
+interface AttachmentCommand extends AttachmentBasis {
+  readonly requestId: string;
+  readonly session: FileOwnerSessionProof;
 }
 
 interface AnchorFacts {
@@ -286,12 +290,13 @@ export async function lockAttachmentRuntime(client: PoolClient, input: unknown):
   return token;
 }
 
-async function verifyAnchor(client: PoolClient, session: FileOwnerSessionProof): Promise<AnchorFacts> {
+async function verifyAnchor(client: PoolClient, session: Pick<FileOwnerSessionProof, 'sessionId'> &
+  Partial<Pick<FileOwnerSessionProof, 'token'>>): Promise<AnchorFacts> {
   const { rows: [row] } = await client.query<AnchorFacts>(`SELECT id,secret_hash,intake_city_id,intake_city_version_id,
     revoked_at IS NOT NULL AS revoked, expires_at > clock_timestamp() AS live
     FROM ${SESSIONS} WHERE id=$1`, [session.sessionId]);
   // A wrong token and a missing anchor are the same refusal: no existence oracle.
-  if (row === undefined || !sessionSecretMatches(session.token, row.secret_hash)) {
+  if (row === undefined || (session.token !== undefined && !sessionSecretMatches(session.token, row.secret_hash))) {
     refuseLifecycle('NOT_FOUND');
   }
   if (row.revoked) {
@@ -303,7 +308,7 @@ async function verifyAnchor(client: PoolClient, session: FileOwnerSessionProof):
   return row;
 }
 
-async function verifyConsent(client: PoolClient, anchor: AnchorFacts, command: AttachmentCommand): Promise<CurrentConsent> {
+async function verifyConsent(client: PoolClient, anchor: AnchorFacts, command: AttachmentBasis): Promise<CurrentConsent> {
   const { rows: [row] } = await client.query<ConsentFacts>(`SELECT c.id AS evidence_id,c.document_id,
     c.document_version_id,c.occurred_at::text AS occurred_at,
     NOT EXISTS (SELECT 1 FROM ${CONSENTS} r WHERE r.supersedes_id=c.id) AS unrevoked,
@@ -378,7 +383,7 @@ function safeBytes(value: string): number {
  * whose intent is owned by this anchor can become an attachment; the immutable
  * publication evidence is re-read again under the intent lock below.
  */
-async function resolveAttachments(client: PoolClient, anchor: AnchorFacts, command: AttachmentCommand,
+async function resolveAttachments(client: PoolClient, anchor: AnchorFacts, command: AttachmentBasis,
   policy: ReadyAttachmentPolicy,
 ): Promise<readonly ResolvedAttachment[]> {
   const { rows } = await client.query<PublicationFacts>(`SELECT p.id,p.intent_id,p.mime,p.served_bytes::text
@@ -427,6 +432,74 @@ async function forceAttachmentConstraints(client: PoolClient): Promise<void> {
   await client.query(`SET CONSTRAINTS ${names.map(quoteIdentifier).join(',')} IMMEDIATE`);
 }
 
+async function proveAttachmentContext(client: PoolClient, locked: LockedAttachmentRuntime): Promise<void> {
+  await legal(() => assertCallerTransaction(client));
+  const runtimeLock: AttachmentRuntimeLock = Object.freeze({ runtime: locked.runtime });
+  await verifyAttachmentRuntime(client, runtimeLock);
+  if (await probeAttachmentInterlock(client) !== 'S3') {
+    refuseLifecycle('NOT_CONFIGURED');
+  }
+}
+
+async function admitFileSet(client: PoolClient, locked: LockedAttachmentRuntime, anchor: AnchorFacts,
+  command: AttachmentBasis, consent: CurrentConsent,
+  target?: { readonly requestId: string; readonly preliminaryId?: string },
+): Promise<{ readonly attachments: readonly ReadyAttachment[]; readonly expiresAtMs: number }> {
+  const attachments = await resolveAttachments(client, anchor, command, locked.policy);
+  const windowPolicy: ReadyWindowPolicy = Object.freeze({
+    expiresAt: locked.policy.expiresAt.toISOString(), maxAccessAgeMs: locked.policy.maxAccessAgeMs,
+  });
+  const ordered = [...attachments].sort((left, right) => left.intentId < right.intentId ? -1 : left.intentId > right.intentId ? 1 : 0);
+  const proofs: Awaited<ReturnType<typeof lockAttachmentFileAuthorization>>[] = [];
+  for (const attachment of ordered) {
+    const auth = await lockAttachmentFileAuthorization(client,
+      { session: command.session, intentId: attachment.intentId }, locked.runtime, consent);
+    const publication = await selectPublication(client, attachment.intentId);
+    if (publication === undefined || publication.id !== attachment.fileId
+      || publication.mime !== attachment.mime || publication.served_bytes !== String(attachment.bytes)) {
+      refuseLifecycle('NOT_READY');
+    }
+    await checkFileAuthorization(client, auth, { allowedMimeTypes: ATTACHMENT_MIMES });
+    await proveReadyWindow(client, auth, windowPolicy, publication);
+    proofs.push(auth);
+  }
+  const intentIds = ordered.map((attachment) => attachment.intentId);
+  const { rows: links } = await client.query(`SELECT rf.intent_id FROM ${REQUEST_FILES} rf
+    WHERE rf.request_id=$1 OR rf.file_id = ANY($2::uuid[]) OR rf.intent_id = ANY($3::uuid[]) LIMIT 1`,
+  [target?.requestId ?? null, command.fileIds, intentIds]);
+  if (links.length > 0) {
+    refuseLifecycle('CONFLICT');
+  }
+  if (target !== undefined) {
+    const rows = JSON.stringify(ordered.map((attachment) => ({
+      intent_id: attachment.intentId, file_id: attachment.fileId,
+    })));
+    const prefix = `INSERT INTO ${REQUEST_FILES} (request_id,owner_session_id,intent_id,file_id`;
+    const from = 'FROM jsonb_to_recordset($3::jsonb) AS x(intent_id uuid,file_id uuid)';
+    const args = [target.requestId, anchor.id, rows];
+    const { rowCount } = target.preliminaryId === undefined
+      ? await client.query(`${prefix}) SELECT $1,$2,x.intent_id,x.file_id ${from}`, args)
+      : await client.query(`${prefix},preliminary_id) SELECT $1,$2,x.intent_id,x.file_id,$4 ${from}`,
+        [...args, target.preliminaryId]);
+    if (rowCount !== ordered.length) {
+      refuseLifecycle('CONFLICT');
+    }
+    await forceAttachmentConstraints(client);
+  }
+  let expiresAtMs = Infinity;
+  for (const proof of proofs) {
+    const publication = await selectPublication(client, proof.intent.id);
+    if (publication === undefined) {
+      refuseLifecycle('NOT_READY');
+    }
+    await checkFileAuthorization(client, proof, { allowedMimeTypes: ATTACHMENT_MIMES });
+    expiresAtMs = Math.min(expiresAtMs, await proveReadyWindow(client, proof, windowPolicy, publication));
+  }
+  if (!Number.isSafeInteger(expiresAtMs)) { return refuseLifecycle('NOT_READY'); }
+  const views = attachments.map(({ fileId, mime, bytes }) => Object.freeze({ fileId, mime, bytes }));
+  return Object.freeze({ attachments: Object.freeze(views), expiresAtMs });
+}
+
 /**
  * Step 2: attachment admission on the caller's already-open submit transaction.
  *
@@ -445,83 +518,60 @@ export async function admitReadyAttachments(client: PoolClient, runtime: ReadyAt
   consumeLockedRuntime(runtime);
   const command = attachmentCommand(input, locked.policy.maxFiles);
   try {
-    await legal(() => assertCallerTransaction(client));
-    // The runtime row was locked before the anchor; re-prove it with a plain read.
-    const runtimeLock: AttachmentRuntimeLock = Object.freeze({ runtime: locked.runtime });
-    await verifyAttachmentRuntime(client, runtimeLock);
-    const mode = await probeAttachmentInterlock(client);
-    if (mode !== 'S3') {
-      // Pre-S3 and drifted profiles have no reviewed interlock; never fall back.
-      refuseLifecycle('NOT_CONFIGURED');
-    }
+    await proveAttachmentContext(client, locked);
     const anchor = await verifyAnchor(client, command.session);
     const consent = await verifyConsent(client, anchor, command);
     await verifyRequest(client, anchor, command);
-    const attachments = await resolveAttachments(client, anchor, command, locked.policy);
-    const windowPolicy: ReadyWindowPolicy = Object.freeze({
-      expiresAt: locked.policy.expiresAt.toISOString(), maxAccessAgeMs: locked.policy.maxAccessAgeMs,
-    });
-    // Fixed order: intents by UUID, and for each intent its control and only then
-    // the publication evidence/attempts.
-    const ordered = [...attachments].sort((left, right) => left.intentId < right.intentId ? -1 : left.intentId > right.intentId ? 1 : 0);
-    const proofs: Awaited<ReturnType<typeof lockAttachmentFileAuthorization>>[] = [];
-    for (const attachment of ordered) {
-      const file: FFile = { session: command.session, intentId: attachment.intentId };
-      const auth = await lockAttachmentFileAuthorization(client, file, locked.runtime, consent);
-      const publication = await selectPublication(client, attachment.intentId);
-      if (publication === undefined || publication.id !== attachment.fileId
-        || publication.mime !== attachment.mime || publication.served_bytes !== String(attachment.bytes)) {
-        refuseLifecycle('NOT_READY');
-      }
-      await checkFileAuthorization(client, auth, { allowedMimeTypes: ATTACHMENT_MIMES });
-      await proveReadyWindow(client, auth, windowPolicy, publication);
-      proofs.push(auth);
-    }
-    // No file/intent may belong to another request (or already to this one): a
-    // repeated admission is not a silent replay.
-    const intentIds = ordered.map((attachment) => attachment.intentId);
-    const { rows: links } = await client.query(`SELECT rf.intent_id FROM ${REQUEST_FILES} rf
-      WHERE rf.request_id=$1 OR rf.file_id = ANY($2::uuid[]) OR rf.intent_id = ANY($3::uuid[]) LIMIT 1`,
-    [command.requestId, command.fileIds, intentIds]);
-    if (links.length > 0) {
-      refuseLifecycle('CONFLICT');
-    }
-    const { rowCount } = await client.query(`INSERT INTO ${REQUEST_FILES}
-      (request_id,owner_session_id,intent_id,file_id)
-      SELECT $1,$2,x.intent_id,x.file_id
-      FROM jsonb_to_recordset($3::jsonb) AS x(intent_id uuid,file_id uuid)`,
-    [command.requestId, anchor.id, JSON.stringify(ordered.map((attachment) => ({
-      intent_id: attachment.intentId, file_id: attachment.fileId,
-    })))]);
-    if (rowCount !== ordered.length) {
-      refuseLifecycle('CONFLICT');
-    }
-    await forceAttachmentConstraints(client);
-    // Fresh database clock for every attached file after the last write/constraint
-    // wait; the exact READY window and the current legal basis must still hold.
-    let expiresAtMs = Infinity;
-    for (const proof of proofs) {
-      const publication = await selectPublication(client, proof.intent.id);
-      if (publication === undefined) {
-        refuseLifecycle('NOT_READY');
-      }
-      await checkFileAuthorization(client, proof, { allowedMimeTypes: ATTACHMENT_MIMES });
-      expiresAtMs = Math.min(expiresAtMs, await proveReadyWindow(client, proof, windowPolicy, publication));
-    }
-    if (!Number.isSafeInteger(expiresAtMs)) { return refuseLifecycle('NOT_READY'); }
-    const byFile = new Map(ordered.map((attachment) => [attachment.fileId, attachment]));
-    const views = command.fileIds.map((fileId) => {
-      const attachment = byFile.get(fileId) ?? refuseLifecycle('CONFLICT');
-      return Object.freeze({ fileId: attachment.fileId, mime: attachment.mime, bytes: attachment.bytes });
-    });
-    // The submit transaction still has offer and F checks to make. Check the
-    // earliest of ALL READY windows against its final DB clock, not timestamps
-    // sampled one by one during this function's earlier awaits.
-    return Object.freeze({ attachments: Object.freeze(views), expiresAtMs });
+    return await admitFileSet(client, locked, anchor, command, consent, { requestId: command.requestId });
   } catch (error) {
     if (isLifecycleError(error)) {
       throw error;
     }
     return refuseLifecycle('CONFLICT');
   }
+}
+
+/** Re-prove the F basis and freeze the exact READY set for the preliminary. */
+export async function captureReadyPreliminaryFiles(client: PoolClient, runtime: ReadyAttachmentRuntime,
+  input: AttachmentBasis & { readonly session: FileOwnerSessionProof },
+): Promise<number> {
+  const locked = readLockedRuntime(runtime, client);
+  consumeLockedRuntime(runtime);
+  const command: AttachmentBasis & { session: FileOwnerSessionProof } = {
+    session: fileSessionProof(input.session), consentEvidenceId: uuidValue(input.consentEvidenceId),
+    consentDocumentVersionId: uuidValue(input.consentDocumentVersionId), fileIds: uuidList(input.fileIds, locked.policy.maxFiles),
+  };
+  await proveAttachmentContext(client, locked);
+  const anchor = await verifyAnchor(client, command.session);
+  const consent = await verifyConsent(client, anchor, command);
+  return (await admitFileSet(client, locked, anchor, command, consent)).expiresAtMs;
+}
+
+/** The STAFF caller supplies the edge, never an F credential or a replacement set of files. */
+export async function transferReadyPreliminaryFiles(client: PoolClient, runtime: ReadyAttachmentRuntime,
+  input: { readonly preliminaryId: string; readonly requestId: string; readonly ownerSessionId: string },
+): Promise<number> {
+  const locked = readLockedRuntime(runtime, client);
+  consumeLockedRuntime(runtime);
+  await proveAttachmentContext(client, locked);
+  const { rows: [basis] } = await client.query<{ session_id: string; consent_id: string; document_id: string;
+    consent_document_version_id: string; publication_ids: string[] }>(`SELECT x.session_id,x.consent_id,
+      c.document_id,x.consent_document_version_id,x.publication_ids
+    FROM foundation.intake_preliminary_contexts x
+    JOIN foundation.intake_preliminary_conversions e ON e.preliminary_id=x.preliminary_id
+      AND e.owner_session_id=x.session_id
+    JOIN ${CONSENTS} c ON c.id=x.consent_id AND c.session_id=x.session_id
+    WHERE e.preliminary_id=$1 AND e.request_id=$2 AND e.owner_session_id=$3`,
+  [input.preliminaryId, input.requestId, input.ownerSessionId]);
+  if (basis === undefined) { return refuseLifecycle('NOT_FOUND'); }
+  await client.query(`SELECT id FROM ${SESSIONS} WHERE id=$1 FOR UPDATE`, [basis.session_id]);
+  await client.query('SELECT id FROM foundation.legal_documents WHERE id=$1 FOR SHARE', [basis.document_id]);
+  const session = { sessionId: basis.session_id };
+  const anchor = await verifyAnchor(client, session);
+  const command: AttachmentBasis = {
+    session, consentEvidenceId: basis.consent_id, consentDocumentVersionId: basis.consent_document_version_id,
+    fileIds: uuidList(basis.publication_ids, locked.policy.maxFiles),
+  };
+  const consent = await verifyConsent(client, anchor, command);
+  return (await admitFileSet(client, locked, anchor, command, consent, input)).expiresAtMs;
 }

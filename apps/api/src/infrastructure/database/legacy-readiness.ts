@@ -4,6 +4,16 @@ import { P04_CAPABILITIES } from '../../authz/capability.js';
 const S3_SETTINGS_PIN = '5d51e88aaf1d3b95476e6576d1fad431554816446dc5799445b03819e0599574';
 // Includes the migration-024 request_role_grant_guard trigger/function measured in the isolated S3 lab.
 const S3_CATALOG_PIN = 'a1400f3e7e922fedeee48fac1cc409937869bd6311d4f451cf9fb78f7da6a9d0';
+/**
+ * The SAME measurement on a P07 schema.
+ *
+ * Migration 035 adds the derived-only storage ban as a `BEFORE INSERT OR UPDATE`
+ * trigger on `role_permissions` (§3, O4), and this fingerprint covers exactly that
+ * trigger. A third accepted value is the honest shape: an S3 database still matches
+ * the S3 pin, a P07 database matches only a schema where the ban is present, and
+ * neither can be admitted by the other's value.
+ */
+const P07_CATALOG_PIN = '2422a61db8856ae0bbe2c2471a752267fb7e090f1f62e70abb8dfd27f945d2fc';
 
 export interface ReadinessRow {
   database: string;
@@ -649,7 +659,8 @@ export class LegacyReadinessProbes {
   async catalogManagementReady(): Promise<boolean> {
     const m = await this.measureCatalogManagement();
     return m?.compatible === true && (m.metadata === '00a7323a31b502c1bb375aa3ca84cdc570da9bbffd4b87da5e4e0c463964725c'
-      || m.metadata === S3_CATALOG_PIN);
+      || m.metadata === S3_CATALOG_PIN
+      || (this.schemaProfile === 'P07' && m.metadata === P07_CATALOG_PIN));
   }
 
   async measureCatalogManagement() {

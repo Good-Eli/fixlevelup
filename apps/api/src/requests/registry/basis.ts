@@ -63,6 +63,11 @@ export type RequestBasisKind = 'FORM' | 'MANUAL' | 'CHANNEL';
  *
  * The proof condition is what makes the branch un-forgeable: `consumed_by_request_id`
  * ties one platform event to one request, so a request cannot borrow another's proof.
+ *
+ * The `CreateRepair` conjunction is also the reason this branch is NOT the basis of a
+ * phone request a client later bound to: `BindPhoneRequestEndpoint` writes an origin
+ * whose creating event is not a C submission, so that origin never satisfies this
+ * predicate (contract §4.5). The client door it opens is a separate access, not a basis.
  */
 export function channelBasisSql(requireCurrentDocument: boolean): string {
   return `EXISTS (

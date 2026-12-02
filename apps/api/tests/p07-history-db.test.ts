@@ -18,10 +18,19 @@ import type { PoolClient } from 'pg';
 import { p07DatabaseIntegration, startP07Database } from './p07-fixture.js';
 import type { ConnectionRow, P07Fixture } from './p07-fixture.js';
 import {
+  channelContext, channelProof, createDraftBasis, createFormSession, harness, keySlots,
+  phoneRequestWriter, sampleDraft, syntheticNumber, ENVIRONMENT,
+} from './p07-preliminary-fixture.js';
+import type { DraftBasis, PreliminaryHarness } from './p07-preliminary-fixture.js';
+import {
   readChannelPage, readCursor, readLimit, writeCursor, P07_HISTORY_MAX_LIMIT,
 } from '../src/requests/history/store.js';
 import { clientStatusOf } from '../src/requests/history/status.js';
 import { RequestFailure } from '../src/requests/intake/errors.js';
+import { bindPhoneEndpoint, createPreliminary, issuePhoneLink, redeemPreliminary } from
+  '../src/requests/intake/preliminary.js';
+import { requestRepresentation, writeEffect } from '../src/requests/intake/effects.js';
+import { requestRow, updateRequestRow, writeContact } from '../src/requests/intake/store.js';
 
 interface Account { readonly endpointId: string; readonly bindingId: string }
 
@@ -35,13 +44,24 @@ async function refusalOf(run: () => unknown): Promise<string> {
 p07DatabaseIntegration('P07 channel history read', () => {
   let fixture: P07Fixture;
   let connection: ConnectionRow;
+  let basis: DraftBasis;
+  let h: PreliminaryHarness;
 
   beforeAll(async () => {
     fixture = await startP07Database();
     const { createConnection } = await import('./p07-fixture.js');
     connection = await createConnection(fixture.migrator, { provider: 'TG', environment: 'SYNTHETIC' });
+    basis = await createDraftBasis(fixture);
+    h = harness(fixture, basis);
   });
   afterAll(async () => { await fixture.close(); });
+
+  /** The strong validator the phone commands compare, read through the real store. */
+  async function etagOf(client: PoolClient, requestId: string, actor: 'STAFF' | 'C'): Promise<string> {
+    const row = await requestRow(client, requestId, false);
+    if (!row) { throw new Error('Missing phone request'); }
+    return requestRepresentation(actor, row, true).etag;
+  }
 
   /**
    * One request with a channel origin.
@@ -58,39 +78,33 @@ p07DatabaseIntegration('P07 channel history read', () => {
   async function channelRequest(input: {
     readonly identityId: string; readonly endpointId: string; readonly bindingId: string;
   }): Promise<{ requestId: string; publicNumber: string }> {
-    const { createRequestWithEvent } = await import('./p07-fixture.js');
+    const { createChannelRequest } = await import('./p07-fixture.js');
     // `created_at` is immutable by trigger, so ordering is exercised through the
     // natural clock: each aggregate is created after the previous one.
-    const requestId = await createRequestWithEvent(fixture);
-    await fixture.basis(async (client) => {
-      const proofId = randomUUID();
-      await client.query(`INSERT INTO foundation.channel_proofs
-          (id,connection_id,endpoint_id,method,number_digest,payload_sha256,sender_link_kind,issued_at,received_at,
-            valid_until,state)
-        VALUES ($1,$2,$3,'TG_CONTACT_REQUEST',$4,$5,'TG_USER_ID_MATCH',clock_timestamp()-interval '60 seconds',
-          clock_timestamp()-interval '30 seconds',clock_timestamp()+interval '10 minutes','FRESH')`,
-      [proofId, connection.id, input.endpointId, randomBytes(32), randomBytes(32).toString('hex')]);
+    const proofId = randomUUID();
+    const numberDigest = randomBytes(32);
+    const consentId = await fixture.basis(async (client) => {
       // One ACTIVE GIVEN per endpoint is a schema invariant, so a second request of the
       // same account reuses the consent it already gave.
       const existing = await client.query<{ id: string }>(`SELECT id FROM foundation.consent_records
         WHERE channel_endpoint_id=$1 AND source='CHANNEL' AND action='GIVEN'
           AND purpose='REQUEST_PROCESSING'`, [input.endpointId]);
-      let consentId = existing.rows[0]?.id;
-      if (consentId === undefined) {
-        consentId = randomUUID();
-        await client.query(`INSERT INTO foundation.consent_records
-            (id,session_id,channel_endpoint_id,document_id,document_version_id,purpose,action,legal_basis,source,
-              evidence_ref)
-          SELECT $1,NULL,$2,v.document_id,v.id,'REQUEST_PROCESSING','GIVEN',v.legal_basis,'CHANNEL',$3
-          FROM foundation.legal_document_versions v WHERE v.id=$4 AND v.purpose='REQUEST_PROCESSING'`,
-        [consentId, input.endpointId, randomUUID(), fixture.consentDocumentVersionId]);
-      }
-      await client.query(`INSERT INTO foundation.request_channel_origins
-        (request_id,provider,connection_id,endpoint_id,identity_id,proof_id,consent_id,binding_id)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [requestId, connection.provider, connection.id, input.endpointId, input.identityId, proofId,
-        consentId, input.bindingId]);
+      const found = existing.rows[0]?.id;
+      if (found !== undefined) { return found; }
+      const created = randomUUID();
+      await client.query(`INSERT INTO foundation.consent_records
+          (id,session_id,channel_endpoint_id,document_id,document_version_id,purpose,action,legal_basis,source,
+            evidence_ref)
+        SELECT $1,NULL,$2,v.document_id,v.id,'REQUEST_PROCESSING','GIVEN',v.legal_basis,'CHANNEL',$3
+        FROM foundation.legal_document_versions v WHERE v.id=$4 AND v.purpose='REQUEST_PROCESSING'`,
+      [created, input.endpointId, randomUUID(), fixture.consentDocumentVersionId]);
+      return created;
     });
+    // The origin is admitted only as part of a REAL C `CreateRepair` chain, so the
+    // fixture produces one instead of inserting an origin on its own.
+    const requestId = await createChannelRequest(fixture, { connectionId: connection.id,
+      endpointId: input.endpointId, identityId: input.identityId, bindingId: input.bindingId,
+      proofId, consentId, numberDigest, provider: connection.provider });
     const { rows: [row] } = await fixture.migrator.query<{ public_number: string }>(
       'SELECT public_number::text FROM foundation.requests WHERE id=$1', [requestId]);
     return { requestId, publicNumber: row?.public_number ?? '' };
@@ -328,4 +342,133 @@ p07DatabaseIntegration('P07 channel history read', () => {
     // It is not a UUID-shaped value either, so it cannot be mistaken for an id.
     expect(UUID.test(cursor)).toBe(false);
   });
+
+  /**
+   * MUST 8 · the А3 access basis is ONE chain, and the page has to follow it.
+   *
+   * Everything above this point reads origins written by the fixture's channel
+   * aggregate, where `created_event_id` is NULL and no А3 condition applies. Here the
+   * whole chain is produced by the REAL commands — `redeemPreliminary` writes the phone
+   * request, `issuePhoneLink` the invitation, `bindPhoneEndpoint` the proof, the
+   * consumed invitation, the origin and the `CLIENT_CONFIRMED` attestation — and both
+   * reads below go through the REAL `readChannelPage`, never a copy of its predicate.
+   *
+   * What is measured is that visibility follows the origin's OWN chain: while that
+   * chain's confirmed contact revision is the current one the page shows the request,
+   * and after a real `ChangeContact` effect the page stops showing it. A predicate that
+   * only asked "is there some CLIENT_CONFIRMED row on the current revision" (or none at
+   * all, as before this slice) would keep the request visible here.
+   */
+  it('shows an А3-bound request only while the confirmed contact of its own chain is current', async () => {
+    // 1. The request of the А3 path. The conversion writer records the contact
+    //    revision and the digest the binding will be proven against.
+    const owner = await createFormSession(fixture);
+    const created = await fixture.asRuntime((client) => createPreliminary(client, h.ports(), {
+      key: randomUUID(), sessionId: owner.sessionId, sessionRecheck: () => Promise.resolve(new Date()),
+      draft: sampleDraft(fixture, owner.consentId, basis.categoryId) }));
+    const phone = syntheticNumber();
+    const written: { revisionId?: string; digest?: Buffer } = {};
+    const conversion = await fixture.asRuntime((client) => redeemPreliminary(client, h.ports(), {
+      preliminaryId: created.preliminaryId, code: created.code, staffId: fixture.staffId,
+      cityId: fixture.cityId, key: randomUUID(), ifMatch: created.version,
+      contact: { name: 'Синтетический клиент', phone }, source: 'PHONE' },
+    phoneRequestWriter(fixture, basis, h.ring, written)));
+    const contactRevisionId = written.revisionId ?? '';
+    const digest = written.digest;
+    if (contactRevisionId === '' || digest === undefined) {
+      throw new Error('Missing converted contact revision');
+    }
+    // The binding compares the admitted number with the CURRENT revision's digest, so the
+    // writer's digest is handed to the composition port exactly as the composition would.
+    h.digests.set(contactRevisionId, digest);
+
+    // 2. The invitation and the binding are the real commands, so the chain the read
+    //    trusts is written by the writer that owns it.
+    const target = { requestId: conversion.requestId, contactRevisionId, staffId: fixture.staffId };
+    const invited = await fixture.asRuntime(async (client) => issuePhoneLink(client, h.ports(), {
+      ...target, callRef: `call-${randomUUID()}`, key: randomUUID(),
+      ifMatch: await etagOf(client, conversion.requestId, 'STAFF') }));
+    const subject = `tg-${randomBytes(6).toString('hex')}`;
+    const bound = await fixture.asRuntime(async (client) => bindPhoneEndpoint(client, h.ports(), {
+      invitationId: invited.invitationId, token: invited.token,
+      channel: channelContext(connection.id, subject),
+      proof: channelProof({ connectionId: connection.id, subject, number: phone }),
+      key: randomUUID(), acceptedTerms: true, consentEvidenceRef: randomUUID(),
+      consentDocumentVersionId: fixture.consentDocumentVersionId,
+      ifMatch: await etagOf(client, conversion.requestId, 'C') }));
+    expect(bound.replayed).toBe(false);
+
+    // The chain the read will trust is read back as FACTS: the origin, the attestation
+    // and the consumed invitation must name ONE event, ONE proof and ONE endpoint. This
+    // is what "the attestation belongs to this chain" means, and it is the tuple the
+    // predicate below is asked about.
+    const chain = await fixture.basis(async (client) => (await client.query<{
+      origin_event: string; origin_proof: string; origin_endpoint: string;
+      attestation_event: string; attestation_proof: string;
+      invitation_event: string; invitation_proof: string; invitation_endpoint: string;
+      revision_is_current: boolean }>(`SELECT origin.created_event_id AS origin_event,
+        origin.proof_id AS origin_proof, origin.endpoint_id AS origin_endpoint,
+        attestation.event_id AS attestation_event, attestation.proof_id AS attestation_proof,
+        invitation.consumed_event_id AS invitation_event,
+        invitation.consumed_proof_id AS invitation_proof,
+        invitation.consumed_endpoint_id AS invitation_endpoint,
+        attestation.contact_revision_id=request.current_contact_revision_id AS revision_is_current
+        FROM foundation.request_channel_origins origin
+        JOIN foundation.requests request ON request.id=origin.request_id
+        JOIN foundation.request_contact_attestations attestation
+          ON attestation.request_id=origin.request_id AND attestation.state='CLIENT_CONFIRMED'
+        JOIN foundation.request_phone_link_challenges invitation ON invitation.id=attestation.invitation_id
+        WHERE origin.request_id=$1 AND origin.created_event_id IS NOT NULL`,
+      [conversion.requestId])).rows[0]);
+    expect(chain).toMatchObject({
+      origin_event: bound.eventId, attestation_event: bound.eventId, invitation_event: bound.eventId,
+      revision_is_current: true,
+    });
+    expect(chain?.attestation_proof).toBe(chain?.origin_proof);
+    expect(chain?.invitation_proof).toBe(chain?.origin_proof);
+    expect(chain?.invitation_endpoint).toBe(chain?.origin_endpoint);
+
+    // The account that may read is the one the binding created, exactly as the HTTP read
+    // path resolves it; the endpoint is read back from the origin the binding wrote.
+    const endpointId = await fixture.basis(async (client) => (await client.query<{ id: string }>(
+      `SELECT endpoint_id AS id FROM foundation.request_channel_origins
+        WHERE request_id=$1 AND created_event_id IS NOT NULL`, [conversion.requestId])).rows[0]?.id);
+    if (endpointId === undefined) { throw new Error('Missing А3 origin endpoint'); }
+    const readPage = async () => await fixture.asRuntime(async (client) => {
+      const { lockReadingBinding } = await import('../src/requests/intake/channel.js');
+      const binding = await lockReadingBinding(client, endpointId);
+      return await readChannelPage(client, { identityId: binding.identityId, endpointId,
+        mode: binding.mode, bindingId: binding.id, position: null, limit: 20 });
+    });
+    const visible = await readPage();
+    expect(visible.items.map((item) => item.publicNumber)).toContain(bound.publicNumber);
+
+    // 3. A real contact change: the confirmation now describes a contact that is gone.
+    //    The request stays in the history for audit, but the page must stop showing it.
+    await fixture.asRuntime(async (client) => {
+      const row = await requestRow(client, conversion.requestId, true);
+      if (!row) { throw new Error('Missing phone request'); }
+      const contact = randomUUID();
+      const nextPhone = syntheticNumber();
+      await writeContact(client, { ring: h.ring, keySlots: keySlots(), environment: ENVIRONMENT },
+        row.id, contact, row.row_version + 1, 'PHONE', { name: 'Синтетический клиент', phone: nextPhone });
+      const next = await updateRequestRow(client, row, row.status, row.type, {
+        contact, address: row.current_address_revision_id,
+        appliance: row.current_appliance_revision_id,
+        preference: row.current_preference_revision_id, assessment: row.current_assessment_id });
+      await writeEffect(client, h.ring, next, { actor: { kind: 'STAFF', id: fixture.staffId },
+        command: 'ChangeContact', key: randomUUID(), target: null, match: null,
+        body: { contact: { name: 'Синтетический клиент', phone: nextPhone } } },
+      randomUUID(), randomUUID());
+      // The deferred guards judge the aggregate here, not at an implicit commit.
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+    });
+    const after = await readPage();
+    expect(after.items.map((item) => item.publicNumber)).not.toContain(bound.publicNumber);
+    // The row itself is still there: access closed, history kept.
+    expect((await fixture.migrator.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM foundation.requests WHERE id=$1', [conversion.requestId])).rows[0]?.n)
+      .toBe(1);
+  });
+
 });

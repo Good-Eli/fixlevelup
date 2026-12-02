@@ -91,12 +91,16 @@ interface LateCell {
 }
 
 /**
- * Handwritten §6.2 oracle for the 49 late-only commands (the two commands that
+ * Handwritten §6.2 oracle for the 48 late-ONLY commands (the two commands that
  * also have §6.1 cells are handled in dedicated tests below).
+ *
+ * `CompleteChannelLink` is deliberately absent since P07-03a: it became an
+ * EXECUTABLE row, so it is no longer a late-only name and `LATE_COMMANDS` no
+ * longer lists it. Its cell is covered by the registry-data invariants below and
+ * by the dedicated executable-row assertions in `p07-workflow-compat`.
  */
 const LATE_ORACLE: Readonly<Record<string, LateCell>> = {
-  // WF-R2:510-513 — channel link, additional endpoint, required link.
-  CompleteChannelLink: { actors: ['F+CLAIMANT'], from: W, dependency: DEP.channel },
+  // WF-R2:510-513 — additional endpoint and required link.
   BindAdditionalRequestEndpoint: { actors: ['F+CLAIMANT'], from: NON_TERMINAL, dependency: DEP.channel },
   RequireChannelLink: { actors: ['S'], from: ['MANAGER_REVIEW'], dependency: DEP.channel },
   // WF-R2:515-518 — assignment, ACK, confirmation, reschedule request.
@@ -235,7 +239,7 @@ describe('§6.2 late classification: full actor x status x type x branch matrix'
       }
     }
     expect(checked).toBe(LATE_ONLY.length * ACTORS.length * 20 * TYPES.length * BRANCHES.length);
-    expect(checked).toBe(49 * 6 * 20 * 3 * 3);
+    expect(checked).toBe(48 * 6 * 20 * 3 * 3);
     expect(lateCells).toBeGreaterThan(0);
   });
 
@@ -254,8 +258,9 @@ describe('§6.2 late classification: full actor x status x type x branch matrix'
     // Handwritten inventory of every §6.2 LATE-ONLY command name. `ChooseCallback`
     // and `CancelRequest` are not here: they already exist in §6.1 and only gain
     // extra late cells, proven in the two dedicated describes above.
+    // `CompleteChannelLink` left this list in P07-03a, when it became executable.
     const expectedLateNames: readonly string[] = [
-      'CompleteChannelLink', 'BindAdditionalRequestEndpoint', 'RequireChannelLink',
+      'BindAdditionalRequestEndpoint', 'RequireChannelLink',
       'Assign', 'Acknowledge', 'ConfirmAppointment', 'RequestReschedule',
       'Reschedule', 'Reassign', 'Revoke', 'Decline',
       'Depart', 'Arrive', 'StartDiagnostics',
@@ -271,7 +276,7 @@ describe('§6.2 late classification: full actor x status x type x branch matrix'
       'ExpireWaitingLink',
     ];
     expect([...LATE_COMMANDS].sort()).toEqual([...expectedLateNames].sort());
-    expect(LATE_COMMANDS).toHaveLength(49);
+    expect(LATE_COMMANDS).toHaveLength(48);
     expect(new Set(LATE_COMMANDS).size).toBe(LATE_COMMANDS.length);
     // The late-only vocabulary never overlaps the §6.1 narrow vocabulary, so a
     // late-only name can never be typed into an execution call site.

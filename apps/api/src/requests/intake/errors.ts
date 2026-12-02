@@ -7,7 +7,12 @@ export type RequestFailureCode = 'INVALID_REQUEST' | 'UNPROCESSABLE' | 'NOT_FOUN
   | 'BODY_TOO_LARGE' | 'QUOTA'
   // P07-01: channel identity, proof and origin (docs/P07-CORE-CONTRACT.md §11).
   | 'CHANNEL_PROOF_REQUIRED' | 'CHANNEL_PROOF_STALE' | 'CHANNEL_ORIGIN_REQUIRED' | 'IDENTITY_CONFLICT'
-  | 'BINDING_REVOKED' | 'HISTORY_NOT_AVAILABLE';
+  | 'BINDING_REVOKED' | 'HISTORY_NOT_AVAILABLE'
+  // P07-03a: the public outcomes of a web channel link (docs/P07-03-CONTRACT.md §2).
+  // `LINK_SESSION_MISMATCH` is NOT here on purpose: it stays an internal journal
+  // marker, so a foreign link and a missing one are indistinguishable (NOT_FOUND).
+  | 'LINK_EXPIRED' | 'LINK_ALREADY_USED' | 'LINK_CLAIM_REQUIRED' | 'LINK_CONFIRMATION_REQUIRED'
+  | 'LINK_CANDIDATE_CHANGED';
 
 const STATUS: Record<RequestFailureCode, number> = {
   INVALID_REQUEST: 400, UNPROCESSABLE: 422, NOT_FOUND: 404, NOT_READY: 503, FORBIDDEN: 403,
@@ -20,6 +25,11 @@ const STATUS: Record<RequestFailureCode, number> = {
   // and HISTORY_NOT_AVAILABLE are internal reasons that never reach the response.
   CHANNEL_PROOF_REQUIRED: 403, CHANNEL_PROOF_STALE: 409, CHANNEL_ORIGIN_REQUIRED: 403,
   IDENTITY_CONFLICT: 409, BINDING_REVOKED: 404, HISTORY_NOT_AVAILABLE: 404,
+  // An expired link may be reissued by the same live F; a spent one never reopens;
+  // confirming before CLAIM and without explicit consent are distinct refusals, and a
+  // changed candidate version or pairing challenge is a conflict, not a retry.
+  LINK_EXPIRED: 410, LINK_ALREADY_USED: 409, LINK_CLAIM_REQUIRED: 409,
+  LINK_CONFIRMATION_REQUIRED: 428, LINK_CANDIDATE_CHANGED: 409,
 };
 
 export class RequestFailure extends HttpException {

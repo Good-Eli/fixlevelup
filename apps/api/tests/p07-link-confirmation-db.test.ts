@@ -13,7 +13,8 @@ import { numberDigest } from '../src/requests/identity/number.js';
 import { readChannelPage } from '../src/requests/history/store.js';
 import { recordProof, requireProof, resolveBinding, resolveIdentity } from '../src/requests/intake/channel.js';
 import {
-  createChannelConsent, createConnection, createEndpoint, createRequestWithEvent, p07DatabaseIntegration, startP07Database,
+  createChannelConsent, createChannelRequest, createConnection, createEndpoint, createRequestWithEvent,
+  p07DatabaseIntegration, startP07Database,
 } from './p07-fixture.js';
 import type { ConnectionRow, P07Fixture } from './p07-fixture.js';
 
@@ -138,12 +139,14 @@ p07DatabaseIntegration('P07-02b previous-account confirmation (Б3.1)', () => {
 
   it('continues the old history after inactivity via two fresh proofs, without rewriting origins', async () => {
     const pair = await request();
+    // The origin is admitted only inside a reviewed chain, so the request comes from the
+    // fixture's complete C `CreateRepair` aggregate: the old holder owns the number, and
+    // its proof/consent/binding all belong to the same endpoint.
     const consentId = await createChannelConsent(fixture.migrator, fixture, { endpointId: pair.oldState.endpointId });
-    const requestId = await createRequestWithEvent(fixture);
-    await fixture.basis((client) => client.query(`INSERT INTO foundation.request_channel_origins
-      (request_id,provider,connection_id,endpoint_id,identity_id,proof_id,consent_id,binding_id)
-      VALUES ($1,'TG',$2,$3,$4,$5,$6,$7)`, [requestId, oldConnection.id, pair.oldState.endpointId,
-      pair.oldState.result.identityId, pair.oldState.proofId, consentId, pair.oldState.bindingId]));
+    const requestId = await createChannelRequest(fixture, { connectionId: oldConnection.id,
+      endpointId: pair.oldState.endpointId, identityId: pair.oldState.result.identityId,
+      bindingId: pair.oldState.bindingId, proofId: randomUUID(), consentId,
+      numberDigest: numberDigest(ports.ring, 'SYNTHETIC', pair.raw).digest, provider: 'TG' });
     const publicNumber = (await fixture.migrator.query<{ number: string }>(`SELECT public_number::text AS number
       FROM foundation.requests WHERE id=$1`, [requestId])).rows[0]?.number;
     expect(publicNumber).toBeDefined();

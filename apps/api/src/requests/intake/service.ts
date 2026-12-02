@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import {
-  decodeP05Body, p05DecodeStatus, P05DecodeError, P05_IF_MATCH_OPERATIONS, parseP05Etag,
+  decodeP05Body, decodeP05ManualRequest, p05DecodeStatus, P05DecodeError, P05_IF_MATCH_OPERATIONS, parseP05Etag,
 } from '@fixlevelup/p03-contracts/p05';
-import type { P05BodyOperation, P05Bodies, P05CallbackRequest, P05ManualRequest, P05RepairRequest, P05ChannelSelection, P05FContact } from '@fixlevelup/p03-contracts/p05';
+import type { P05BodyOperation, P05Bodies, P05CallbackRequest, P05ManualRequest, P05ManualRepairRequest, P05RepairRequest, P05ChannelSelection, P05FContact } from '@fixlevelup/p03-contracts/p05';
 import type { P05AuthorizationApi, P05Context, SessionProof } from '../../authz/authorization.service.js';
 import { P05CommitUnknown } from '../../authz/authorization.service.js';
 import type { P05Capability } from '../../authz/capability.js';
@@ -15,7 +15,7 @@ import { FormSessionError } from '../../form-session/contract.js';
 import { beginLegalTransaction, lockRequestSession } from '../../settings/legal/index.js';
 import type { SingleCityContext } from '../../settings/geography/city-context.js';
 import { fenceRead } from '../../catalog/transaction.js';
-import { admitReadyAttachments, lockAttachmentRuntime } from '../../files/file-access/ready-attachment.js';
+import { admitReadyAttachments, captureReadyPreliminaryFiles, lockAttachmentRuntime, transferReadyPreliminaryFiles } from '../../files/file-access/ready-attachment.js';
 import type { ReadyAttachmentContext, ReadyAttachmentRuntime } from '../../files/file-access/ready-attachment.js';
 import { isLifecycleError } from '../../files/file-lifecycle/errors.js';
 import { decide, policyPairKey, SUPPORTED_WORKFLOW_VERSIONS } from '../workflow/registry.js';
@@ -51,9 +51,21 @@ import {
 } from './channel.js';
 import { DEFAULT_ACTIVITY_POLICY } from '../identity/continuation.js';
 import type { ActivityPolicy, OwnershipBasisPort } from '../identity/continuation.js';
+import { numberDigest } from '../identity/number.js';
+import {
+  bindPhoneEndpoint, cancelPhoneLink, cancelPreliminary, confirmPhoneCallback, createPhoneIntake, createPreliminary,
+  invitationBucketKey, issuePhoneLink, listPreliminary, matchPreliminary, redeemPreliminary, spendInvitationQuota,
+  spendMatchQuota,
+} from './preliminary.js';
+import type { CreatePreliminaryInput, MatchInput, PreliminaryPorts, RedeemInput } from './preliminary.js';
+import { claimChannelLink, confirmChannelLink, issueChannelLink, readChannelLink,
+  spendClaimAttempt } from './channel-link.js';
+import type { ChannelLinkPorts, ClaimInput, ConfirmInput, IssueInput, LinkSession,
+  ReadInput } from './channel-link.js';
 import { clientStatusOf } from '../history/status.js';
 import { readChannelPage, readCursor, readLimit } from '../history/store.js';
-import type { P07ChannelContext, P07ChannelSubmit, P07HistoryPage, P07SubmitResult } from '@fixlevelup/p03-contracts/p07';
+import { decodeP07VisitWindows } from '@fixlevelup/p03-contracts/p07';
+import type { P07ChannelContext, P07ChannelSubmit, P07Environment, P07HistoryPage, P07SubmitResult, P07VisitWindow } from '@fixlevelup/p03-contracts/p07';
 
 export type FProof = Omit<FormSessionSelectorInput, 'body'>;
 export type FSubmit = 'createCallback' | 'createRepair';
@@ -70,6 +82,20 @@ export interface CoverageEffect {
 }
 export interface RequestIntakeConfig extends Snapshots {
   readonly currentPolicyId: string;
+  /**
+   * The VERIFIED platform environment of the channel namespace (§4.1 step 6).
+   *
+   * It is deliberately a SEPARATE field from `environment` (the envelope namespace of
+   * `Snapshots`, used for the payload key slots and the sealed AAD): the two are
+   * different facts that happened to share a name, and only this one may be presented
+   * as `P07ChannelContext['environment']`. It must equal
+   * `foundation.channel_connections.environment` of this composition, which is what
+   * `lockConnection` compares against.
+   *
+   * Absent means the composition has not provisioned the channel namespace at all; the
+   * P07 ports then refuse with `NOT_READY` instead of borrowing the envelope value.
+   */
+  readonly channelEnvironment?: P07Environment;
   /** Independently provisioned expected metadata digest per exact workflow/policy pair. */
   readonly supportedPolicies: ReadonlyMap<string,string>;
   readonly formSourceEntryId: string;
@@ -93,7 +119,45 @@ export interface RequestIntakeConfig extends Snapshots {
   readonly search?: ContactSearchIndex;
   readonly dashboard?: DashboardSnapshots;
   readonly syntheticChannel?: SyntheticChannelPort;
+  readonly preliminary?: PreliminaryIntakeConfig;
+  readonly channelLink?: ChannelLinkIntakeConfig;
 }
+
+/** Provisioned by the closed composition. Call evidence comes from its trusted source. */
+export interface PreliminaryIntakeConfig {
+  readonly codeTtlMs: number;
+  readonly invitationTtlMs: number;
+  readonly draftTtlMs: number;
+  readonly limits: PreliminaryPorts['limits'];
+  readonly serviceNumber: PreliminaryPorts['serviceNumber'];
+  readonly verifyCall: (client: PoolClient, input: { requestId: string; contactRevisionId: string;
+    staffId: string; callRef: string }) => Promise<boolean>;
+}
+
+/**
+ * The channel-link half of the composition (§2).
+ *
+ * `permits` and `readiness` are the two trusted ports of §2.5 and §2.1. Until P07-06
+ * provisions the evidence read path, the composition supplies the SYNTHETIC ports the
+ * contract names for T: a permit is a server-side lookup with the same fence/recheck
+ * shape, and readiness resolves the saved basis. They are injected, never defaulted,
+ * so an unprovisioned deployment refuses instead of silently opening a channel.
+ */
+export interface ChannelLinkIntakeConfig {
+  readonly linkTtlMs: number;
+  readonly claimAttempts: number;
+  readonly permits: ChannelLinkPorts['permits'];
+  readonly readiness: ChannelLinkPorts['readiness'];
+}
+
+type StaffRepair = Omit<P05ManualRepairRequest, 'contact'> & {
+  readonly contact: Extract<P05ManualRepairRequest['contact'], { mode: 'PHONE' }>;
+};
+type StaffPhoneTarget = { readonly requestId: string; readonly contactRevisionId: string;
+  readonly key: string; readonly ifMatch: string };
+type StaffPhoneCall = StaffPhoneTarget & { readonly callRef: string };
+const PRELIMINARY_CAPABILITIES = ['requests.preliminary.read'] as const;
+const REDEEM_CAPABILITIES = ['requests.preliminary.read', 'requests.create'] as const;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const CLOSING = new Set<CommandName>(['WithdrawPhonePermission','CancelRequest']);
@@ -291,7 +355,7 @@ export class RequestIntake {
       if (body.consent.evidenceId !== consent.id || body.consent.documentVersionId !== consent.document_version_id) { return deny('CONSENT_REQUIRED'); }
       const city = await currentCity(client);
       if (city.cityId !== anchor.intake_city_id || city.cityVersionId !== anchor.intake_city_version_id) { return deny('CITY_CONTEXT_STALE'); }
-      const finish = await this.create(client,{ actor,command,key:input.key,target:null,match:null,body },body,city,
+      const { finish } = await this.create(client,{ actor,command,key:input.key,target:null,match:null,body },body,city,
         { form:{ selector:anchor.id,secret:prepared.secret }, recheck },consent,files);
       return finish(await recheck());
     });
@@ -342,12 +406,14 @@ export class RequestIntake {
         });
       }
       if (!fresh) { return deny('NOT_READY'); }
-      return await this.create(client,fresh.cmd,fresh.body,fresh.city,{ staff, recheck:staff.recheck });
+      return (await this.create(client,fresh.cmd,fresh.body,fresh.city,{ staff, recheck:staff.recheck })).finish;
     },decidePrepared));
   }
 
   private async create(client: PoolClient, cmd: CommandIdentity, body: P05CallbackRequest | P05RepairRequest | P05ManualRequest,
-    city: SingleCityContext, authorization: Authorization, consent?: ConsentBinding, files?: ReadyAttachmentRuntime): Promise<Decision<WriteResult>> {
+    city: SingleCityContext, authorization: Authorization, consent?: ConsentBinding, files?: ReadyAttachmentRuntime,
+    extraDetails: Readonly<Record<string,string>> = {}, compound?: { readonly sourceVersionId?: string;
+      readonly preferredWindows?: readonly P07VisitWindow[] }) {
     const staffBody = 'type' in body ? body : undefined;
     const repair = 'address' in body ? body : undefined;
     const callback = repair ? undefined : body as P05CallbackRequest | Extract<P05ManualRequest,{type:'CALLBACK'}>;
@@ -364,6 +430,7 @@ export class RequestIntake {
     const status: RequestStatus = offer ? offer.provider === 'TG' ? 'WAITING_TELEGRAM_LINK' : 'WAITING_CHANNEL_LINK'
       : repair ? 'NEW' : 'CALLBACK_REQUIRED';
     const source = await activeReference(client,'REQUEST_SOURCE',staffBody?.sourceEntryId ?? this.config.formSourceEntryId);
+    if (compound?.sourceVersionId !== undefined && source.versionId !== compound.sourceVersionId) { return deny('CONFLICT'); }
     const interval = callback?.callbackIntervalId ? await activeReference(client,'CALLBACK_INTERVAL',callback.callbackIntervalId,city) : null;
     const staffEvidenceTarget = canonicalJson({ cityId:city.cityId, cityVersionId:city.cityVersionId, sourceVersionId:source.versionId,
       operation:cmd.command,key:cmd.key });
@@ -386,7 +453,8 @@ export class RequestIntake {
       await writeAddress(client,this.config,row,ids.address,1,repair.address);
       await writeAppliance(client,this.config,row.id,ids.appliance,1,repair.appliance,repair.fault);
     }
-    await writePreference(client,row.id,ids.preference,1,mode,city.timezone,repair?.urgency,repair?.preferredVisit);
+    await writePreference(client,row.id,ids.preference,1,mode,city.timezone,repair?.urgency,repair?.preferredVisit,
+      compound?.preferredWindows);
     await client.query(`INSERT INTO foundation.request_intake_provenance
       (request_id,source_entry_id,source_version_id,callback_entry_id,callback_version_id) VALUES ($1,$2,$3,$4,$5)`,
     [row.id,source.entryId,source.versionId,interval?.entryId ?? null,interval?.versionId ?? null]);
@@ -394,7 +462,7 @@ export class RequestIntake {
     if (phone && staff) { await insertStaffEvidence(client,row.id,staff.staffId,'PHONE_GIVE',phone); }
     if (offer) { await this.storeOffer(client,row.id,offer); }
     const event = randomUUID();
-    const receipt = await writeEffect(client,this.config.ring,row,cmd,event,randomUUID());
+    const receipt = await writeEffect(client,this.config.ring,row,cmd,event,randomUUID(),extraDetails);
     if (mode === 'PHONE') { await writePhone(client,row,event,'GIVEN',randomUUID(),phone?.id); }
     if (form && consent) {
       await client.query(`INSERT INTO foundation.request_session_submits
@@ -403,7 +471,7 @@ export class RequestIntake {
         consent.id,consent.document_id,consent.document_version_id,event,cmd.command]);
     }
     await this.config.search?.setContact(client,row,body.contact,mode === 'PHONE');
-    await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+    if (!compound) { await client.query('SET CONSTRAINTS ALL IMMEDIATE'); }
     const deadlines: Deadline[] = [];
     const fileIds = 'attachments' in body ? body.attachments : undefined;
     if (fileIds?.length) {
@@ -413,18 +481,92 @@ export class RequestIntake {
       deadlines.push([attached.expiresAtMs,'CONFLICT']);
     }
     if (offer) { deadlines.push([offer.validUntil.getTime(),'CHANNEL_NOT_READY']); }
-    for (const evidence of [manual,phone]) {
-      if (evidence) {
+    const evidenceProofs = [manual, phone].filter((proof) => proof !== undefined);
+    const ensureEvidence = async () => {
+      for (const evidence of evidenceProofs) {
         if (!await staffEvidenceLive(client,staffEvidence,evidence)) { return deny('FORBIDDEN'); }
-        deadlines.push([evidence.validUntil.getTime(),'FORBIDDEN']);
       }
+    };
+    if (!compound) { await ensureEvidence(); }
+    for (const evidence of evidenceProofs) {
+      deadlines.push([evidence.validUntil.getTime(),'FORBIDDEN']);
     }
     for (const reference of [source,interval]) {
       if (reference && reference.validUntil !== null) { deadlines.push([Date.parse(reference.validUntil),'CONFLICT']); }
     }
     // All mutable facts remain under their fences. Expiry is decided at the
     // caller's last F proof or final staff-proof SQL sample, after all awaits.
-    return atDecision(deadlines, () => ({ receipt,replayed:false }));
+    const written = { receipt, replayed: false };
+    return { result: written, finish: atDecision(deadlines, () => written), ensureEvidence };
+  }
+
+  /**
+   * P07-03b · the STAFF intake inside a transaction the CALLER already owns.
+   *
+   * A converted preliminary and a phone intake both need a manual STAFF request as one
+   * step of a larger transaction (the conversion edge, the spent code, the
+   * attestation). Opening a second transaction inside `withP05` would put those rows
+   * in a different snapshot, so the write path is exposed here with the caller's
+   * `P05Context` and its already-authorized city.
+   *
+   * It is the SAME `create` the ordinary manual path uses: every P05 invariant of a
+   * manual intake (evidence, consent, provenance, phone permission, effect, audit and
+   * outbox) still applies, and the only addition is the `extraDetails` marker that
+   * lets the later commands prove a phone intake without a new command name.
+   */
+  private async submitStaffInTransaction(staff: P05Context, input: {
+    readonly key: string; readonly body: P05ManualRequest; readonly city: SingleCityContext;
+    readonly ifMatch?: string; readonly extraDetails?: Readonly<Record<string, string>>;
+    readonly sourceVersionId?: string; readonly preferredWindows?: readonly P07VisitWindow[];
+  }): Promise<WriteResult & { readonly finalize?: () => Promise<Date> }> {
+    const { client } = staff;
+    await this.config.search?.lock(client);
+    await fenceRead(client);
+    await geoFence(client);
+    // The target city is authorized HERE, not assumed from the caller: the conversion
+    // and the phone intake both name a city, and a command that writes into a city the
+    // actor is not assigned to must fail like any other P05 command.
+    await staff.authorizeCity(input.city.cityId);
+    // A city version must belong to the city it is claimed for, or the aggregate would
+    // cite a version that never described this city.
+    const { rows: [version] } = await client.query<{ present: boolean }>(
+      `SELECT true AS present FROM foundation.service_city_versions
+       WHERE id=$1 AND city_id=$2`, [input.city.cityVersionId, input.city.cityId]);
+    if (!version) { return deny('CONFLICT'); }
+    const actor: Actor = { kind: 'STAFF', id: staff.staffId };
+    const command: CommandName = input.body.type === 'CALLBACK' ? 'CreateCallback' : 'CreateRepair';
+    const cmd: CommandIdentity = { actor, command, key: input.key, target: null, match: input.ifMatch ?? null,
+      body: input.body };
+    await lockStaffCommandKey(client, actor, 'CreateManualRequest', input.key);
+    const known = await findManualEvent(client, cmd);
+    if (known) {
+      const row = await requestRow(client, known.request_id, false);
+      if (!row) { return deny('NOT_READY'); }
+      await staff.authorizeCity(row.city_id);
+      if (row.city_id !== input.city.cityId) { return deny('NOT_FOUND'); }
+      const { rows: [event] } = await client.query<{ matches: boolean }>(
+        `SELECT details @> $2::jsonb AS matches FROM foundation.request_events WHERE id=$1 AND request_id=$3`,
+        [known.id, JSON.stringify(input.extraDetails ?? {}), row.id]);
+      if (!event?.matches) { return deny('IDEMPOTENCY_KEY_REUSED'); }
+      const receipt = await checkedReceipt(client, row, known.id);
+      const replay = replayReceipt(this.config.ring, cmd, receipt);
+      // A replay answers only for a city the actor may still see, and only after the
+      // live re-basis: a revoked assignment or an expired session must not read back a
+      // recorded result.
+      await staff.recheck();
+      return { receipt: replay, replayed: true };
+    }
+    const prepared = await this.create(client, cmd, input.body, input.city, { staff, recheck: staff.recheck },
+      undefined, undefined, input.extraDetails ?? {},
+      { ...(input.sourceVersionId === undefined ? {} : { sourceVersionId: input.sourceVersionId }),
+        ...(input.preferredWindows === undefined ? {} : { preferredWindows: input.preferredWindows }) });
+    return { ...prepared.result, finalize: async () => {
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+      await prepared.ensureEvidence();
+      const clock = await staff.recheck();
+      prepared.finish(clock);
+      return clock;
+    } };
   }
 
   private async storeOffer(client: PoolClient, id: string, offer: OfferBasis): Promise<void> {
@@ -436,6 +578,487 @@ export class RequestIntake {
   private async staffCall<T>(run: () => Promise<T>): Promise<T> {
     try { return await run(); }
     catch (error) { if (error instanceof P05CommitUnknown) { return deny('NOT_READY'); } throw error; }
+  }
+
+  private preliminaryConfig(): PreliminaryIntakeConfig {
+    if (!this.hasChannelRequests || !this.config.preliminary) { return deny('NOT_READY'); }
+    return this.config.preliminary;
+  }
+
+  /**
+   * The channel namespace of this composition, or a refusal.
+   *
+   * `environment` is the ENVELOPE namespace (key slots, sealed AAD) and must never be
+   * substituted here: a number digested under an envelope label is not the number the
+   * adapter proved under `P07ChannelContext['environment']`. An unprovisioned value is
+   * a configuration defect, so it fails closed rather than defaulting.
+   */
+  private channelEnvironment(): P07Environment {
+    return this.config.channelEnvironment ?? deny('NOT_READY');
+  }
+
+  private preliminaryPorts(config: PreliminaryIntakeConfig): PreliminaryPorts {
+    return {
+      ring: this.config.ring, keySlots: this.config.keySlots, environment: this.config.environment,
+      channelEnvironment: this.channelEnvironment(),
+      policyId: this.config.currentPolicyId, workflow: (client, id) => this.rules(client, id),
+      activityPolicy: this.config.activityPolicy ?? (() => DEFAULT_ACTIVITY_POLICY),
+      ...(this.config.ownership === undefined ? {} : { ownership: this.config.ownership }),
+      quotaBoundary: 'COMPOSITION',
+      codeTtlMs: config.codeTtlMs, invitationTtlMs: config.invitationTtlMs, draftTtlMs: config.draftTtlMs,
+      limits: config.limits,
+      serviceNumber: (client, cityId) => config.serviceNumber(client, cityId),
+      consentDocumentVersion: async (client) => {
+        const { rows: [document] } = await client.query<{ current_version_id: string | null }>(
+          `SELECT current_version_id FROM foundation.legal_documents
+           WHERE purpose='REQUEST_PROCESSING' AND kind='CONSENT_FORM'`);
+        return document?.current_version_id ?? deny('CONSENT_REQUIRED');
+      },
+      draftSource: async (client) => {
+        const source = await activeReference(client, 'REQUEST_SOURCE', this.config.formSourceEntryId);
+        return { entryId: source.entryId, versionId: source.versionId };
+      },
+      contactNumberDigest: async (client, input) => {
+        const contact = await readStoredContact(client, {
+          id: input.requestId, current_contact_revision_id: input.contactRevisionId,
+        }, this.config);
+        // The contact digest is the CHANNEL namespace: `requireProof` digests the
+        // presented number under `P07ChannelContext['environment']`, so the stored
+        // number must be digested under the same value or a lawful binding can never
+        // match its own proof.
+        return numberDigest(this.config.ring, this.channelEnvironment(), contact.phone).digest;
+      },
+    };
+  }
+
+  private async lockPreliminaryFileRuntime(client: PoolClient): Promise<ReadyAttachmentRuntime | undefined> {
+    if (!this.config.attachments) { return undefined; }
+    try { return await lockAttachmentRuntime(client, this.config.attachments); }
+    catch (error) {
+      if (isLifecycleError(error) && error.code === 'NOT_CONFIGURED') { return undefined; }
+      throw error;
+    }
+  }
+
+  async createPreliminary(proof: FProof, input: Omit<CreatePreliminaryInput, 'sessionId' | 'sessionRecheck'>) {
+    const config = this.preliminaryConfig();
+    if (!UUID.test(input.key)) { return deny('INVALID_REQUEST'); }
+    const prepared = await this.form.prepareRequestProof(proof, true);
+    return await this.transaction(async (client) => {
+      await fenceRead(client);
+      await geoFence(client);
+      const files = input.publicationIds?.length ? await this.lockPreliminaryFileRuntime(client) : undefined;
+      const { anchor, recheck } = await prepared.lock(client);
+      const ports = this.preliminaryPorts(config);
+      if (!anchor.intake_city_id) { return deny('NOT_READY'); }
+      const serviceNumber = await ports.serviceNumber(client, anchor.intake_city_id);
+      const result = await createPreliminary(client, {
+        ...ports,
+        ...(files === undefined ? {} : { captureDraftFiles: (inner, target) => captureReadyPreliminaryFiles(inner, files, {
+          ...target, session: { sessionId: anchor.id, token: prepared.secret },
+        }) }),
+      }, { ...input, sessionId: anchor.id, sessionRecheck: recheck });
+      return { ...result, serviceNumber };
+    });
+  }
+
+  /**
+   * §2 — the channel-link half of the composition.
+   *
+   * Issue/Read/Confirm are F-authorized: the same `prepareRequestProof(..., true)`
+   * that the form submit path uses, whose `lock()` is the live F anchor and whose
+   * `recheck()` re-proves the session at T0. Claim is C-authorized: the adapter has
+   * already verified the private channel context and the platform proof, so this
+   * layer supplies no F anchor at all.
+   */
+  private channelLinkPorts(config: ChannelLinkIntakeConfig): ChannelLinkPorts {
+    return {
+      ring: this.config.ring, keySlots: this.config.keySlots, environment: this.config.environment,
+      channelEnvironment: this.channelEnvironment(),
+      policyId: this.config.currentPolicyId, workflow: (client, id) => this.rules(client, id),
+      activityPolicy: this.config.activityPolicy ?? (() => DEFAULT_ACTIVITY_POLICY),
+      ...(this.config.ownership === undefined ? {} : { ownership: this.config.ownership }),
+      linkTtlMs: config.linkTtlMs, claimAttempts: config.claimAttempts,
+      permits: config.permits, readiness: config.readiness,
+      consentDocumentVersion: async (client) => {
+        const { rows: [document] } = await client.query<{ current_version_id: string | null }>(
+          `SELECT current_version_id FROM foundation.legal_documents
+           WHERE purpose='REQUEST_PROCESSING' AND kind='CONSENT_FORM'`);
+        return document?.current_version_id ?? deny('CONSENT_REQUIRED');
+      },
+    };
+  }
+
+  private channelLinkConfig(): ChannelLinkIntakeConfig {
+    const config = this.config.channelLink;
+    // Fail closed: an unprovisioned composition must not silently issue links.
+    if (config === undefined) { return deny('NOT_READY'); }
+    return config;
+  }
+
+  async issueChannelLink(proof: FProof, input: Omit<IssueInput, 'session'>) {
+    const config = this.channelLinkConfig();
+    if (!UUID.test(input.key) || !UUID.test(input.requestId)) { return deny('INVALID_REQUEST'); }
+    const prepared = await this.form.prepareRequestProof(proof, true);
+    return await this.transaction(async (client) => {
+      await fenceRead(client);
+      await geoFence(client);
+      const { anchor, recheck } = await prepared.lock(client);
+      const session: LinkSession = { sessionId: anchor.id, recheck };
+      return await issueChannelLink(client, this.channelLinkPorts(config), { ...input, session });
+    });
+  }
+
+  async readChannelLink(proof: FProof, input: Omit<ReadInput, 'session'>) {
+    const config = this.channelLinkConfig();
+    if (!UUID.test(input.linkId)) { return deny('INVALID_REQUEST'); }
+    const prepared = await this.form.prepareRequestProof(proof, true);
+    return await this.transaction(async (client) => {
+      await fenceRead(client);
+      await geoFence(client);
+      const { anchor, recheck } = await prepared.lock(client);
+      const session: LinkSession = { sessionId: anchor.id, recheck };
+      return await readChannelLink(client, this.channelLinkPorts(config), { ...input, session });
+    });
+  }
+
+  /**
+   * Claim is a C command: the adapter proves the platform account, so no F proof is
+   * involved. The transaction still takes the global fences in the contract's order.
+   *
+   * The attempt budget is spent in a SEPARATE transaction that commits before the
+   * claim itself — the `T_quota` shape of contract §3. An increment inside the claim's
+   * transaction would be rolled back by every refusal it is meant to count (the
+   * service rolls back on `deny`), so the bound would bound nothing. Spending first is
+   * what makes "a bounded number of attempts" true; a refusal of the claim afterwards
+   * leaves the counter spent, which is the whole point.
+   */
+  async claimChannelLink(input: Omit<ClaimInput, 'attempt'>) {
+    const config = this.channelLinkConfig();
+    if (!UUID.test(input.key) || !UUID.test(input.linkId)) { return deny('INVALID_REQUEST'); }
+    // §2.6: the attempt is reserved and its verdict is judged in its OWN committed
+    // transaction, then carried into the decision. The bound is decided exactly once.
+    const attempt = await this.transaction(async (client) => {
+      await geoFence(client);
+      return await spendClaimAttempt(client, this.channelLinkPorts(config), input);
+    });
+    // The ONE neutral refusal of §2.2: an exhausted budget is indistinguishable from a
+    // link that never existed, so the limit cannot be probed either.
+    if (!attempt.admitted) { return deny('NOT_FOUND'); }
+    return await this.transaction(async (client) => {
+      await geoFence(client);
+      return await claimChannelLink(client, this.channelLinkPorts(config), { ...input, attempt });
+    });
+  }
+
+  async confirmChannelLink(proof: FProof, input: Omit<ConfirmInput, 'session'>) {
+    const config = this.channelLinkConfig();
+    if (!UUID.test(input.key) || !UUID.test(input.linkId)) { return deny('INVALID_REQUEST'); }
+    const prepared = await this.form.prepareRequestProof(proof, true);
+    return await this.transaction(async (client) => {
+      await fenceRead(client);
+      await geoFence(client);
+      const { anchor, recheck } = await prepared.lock(client);
+      const session: LinkSession = { sessionId: anchor.id, recheck };
+      return await confirmChannelLink(client, this.channelLinkPorts(config), { ...input, session });
+    });
+  }
+
+  async listPreliminary(proof: SessionProof, input: Parameters<typeof listPreliminary>[2]) {    const ports = this.preliminaryPorts(this.preliminaryConfig());
+    if (!Number.isInteger(input.limit) || input.limit < 1) { return deny('INVALID_REQUEST'); }
+    return await this.staffCall(() => this.staff.withP05Read(proof, PRELIMINARY_CAPABILITIES, async (staff) => {
+      await geoFence(staff.client);
+      await staff.authorizeCity(input.cityId);
+      return await listPreliminary(staff.client, ports, input);
+    }));
+  }
+
+  async matchPreliminary(proof: SessionProof, input: Omit<MatchInput, 'staffId'>) {
+    const ports = this.preliminaryPorts(this.preliminaryConfig());
+    // Both phases reauthorize the city. Quota commits independently before any lookup.
+    const allowed = await this.staffCall(() => this.staff.withP05ScopedCommand(proof, PRELIMINARY_CAPABILITIES, async (staff) => {
+      await geoFence(staff.client);
+      await staff.authorizeCity(input.cityId);
+      return await spendMatchQuota(staff.client, ports, { cityId: input.cityId, staffId: staff.staffId });
+    }));
+    if (!allowed) { return deny('QUOTA'); }
+    const match = await this.staffCall(() => this.staff.withP05ScopedCommand(proof, PRELIMINARY_CAPABILITIES, async (staff) => {
+      await geoFence(staff.client);
+      await staff.authorizeCity(input.cityId);
+      return await matchPreliminary(staff.client, ports, { ...input, staffId: staff.staffId });
+    }));
+    return match ?? deny('NOT_FOUND');
+  }
+
+  async cancelPreliminary(proof: SessionProof, input: Omit<Parameters<typeof cancelPreliminary>[2], 'staffId' | 'cityId'>) {
+    const ports = this.preliminaryPorts(this.preliminaryConfig());
+    if (!UUID.test(input.key) || !UUID.test(input.preliminaryId)) { return deny('INVALID_REQUEST'); }
+    return await this.staffCall(() => this.staff.withP05Command(proof, PRELIMINARY_CAPABILITIES, async (staff) => {
+      await geoFence(staff.client);
+      const { rows: [target] } = await staff.client.query<{ city_id: string }>(
+        'SELECT city_id FROM foundation.intake_preliminary_requests WHERE id=$1', [input.preliminaryId]);
+      if (!target) { return deny('NOT_FOUND'); }
+      await staff.authorizeCity(target.city_id);
+      return await cancelPreliminary(staff.client, ports, { ...input, staffId: staff.staffId });
+    }));
+  }
+
+  async redeemPreliminary(proof: SessionProof, input: Omit<RedeemInput, 'staffId' | 'contact' | 'source' | 'commandIntent'> & {
+    readonly contact: StaffRepair['contact'];
+    readonly evidenceId: string;
+    readonly changes?: Partial<Pick<StaffRepair, 'address' | 'appliance' | 'fault' | 'urgency' | 'preferredVisit'>>;
+  }) {
+    const config = this.preliminaryConfig();
+    if (!UUID.test(input.key) || !UUID.test(input.preliminaryId)) { return deny('INVALID_REQUEST'); }
+    return await this.staffCall(() => this.staff.withP05Command(proof, REDEEM_CAPABILITIES, async (staff) => {
+      const { client } = staff;
+      await this.config.search?.lock(client);
+      await fenceRead(client);
+      await geoFence(client);
+      await staff.authorizeCity(input.cityId);
+      const ports = this.preliminaryPorts(config);
+      const files = await this.lockPreliminaryFileRuntime(client);
+      const { changes, evidenceId, ...command } = input;
+      let finalize: (() => Promise<Date>) | undefined;
+      return await redeemPreliminary(client, {
+        ...ports,
+        ...(files === undefined ? {} : { transferDraftFiles: (inner, target) => transferReadyPreliminaryFiles(inner, files, target) }),
+      }, {
+        ...command, source: 'PHONE', staffId: staff.staffId,
+        commandIntent: { evidenceId, contact: input.contact, changes: changes ?? null },
+      }, async (inner, effect) => {
+        if (!effect.basis) { return deny('NOT_READY'); }
+        const { cityVersionId, sourceEntryId, sourceVersionId } = effect.basis;
+        const city = await this.preliminaryStaffCity(staff, effect.cityId, cityVersionId);
+        const body = this.preliminaryManualRepair({
+          address: effect.draft.address, appliance: effect.draft.appliance, fault: effect.draft.fault,
+          ...changes, type: 'REPAIR', sourceEntryId, evidenceId, contact: input.contact,
+        });
+        const preferredWindows = this.preliminaryVisitWindows(effect.draft.preferredWindows);
+        const editedFields = changes === undefined ? [] : [
+          ...(['address', 'appliance', 'fault'] as const).filter((field) =>
+            changes[field] !== undefined && canonicalJson(body[field]) !== canonicalJson(effect.draft[field])),
+          ...(['urgency', 'preferredVisit'] as const).filter((field) => changes[field] !== undefined),
+        ];
+        const prepared = await this.submitStaffInTransaction(staff, {
+          key: effect.key, body, city, sourceVersionId, preferredWindows,
+          extraDetails: { ...effect.extraDetails, editedFields: editedFields.join(',') },
+        });
+        if (prepared.replayed) { return deny('CONFLICT'); }
+        finalize = prepared.finalize;
+        const { receipt } = prepared;
+        if (effect.draft.noCall) {
+          await inner.query(`INSERT INTO foundation.request_call_policies(request_id,mode,source,event_id)
+            VALUES ($1,'DO_NOT_CALL','STAFF_MANUAL',$2)`, [receipt.requestId, receipt.eventId]);
+        }
+        return receipt;
+      }, async () => await finalize?.());
+    }));
+  }
+
+  private preliminaryVisitWindows(value: readonly unknown[]): readonly P07VisitWindow[] {
+    try { return decodeP07VisitWindows(value); }
+    catch (error) {
+      if (error instanceof P05DecodeError) { return deny('UNPROCESSABLE'); }
+      throw error;
+    }
+  }
+
+  private preliminaryManualRepair(input: unknown): StaffRepair {
+    try {
+      const result = decodeP05ManualRequest(input);
+      if (result.type === 'REPAIR' && result.contact.mode === 'PHONE') {
+        return { ...result, contact: result.contact };
+      }
+    } catch (error) {
+      if (!(error instanceof P05DecodeError)) { throw error; }
+    }
+    return deny('UNPROCESSABLE');
+  }
+
+  private async preliminaryStaffCity(staff: P05Context, cityId: string, versionId?: string): Promise<SingleCityContext> {
+    await staff.authorizeCity(cityId);
+    const { rows: [version] } = await staff.client.query<{ id: string; timezone: string }>(
+      `SELECT v.id,v.timezone FROM foundation.service_city_versions v
+       JOIN foundation.service_cities c ON c.id=v.city_id
+       WHERE c.id=$1 AND v.id=coalesce($2::uuid,c.current_version_id)`, [cityId, versionId ?? null]);
+    if (!version) { return deny('NOT_FOUND'); }
+    return { cityId, cityVersionId: version.id, timezone: version.timezone };
+  }
+
+  async createPhoneIntake(proof: SessionProof, input: { readonly cityId: string; readonly key: string; readonly body: unknown }) {
+    this.preliminaryConfig();
+    if (!UUID.test(input.key)) { return deny('INVALID_REQUEST'); }
+    return await this.staffCall(() => this.staff.withP05Command(proof, ['requests.create'], async (staff) => {
+      await this.config.search?.lock(staff.client);
+      await fenceRead(staff.client);
+      await geoFence(staff.client);
+      const city = await this.preliminaryStaffCity(staff, input.cityId);
+      const body = this.preliminaryManualRepair(input.body);
+      let finalize: (() => Promise<Date>) | undefined;
+      const result = await createPhoneIntake(staff.client, { staffId: staff.staffId }, async (extraDetails) => {
+        const prepared = await this.submitStaffInTransaction(staff, { body, city, key: input.key, extraDetails });
+        finalize = prepared.finalize;
+        return prepared;
+      });
+      await finalize?.();
+      return result;
+    }));
+  }
+
+  async confirmPhoneCallback(proof: SessionProof, input: StaffPhoneCall) {
+    return await this.staffPhoneCommand(proof, 'requests.review', input,
+      (staff, ports) => confirmPhoneCallback(staff.client, ports, { ...input, staffId: staff.staffId }));
+  }
+
+  async issuePhoneLink(proof: SessionProof, input: StaffPhoneCall) {
+    const ports = this.preliminaryPorts(this.preliminaryConfig());
+    // §4 п.3, the same shape `matchPreliminary` uses: the invitation budget is spent in
+    // its OWN committed transaction BEFORE the command opens, so a rollback of the
+    // command cannot refund the attempt. The command then runs with the COMPOSITION
+    // boundary and does not charge a second time.
+    //
+    // The capability is `requests.review`, NOT the preliminary queue code: issuing an
+    // invitation is a request-review action, and gating the quota phase on
+    // `requests.preliminary.read` would refuse every lawful reviewer who does not also
+    // work the А1.2 queue — and would charge a principal that may not issue at all.
+    // §4 п. 3: a REPLAY of an already recorded command returns its original receipt even
+    // when the budget for NEW issuances is exhausted. Spending first would answer `QUOTA`
+    // to a caller whose invitation already exists — the retry of a successful command
+    // would look like a refusal. So the replay is looked up before the spend; the spend
+    // itself is unchanged for a genuinely new key.
+    const allowed = await this.staffCall(() => this.staff.withP05ScopedCommand(proof, ['requests.review'],
+      async (staff) => {
+        await geoFence(staff.client);
+        const request = await requestRow(staff.client, input.requestId, false);
+        if (!request) { return deny('NOT_FOUND'); }
+        // The city is authorized BEFORE anything is read or spent: the scoped read would
+        // otherwise answer about a request this principal may not see.
+        await staff.authorizeCity(request.city_id);
+        // §4 п. 3: a REPLAY of an already recorded command returns its original receipt
+        // even when the budget for NEW issuances is exhausted. Spending first would answer
+        // `QUOTA` to a caller whose invitation already exists — the retry of a successful
+        // command would look like a refusal. The journal is therefore asked BEFORE the
+        // spend, and the spend is unchanged for a genuinely new key.
+        if (await this.phoneIssueAlreadyRecorded(staff.client, { ...input, staffId: staff.staffId })) {
+          return true;
+        }
+        return await spendInvitationQuota(staff.client, ports, { type: 'INVITE_ISSUE',
+          key: staff.staffId.toLowerCase(), limit: ports.limits.invitationIssue });
+      }));
+    if (!allowed) { return deny('QUOTA'); }
+    return await this.staffPhoneCommand(proof, 'requests.review', input,
+      (staff, commandPorts) => issuePhoneLink(staff.client, commandPorts, { ...input, staffId: staff.staffId }));
+  }
+
+  /**
+   * Whether this exact key was already recorded by a previous Issue.
+   *
+   * It is a READ of the command journal, so it creates no effect and needs no quota: it
+   * only decides whether the attempt has to be charged again. The command itself still
+   * owns the fingerprint comparison and the receipt, so a key reused with different
+   * content is not silently accepted here.
+   */
+  private async phoneIssueAlreadyRecorded(client: PoolClient,
+    input: StaffPhoneCall & { readonly staffId: string }): Promise<boolean> {
+    const { rows } = await client.query(
+      `SELECT 1 FROM foundation.intake_call_operations
+        WHERE operation='ISSUE_INVITATION' AND actor_scope=$1 AND idempotency_key=$2`,
+      [`STAFF:${input.staffId}`, input.key]);
+    return rows.length > 0;
+  }
+
+  async cancelPhoneLink(proof: SessionProof, input: StaffPhoneTarget & { readonly invitationId: string }) {
+    if (!UUID.test(input.invitationId)) { return deny('INVALID_REQUEST'); }
+    return await this.staffPhoneCommand(proof, 'requests.cancel', input,
+      (staff, ports) => cancelPhoneLink(staff.client, ports, { ...input, staffId: staff.staffId }));
+  }
+
+  private async staffPhoneCommand<T>(proof: SessionProof, capability: P05Capability, input: StaffPhoneTarget | StaffPhoneCall,
+    callback: (staff: P05Context, ports: PreliminaryPorts) => Promise<T>): Promise<T> {
+    const config = this.preliminaryConfig();
+    if (![input.key, input.requestId, input.contactRevisionId].every((id) => UUID.test(id))) { return deny('INVALID_REQUEST'); }
+    if (!parseP05Etag(input.ifMatch)) { return deny('PRECONDITION_FAILED'); }
+    return await this.staffCall(() => this.staff.withP05Command(proof, [capability], async (staff) => {
+      await geoFence(staff.client);
+      const request = await requestRow(staff.client, input.requestId, false);
+      if (!request) { return deny('NOT_FOUND'); }
+      await staff.authorizeCity(request.city_id);
+      const current = await requestRow(staff.client, input.requestId, true);
+      if (!current || current.city_id !== request.city_id) { return deny('NOT_FOUND'); }
+      if (current.current_contact_revision_id !== input.contactRevisionId) { return deny('PRECONDITION_FAILED'); }
+      if ('callRef' in input) {
+        if (typeof input.callRef !== 'string' || !input.callRef.trim().length || input.callRef.length > 160) { return deny('NOT_FOUND'); }
+        if (!await config.verifyCall(staff.client, { ...input, staffId: staff.staffId, callRef: input.callRef })) {
+          return deny('NOT_FOUND');
+        }
+      }
+      return await callback(staff, this.preliminaryPorts(config));
+    }));
+  }
+
+  async bindPhoneRequestEndpoint(input: Parameters<typeof bindPhoneEndpoint>[2]) {
+    const ports = this.preliminaryPorts(this.preliminaryConfig());
+    if (input.proof.method === 'SYNTHETIC_TEST' && (input.channel.environment !== 'SYNTHETIC'
+      || this.config.syntheticChannel?.(input.channel) !== true)) { return deny('CHANNEL_PROOF_REQUIRED'); }
+    if (![input.key, input.invitationId, input.consentEvidenceRef].every((id) => UUID.test(id))) { return deny('INVALID_REQUEST'); }
+    // §4 п. 3/§4 п. 6: a REPLAY of an already recorded binding returns its original
+    // receipt even when the presentation budget is exhausted. Charging first would answer
+    // `QUOTA` to a caller whose binding already exists, so the journal is asked first and
+    // the budget is spent only for a genuinely new key. The read is scoped by city, which
+    // is why it looks the invitation up before asking.
+    const alreadyRecorded = await this.transaction(async (client) => {
+      await geoFence(client);
+      const invitation = await this.readInvitationTarget(client, input.invitationId);
+      if (!invitation) { return false; }
+      return await this.phoneBindAlreadyRecorded(client, { requestId: invitation.requestId, key: input.key });
+    });
+    if (!alreadyRecorded) {
+      const key = invitationBucketKey(ports, input.channel);
+      if (key === undefined) { return deny('NOT_READY'); }
+      // §4 п.3: the presentation budget is spent BEFORE the command holds any lock, so a
+      // refusal or a rollback cannot refund it — and so the spend never waits on the
+      // command's own connection while that connection waits for a pool slot.
+      const allowed = await this.transaction(async (quotaClient) => await spendInvitationQuota(quotaClient, ports,
+        { type: 'INVITE_REDEEM', key, limit: ports.limits.invitationRedeem }));
+      if (!allowed) { return deny('QUOTA'); }
+    }
+    return await this.transaction(async (client) => {
+      await geoFence(client);
+      const result = await bindPhoneEndpoint(client, ports, input);
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+      return result;
+    });
+  }
+
+  /**
+   * The request an invitation belongs to, or `undefined` for an unknown one.
+   *
+   * A read only: it answers whether the retry is a retry, and never reveals more than the
+   * id the caller already has.
+   */
+  private async readInvitationTarget(client: PoolClient, invitationId: string) {
+    const { rows: [row] } = await client.query<{ request_id: string }>(
+      'SELECT request_id FROM foundation.request_phone_link_challenges WHERE id=$1', [invitationId]);
+    return row === undefined ? undefined : { requestId: row.request_id };
+  }
+
+  /**
+   * Whether this exact key was already recorded by a previous Bind.
+   *
+   * It is a READ of the recorded effect, so it creates nothing and needs no budget: it
+   * only decides whether the presentation has to be charged again. A retry of a binding
+   * that already succeeded must return its receipt, not `QUOTA` — the attempt was already
+   * paid for by the call that wrote the event. The command still owns the fingerprint
+   * comparison, so a key reused with different content is not silently accepted here.
+   */
+  private async phoneBindAlreadyRecorded(client: PoolClient,
+    input: { readonly requestId: string; readonly key: string }): Promise<boolean> {
+    const { rows } = await client.query(
+      `SELECT 1 FROM foundation.request_events
+        WHERE request_id=$1 AND command='BindPhoneRequestEndpoint' AND idempotency_key=$2`,
+      [input.requestId, input.key]);
+    return rows.length > 0;
   }
 
   private async staffTarget(staff: P05Context, id: string) {
