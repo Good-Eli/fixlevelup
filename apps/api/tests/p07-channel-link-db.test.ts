@@ -957,6 +957,20 @@ p07DatabaseIntegration('P07-03a web channel link', () => {
     // `lockClaimConnection` is satisfied. Only the CONFIGURED namespace disagrees — the
     // case the stored-row comparison cannot see, and the one that would fix a candidate
     // whose number was digested under a namespace Confirm will never use.
+    // Even the exported command boundary must authenticate the link before it
+    // discloses a configuration mismatch; the composition's durable spend normally
+    // performs this check one transaction earlier.
+    const attempt = await fixture.asRuntime((client) => spendClaimAttempt(client, ports(fixture),
+      { linkId: link.linkId, token: link.token }));
+    expect(attempt.admitted).toBe(true);
+    const wrongToken = await fixture.asRuntime((client) => refusalOf(() => claimChannelLink(client,
+      ports(fixture, { channelEnvironment: 'LIVE' }), {
+        linkId: link.linkId, token: mintOther(), channel: context(tg.id, subject),
+        proof: proofFor({ connectionId: tg.id, subject, number: raw }), key: randomUUID(),
+        acceptedTerms: true, consentEvidenceRef: randomUUID(),
+        consentDocumentVersionId: acceptedConsentVersion(fixture), attempt,
+      })));
+    expect(wrongToken).toBe('NOT_FOUND');
     expect(await claimRefusal(link.linkId, link.token, raw, { subject,
       ports: { channelEnvironment: 'LIVE' } })).toBe('CHANNEL_NOT_READY');
     expect((await read(seed, link.linkId)).state).toBe('PENDING');
