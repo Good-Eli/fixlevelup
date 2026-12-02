@@ -1,3 +1,4 @@
+[![P01 technical CI](https://github.com/Good-Eli/fixlevelup/actions/workflows/ci.yml/badge.svg?branch=p07%2Fchannel-identity-2026-12-01)](https://github.com/Good-Eli/fixlevelup/actions/workflows/ci.yml)
 # FixLevelUp
 
 FixLevelUp — платформа для организации заявок на ремонт бытовой техники: клиентский приём заявок, рабочее место менеджера, инструменты мастеров и коммуникация через подключаемые каналы. Проект рассчитан на одну компанию с возможностью последовательно запускать новые города; это не multi-tenant SaaS.
