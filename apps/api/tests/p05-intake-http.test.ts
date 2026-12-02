@@ -2002,10 +2002,11 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
     ['witnesses-3','F normative HTTPS matrix: lawful states 4/6',sliceCells(3),300000],
     ['witnesses-4','F normative HTTPS matrix: lawful states 5/6',sliceCells(4),300000],
     ['witnesses-5','F normative HTTPS matrix: lawful states 6/6',sliceCells(5),300000],
-    ['roles-admin-global','F normative HTTPS matrix: SYSTEM ADMIN GLOBAL role',9,300000],
+    ['roles-admin-global','F normative HTTPS matrix: SYSTEM ADMIN GLOBAL role',5,300000],
     ['roles-admin-city','F normative HTTPS matrix: SYSTEM ADMIN CITY role',13,300000],
     ['roles-manager-city','F normative HTTPS matrix: SYSTEM MANAGER CITY role',13,300000],
     ['roles-custom-city','F normative HTTPS matrix: CUSTOM CITY role',13,300000],
+    ['forms-f','F normative HTTPS matrix: original F creation forms',4,300000],
     ['denials','F normative HTTPS matrix: scope, proof and unmapped-route denials',3*19+8+19+4*10+8+noP05CommandRoutes.length+2,300000],
     ['city-admin-0','CITY-RBAC × state × command: SYSTEM ADMIN CITY states 1/3',6*8,900000],
     ['city-admin-1','CITY-RBAC × state × command: SYSTEM ADMIN CITY states 2/3',6*8,900000],
@@ -2028,7 +2029,10 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
     expect(rolePhases.map(([phase])=>phase)).toEqual([
       'roles-admin-global','roles-admin-city','roles-manager-city','roles-custom-city',
     ]);
-    expect(rolePhases.reduce((sum,[, ,cells])=>sum+cells,0)).toBe(9+13*3);
+    expect(rolePhases.reduce((sum,[, ,cells])=>sum+cells,0)).toBe(5+13*3);
+    const fFormsPhase=phases.find(([phase])=>phase==='forms-f');
+    expect(fFormsPhase?.[2]).toBe(4);
+    expect(rolePhases.reduce((sum,[, ,cells])=>sum+cells,0)+(fFormsPhase?.[2] ?? 0)).toBe(48);
     const cityPhases=phases.filter(([phase])=>phase.startsWith('city-'));
     expect(cityPhases.map(([phase])=>phase)).toEqual([
       'city-admin-0','city-admin-1','city-admin-2',
