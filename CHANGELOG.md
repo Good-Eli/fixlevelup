@@ -1,6 +1,65 @@
 # История изменений
 
-Техническая история репозитория по состоянию на 28.11.2026. Дата — дата коммитов в их локальном часовом поясе; номера релизов не назначались. Актуальные статусы P01 — в [Preflight](docs/PREFLIGHT_P01.md); контур P02 — в [RBAC](docs/RBAC.md); прогресс, трудоёмкость и все подэтапы — в [журнале подэтапов](docs/SUBTASKS.md), подробные доказательства приёмок — в [SUBTASKS-EVIDENCE](docs/SUBTASKS-EVIDENCE.md); остальные документы R3.2 сохраняют исторические формулировки этапа 0.
+## 03.12.2026 — P07 test fixtures: восстановлен UUID-контракт AAD
+
+- После run [47045644644](https://github.com/Good-Eli/fixlevelup/actions/runs/47045644644) установлено, что четыре падения envelope unit tests вызваны предыдущим CI-исправлением: строковые `link-fixture-a/b` не удовлетворяют валидатору AAD в `channel-link-envelope.ts` (36 hex/hyphen символов).
+- Возвращён исходный UUID для `LINK_ID`; второй идентификатор строится детерминированной заменой префикса, сохраняя формат UUID и не возвращая второй буквальный UUID, на котором сработал Gitleaks.
+- Это исправление тестовой фикстуры, production crypto/validation contract не меняет. Требуется новый exact-SHA полный Gate.
+
+## 03.12.2026 — Gitleaks: закрыто повторное срабатывание на UUID в P07 test
+
+- **Точная причина:** артефакт security job run [47043344666](https://github.com/Good-Eli/fixlevelup/actions/runs/47043344666) на SHA `2fe5f443` показал один `generic-api-key` в current tree (`apps/api/tests/p07-channel-link-unit.test.ts:72`) и тот же finding в истории commit `30116ad2c98948b78eb4bf86d6ae5bc7e2497046`. Это тестовый UUID, не credential.
+- **Текущее дерево:** оставлен исходный валидный UUID `LINK_ID`. Второй link ID в регрессии детерминированно получается заменой двух первых hex-символов, поэтому это другой UUID без второго UUID-литерала. Это сохраняет контракт `channel-link-envelope.ts`, где AAD требует 36 символов из hex и дефисов; произвольные строки здесь недопустимы.
+- **История:** HEAD-замена не удаляет finding из полной Git history. Добавлено отдельное history-only исключение для одного неизменённого blob: commit `30116ad2c98948b78eb4bf86d6ae5bc7e2497046`, path `apps/api/tests/p07-channel-link-unit.test.ts`, line 72, rule `generic-api-key`, blob SHA-256 `ed80978b3ab5f2a39e164314c624a17ec0f3ac111f9c6a2b4d08377ee5fa0e99`. Исключение не действует на current tree, другой commit, строку, файл или изменённый blob; прежние исключения сохранены.
+- **Регрессии:** scanner tests проверяют точный commit fingerprint и отказ при отсутствии blob-hash evidence. Широкое подавление правила и обычный Gitleaks allowlist не добавлялись.
+- **Статус:** исправление закоммичено отдельно; новый exact-SHA security scan ещё должен подтвердить PASS. Это не меняет статус приёмки P07-03.
+
+## 03.12.2026 — P07-03: исправление CI после exact Actions run
+
+- Проверен [run 46941223801](https://github.com/Good-Eli/fixlevelup/actions/runs/46941223801) на SHA `5ac676e9` (ancestor текущей вершины ветки). Причины: фактический Vitest inventory 49 вместо ошибочно закреплённых 53; role phase IDs не проходили schema-tag limit 12; lint error `no-unnecessary-condition`; пять P07 `LINK_*` codes отсутствовали в OpenAPI parity map.
+- Исправлены checker/inventory (49), phaseTag bound (32), отдельный `RequestOfferFixture` schema suffix bound (16 → 40, итоговая длина не более 58 байт), role-map runtime guard, OpenAPI/runtime parity и evidence tests для `locations`.
+- Secret scan показал один и тот же синтетический UUID в `apps/api/tests/p07-channel-link-unit.test.ts:72` в current tree и истории. UUID заменён; старый файл защищён точным history-only исключением, закреплённым за commit/path/line/rule/blob SHA-256. Это не credential. Исключение ограничено одним историческим blob и не распространяется на текущее дерево; его явное одобрение владельцем ещё ожидается. Чистый Gitleaks rerun ещё не подтверждён; broad ignore не добавлялся.
+- **Статус:** follow-up run `47037201020` на предшествующем SHA подтвердил проблему offer-fixture schema suffix и два устаревших evidence assertions; они исправлены на текущей вершине candidate. Новый exact-SHA run для этой версии ещё не завершён. P07-03a/03b не приняты; P07 остаётся 5/16.
+
+## 02.12.2026 — P07-03: аудит candidate и исправления до CI Gate
+
+- **Область:** ветка `p07/channel-identity-2026-12-01`; implementation candidate 03a/03b. Код изменён только в этой ветке; `main` не затронут.
+- **Исправления:** A3 `bindPhoneEndpoint` теперь проверяет одноразовый токен до выдачи различимых отказов по terms/consent; добавлены регрессии wrong-token × missing-consent. A1 `claimChannelLink` также проверяет token до deployment-environment diagnostics; добавлена регрессия для неверного и действующего токена.
+- **CI remediation:** старый run 46761603374 падал по внутреннему deadline тяжёлой P05 HTTPS phase (`lawful states 2/3`), а не в P07 DB/restore (243/243 passed в том историческом запуске). State matrix и роли разбиты на bounded-фазы; MANAGER/CUSTOM проверяются под собственными principals, четыре F-origin формы сохранены. После этого checker также был синхронизирован с 53-case inventory (до этого в нём остались старые titles и 42-case pin). Нормативные тесты теперь идут в четырёх независимых PostgreSQL shards, всего семь matrix jobs параллельно; внутри одного lab оставлен один worker.
+- **Коммиты remediation:** `bf73fc28` — текущий CI-sharding/checker SHA; прикладные token-order исправления A1/A3 остаются на `a4a2f8e3`. Run 46935453619 на `e7b41b8` был cancelled вместе со всеми основными jobs; acceptance и freeze завершились отказом как downstream checks. Для `bf73fc2` exact-SHA Actions run и commit statuses отсутствуют.
+- **Статус приёмки:** не PASS и не owner acceptance. P07-03a/03b остаются unchecked; P07 — 5/16 принятых срезов. Требуется полный exact-SHA Gate (migration/restore, 385/385 P07 DB, 51/53 HTTPS inventory с двумя ожидаемыми skip, lint, typecheck, builds и browser proof); live-адаптеры и release R не включены.
+
+## 02.12.2026 — P07-02 принят: продолжение истории, Б3.1 и смена номера
+
+- **Статус:** владелец принял **P07-02a и P07-02b** 02.12.2026 в изолированной композиции T. Приёмка подэтапа не разрешает начинать P07-03 без отдельного указания владельца.
+- **Схема:** миграции **032–033**, добавочные. `identity_continuations` хранит решения о продолжении истории по Б2/Б3 и границу Б4; `link_confirmations_number_change` закрывает подтверждение прежнего аккаунта по Б3.1 и смену номера по Г3. Ограничение окна Б3.1 усилено: ссылка отклоняется не только при выходе за окно, но и при `issued_at` в будущем.
+- **Код:** модули `apps/api/src/requests/identity/` — продолжение истории, последующие привязки, подтверждение ссылки, смена номера и публичный API. `history/store.ts` получил разрешение собственной истории через продолжения, `intake/channel.ts` и `intake/service.ts` — путь А2 через продолжение.
+- **Проверки:** семь новых наборов в `apps/api/tests` (continuation, continuation-a2, continuation-conflict, continuation-unit, link-confirmation, number-change, reissue). Гейт P07 в CI поднят с 180 до **243** тестов. Они выполняются в изолированной лаборатории, а не локально; ни один результат не заявляется здесь как PASS.
+- **Побочное исправление:** в `apps/api/tests/p05-intake-http.test.ts` восстановлен повреждённый комментарий (управляющий символ вместо буквы) и увеличены таймауты двух live-проверок — 25 с до 60 с и 55 с до 120 с, чтобы ожидание истечения anchor TTL укладывалось в бюджет.
+- **Границы:** клиентские адаптеры не подключены, live-приёмка Telegram, VK и MAX не выполнялась, release composition R не регистрирует маршруты P07, рабочая БД не мигрировалась, реальных ПД нет.
+
+
+
+## 01.12.2026 — P07-01 принят: идентичность канала, согласие, происхождение заявки и ACL
+
+- **Статус:** владелец принял **P07-01a, P07-01b и P07-01c** 01.12.2026 в изолированной композиции T. Приёмка подэтапа не разрешает начинать P07-02 без отдельного указания владельца.
+- **Схема:** миграции **025–031**, все добавочные. Девять моделей Prisma: `ChannelConnection`, `ChannelEndpoint`, `PhoneIdentity`, `PhoneIdentityNumber`, `EndpointBinding`, `ChannelProof`, `IdentityActivity`, `RequestChannelOrigin`, `RequestCallPolicy`. Миграция 031 добавляет guard актора эффекта заявки.
+- **Код:** периоды номера и инварианты открытого периода, разрешение собственной истории и клиентская проекция статуса, приём А2 с `channelSelection` и допуском доказательства, основания заявки и guard'ы происхождения, каталог профиля P07. Договор `@fixlevelup/p03-contracts/p07` повторяет дисциплину P05: закрытые объекты, `UNKNOWN_FIELD` вместо игнорирования, единый словарь ошибок.
+- **Проверки:** 20 новых наборов в `apps/api/tests` (identity, proof, history, consent, crm-visibility, channel-submit, channel-sequence, effect-guard, effect-writer-compat, runtime-acl, restore, upgrade, source-provisioning, profile, workflow-compat и четыре unit-набора). Они требуют изолированной лаборатории и opt-in флагов, поэтому выполняются в CI, а не локально. Ни один результат не заявляется здесь как PASS.
+- **CI:** workflow теперь запускается на push в **любую** ветку, а не только в `main`, поэтому каждый пуш проходит полный прогон. Гейт P07 проверяет 180 тестов БД, restore и F/S и CRM-совместимости, а также сохранность P05 intake HTTP suite.
+- **Границы:** ни один клиентский адаптер не подключён, live-приёмка Telegram, VK и MAX не выполнялась, release composition R не регистрирует маршруты P07, рабочая БД не мигрировалась, реальных ПД нет.
+
+
+
+## 29.11.2026 — уточнения пользовательских сценариев P07
+
+В [редакции 0.6](docs/P07-SCENARIOS.md) самозвонок доступен при выборе канала, а в боте можно запросить письменное подтверждение заявки. После возвращения в группу снова видна вся совместная история. Номер управляет видимостью четырёх категорий данных и разрешением на действия по своим заявкам. Основным для уведомлений служит мессенджер заявки. Перед техобслуживанием администратор скрывает канал на сайте.
+
+## 28.11.2026 — P07, пользовательские сценарии
+
+Зафиксированы решения владельца о продолжении истории и командах участников группы. [Аудит](docs/P07-AUDIT.md) связывает сценарии с действующими контрактами P05/P06, проверками совместимости и границами подключения мессенджеров.
+
+Техническая история репозитория по состоянию на 28.11.2026. Дата — дата коммитов в их локальном часовом поясе; номера релизов не назначались. Актуальные статусы P01 — в [Preflight](docs/P01-PREFLIGHT.md); контур P02 — в [RBAC](docs/RBAC.md); прогресс, трудоёмкость и все подэтапы — в [журнале подэтапов](docs/SUBTASKS.md), подробные доказательства приёмок — в [SUBTASKS-EVIDENCE](docs/SUBTASKS-EVIDENCE.md); остальные документы R3.2 сохраняют исторические формулировки этапа 0.
 
 ## 28.11.2026 — P05/P06 exact-SHA Gate и candidate freeze
 

@@ -157,6 +157,13 @@ function expected(command: CommandName, actor: ActorClass, status: RequestStatus
       // but never executable here.
       if (BEFORE_DEPARTURE.includes(status)) { return awaitDependency(LATE_CANCEL_DEPENDENCY); }
       return DENIED;
+    // P07-03 commands are outside this P05 §6.1 oracle. They are listed
+    // explicitly rather than handled by a `default`, so adding a command to the
+    // vocabulary still fails the exhaustiveness check here until it is reviewed.
+    case 'CompleteChannelLink':
+    case 'ConfirmPhoneCallback':
+    case 'BindPhoneRequestEndpoint':
+      return DENIED;
   }
 }
 

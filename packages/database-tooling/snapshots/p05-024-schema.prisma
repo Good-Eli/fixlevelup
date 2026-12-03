@@ -1,0 +1,2203 @@
+generator client {
+  provider               = "prisma-client"
+  output                 = "../apps/api/src/generated/prisma"
+  moduleFormat           = "esm"
+  generatedFileExtension = "ts"
+  importFileExtension    = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+  schemas  = ["foundation"]
+}
+
+// Technical infrastructure, staff access and city settings. No customers or requests yet.
+model AuditLog {
+  id            String   @id @db.Uuid
+  operation     String   @db.VarChar(64)
+  correlationId String   @map("correlation_id") @db.Uuid
+  occurredAt    DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  details       Json     @default("{}") @db.JsonB
+  // Migration 024: a P05 command receipt names its own audit row exactly once.
+  requestCommandReceipts RequestCommandReceipt[]
+
+  @@map("audit_logs")
+  @@schema("foundation")
+}
+
+model Staff {
+  id              String              @id @db.Uuid
+  role            String              @db.VarChar(16)
+  employmentState String              @map("employment_state") @db.VarChar(16)
+  authVersion        Int                   @default(0) @map("auth_version")
+  displayName        String?               @map("display_name") @db.VarChar(80)
+  profileVersion     Int                   @default(0) @map("profile_version")
+  createdRoles       Role[]                @relation("RoleCreatedBy")
+  updatedRoles       Role[]                @relation("RoleUpdatedBy")
+  roleAssignments    StaffRoleAssignment[] @relation("RoleSubject")
+  assignedRoles      StaffRoleAssignment[] @relation("RoleAssignedBy")
+  revokedRoles       StaffRoleAssignment[] @relation("RoleRevokedBy")
+  webCredential      StaffWebCredential?
+  bootstrapMarker    StaffBootstrapMarker?
+  webSessions          WebSession[]
+  permissions          UserPermission[]
+  grantedPermissions   UserPermission[]        @relation("UserPermissionGrantedBy")
+  staffTelegramLinks   StaffTelegramLink[]
+  linkedTelegramLinks  StaffTelegramLink[]     @relation("StaffTelegramLinkLinkedBy")
+  reviewedCityVersions ServiceCityVersion[]    @relation("CityVersionReviewer")
+  reviewedSettings     BusinessSettingsVersion[] @relation("BusinessSettingsReviewer")
+  createdAreaVersions   ServiceAreaVersion[]    @relation("ServiceAreaVersionCreator")
+  publishedAreaVersions ServiceAreaVersion[]    @relation("ServiceAreaVersionPublisher")
+  cityAssignments       StaffAdminCityAssignment[]  @relation("AdminCityAssignmentSubject")
+  grantedCityAssignments StaffAdminCityAssignment[] @relation("AdminCityAssignmentGrantor")
+  revokedCityAssignments StaffAdminCityAssignment[] @relation("AdminCityAssignmentRevoker")
+  cityMemberships        TechnicianCityMembership[] @relation("TechnicianCityMembershipSubject")
+  approvedCityMemberships TechnicianCityMembership[] @relation("TechnicianCityMembershipApprover")
+  revokedCityMemberships  TechnicianCityMembership[] @relation("TechnicianCityMembershipRevoker")
+  zoneAdmissions          TechnicianServiceArea[]   @relation("TechnicianZoneSubject")
+  approvedZoneAdmissions  TechnicianServiceArea[]   @relation("TechnicianZoneApprover")
+  revokedZoneAdmissions   TechnicianServiceArea[]   @relation("TechnicianZoneRevoker")
+  geographyReceipts       GeographyCommandReceipt[] @relation("GeographyReceiptActor")
+  p03Receipts             P03CommandReceipt[]       @relation("P03ReceiptActor")
+  requestEvents          RequestEvent[]            @relation("RequestEventActor")
+  revokedP03BootstrapGrants P03BootstrapPermission[] @relation("P03BootstrapRevoker")
+  reviewedReferenceEntryVersions  ReferenceEntryVersion[] @relation("ReferenceEntryVersionReviewer")
+  requestStaffEvidence    RequestStaffEvidence[]
+  requestCoverageAssessments RequestCoverageAssessment[]
+  reviewedContentBlockRevisions   ContentBlockRevision[]  @relation("ContentBlockRevisionReviewer")
+  reviewedLegalDocumentVersions   LegalDocumentVersion[]  @relation("LegalDocumentVersionReviewer")
+  fileUploadIntents               FileUploadIntent[]      @relation("FileUploadIntentStaff")
+  reviewedCatalogDirectoryVersions CatalogDirectoryVersion[] @relation("CatalogDirectoryReviewer")
+  reviewedCatalogItemVersions      CatalogItemVersion[]      @relation("CatalogItemReviewer")
+  publishedCatalogMappings         CatalogFaultServiceMapping[] @relation("CatalogMappingPublisher")
+  reviewedCatalogPriceVersions     CatalogPriceVersion[]     @relation("CatalogPriceReviewer")
+  reviewedPriceRuleVersions        PriceRuleVersion[]         @relation("PriceRuleReviewer")
+  reviewedPricingPolicyVersions   PricingPolicyVersion[]    @relation("PricingPolicyReviewer")
+  reviewedPublicPriceEstimates    PublicPriceEstimate[]     @relation("PublicPriceEstimateReviewer")
+  p04Receipts                     P04CommandReceipt[]      @relation("P04ReceiptActor")
+  revokedP04BootstrapGrants       P04BootstrapPermission[] @relation("P04BootstrapRevoker")
+  reviewedExternalReviewRevisions ExternalReviewRevision[] @relation("ExternalReviewReviewer")
+
+  @@map("staff")
+  @@schema("foundation")
+}
+
+model StaffBootstrapMarker {
+  id      Int    @id @db.SmallInt
+  staffId String @unique(map: "staff_bootstrap_marker_staff_id_key") @map("staff_id") @db.Uuid
+  staff   Staff  @relation(fields: [staffId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("staff_bootstrap_marker")
+  @@schema("foundation")
+}
+
+model StaffWebCredential {
+  staffId      String @id @map("staff_id") @db.Uuid
+  login        String @unique(map: "staff_web_credentials_login_key") @db.VarChar(255)
+  passwordHash String @map("password_hash") @db.VarChar(255)
+  staff        Staff  @relation(fields: [staffId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("staff_web_credentials")
+  @@schema("foundation")
+}
+
+model Permission {
+  code        String           @id @db.VarChar(64)
+  module      String           @db.VarChar(32)
+  description String           @db.VarChar(500)
+  protected   Boolean          @default(false)
+  active      Boolean          @default(true)
+  grants      RolePermission[]
+  bootstrapGrants GeographyBootstrapPermission[]
+  p03BootstrapGrants P03BootstrapPermission[]
+  p04BootstrapGrants P04BootstrapPermission[]
+
+  @@map("permissions")
+  @@schema("foundation")
+}
+
+model Role {
+  id          String                @id @db.Uuid
+  code        String                @unique(map: "roles_code_key") @db.VarChar(64)
+  name        String                @db.VarChar(80)
+  description String                @default("") @db.VarChar(500)
+  roleType    String                @default("CUSTOM") @map("role_type") @db.VarChar(16)
+  status      String                @default("ACTIVE") @db.VarChar(16)
+  version     Int                   @default(1)
+  createdBy   String?               @map("created_by") @db.Uuid
+  updatedBy   String?               @map("updated_by") @db.Uuid
+  createdAt   DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  creator     Staff?                @relation("RoleCreatedBy", fields: [createdBy], references: [id], onUpdate: Restrict, onDelete: Restrict)
+  editor      Staff?                @relation("RoleUpdatedBy", fields: [updatedBy], references: [id], onUpdate: Restrict, onDelete: Restrict)
+  grants      RolePermission[]
+  assignments StaffRoleAssignment[]
+
+  @@map("roles")
+  @@schema("foundation")
+}
+
+model RolePermission {
+  roleId         String     @map("role_id") @db.Uuid
+  permissionCode String     @map("permission_code") @db.VarChar(64)
+  scopeType      String     @map("scope_type") @db.VarChar(16)
+  enabled        Boolean    @default(true)
+  role           Role       @relation(fields: [roleId], references: [id], onUpdate: Restrict, onDelete: Restrict)
+  permission     Permission @relation(fields: [permissionCode], references: [code], onUpdate: Restrict, onDelete: Restrict)
+
+  @@id([roleId, permissionCode])
+  @@map("role_permissions")
+  @@schema("foundation")
+}
+
+// Partial unique active-staff index and deferred exactly-one-current check live in migration SQL.
+model StaffRoleAssignment {
+  id         String    @id @db.Uuid
+  staffId    String    @map("staff_id") @db.Uuid
+  roleId     String    @map("role_id") @db.Uuid
+  assignedBy String?   @map("assigned_by") @db.Uuid
+  revokedBy  String?   @map("revoked_by") @db.Uuid
+  assignedAt DateTime  @default(dbgenerated("statement_timestamp()")) @map("assigned_at") @db.Timestamptz(6)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(6)
+  staff      Staff     @relation("RoleSubject", fields: [staffId], references: [id], onUpdate: Restrict, onDelete: Restrict)
+  role       Role      @relation(fields: [roleId], references: [id], onUpdate: Restrict, onDelete: Restrict)
+  assigner   Staff?    @relation("RoleAssignedBy", fields: [assignedBy], references: [id], onUpdate: Restrict, onDelete: Restrict)
+  revoker    Staff?    @relation("RoleRevokedBy", fields: [revokedBy], references: [id], onUpdate: Restrict, onDelete: Restrict)
+  bootstrapGrants GeographyBootstrapPermission[]
+  p03BootstrapGrants P03BootstrapPermission[]
+  p04BootstrapGrants P04BootstrapPermission[]
+
+  @@index([roleId, staffId], map: "staff_role_assignments_role_staff_idx")
+  @@map("staff_role_assignments")
+  @@schema("foundation")
+}
+
+// P02 immutable legacy history; runtime cannot read it or issue individual grants.
+model UserPermission {
+  id             String    @id @db.Uuid
+  staffId        String    @map("staff_id") @db.Uuid
+  capability     String    @db.VarChar(64)
+  scope          String    @db.VarChar(16)
+  validFrom      DateTime  @default(now()) @map("valid_from") @db.Timestamptz(6)
+  validUntil     DateTime? @map("valid_until") @db.Timestamptz(6)
+  revokedAt      DateTime? @map("revoked_at") @db.Timestamptz(6)
+  grantedBy      String?   @map("granted_by") @db.Uuid
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  staff          Staff     @relation(fields: [staffId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  grantedByStaff Staff?    @relation("UserPermissionGrantedBy", fields: [grantedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([staffId], map: "user_permissions_staff_id_idx")
+  @@map("user_permissions")
+  @@schema("foundation")
+}
+
+// Staff ↔ Telegram identity link; the verified binding flow lives outside P02-05
+// (INSERT is not granted to the runtime role). Like user_permissions, the partial
+// unique indexes (one active link per telegram subject and per staff member,
+// WHERE revoked_at IS NULL) and the CHECK constraints exist only in migration SQL.
+model StaffTelegramLink {
+  id             String    @id @db.Uuid
+  staffId        String    @map("staff_id") @db.Uuid
+  telegramUserId BigInt    @map("telegram_user_id")
+  username       String?   @db.VarChar(64)
+  linkedBy       String?   @map("linked_by") @db.Uuid
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  revokedAt      DateTime? @map("revoked_at") @db.Timestamptz(6)
+  staff          Staff     @relation(fields: [staffId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  linkedByStaff  Staff?    @relation("StaffTelegramLinkLinkedBy", fields: [linkedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  sessions       WebSession[]
+
+  @@index([staffId], map: "staff_telegram_links_staff_id_idx")
+  @@map("staff_telegram_links")
+  @@schema("foundation")
+}
+
+model WebSession {
+  id                  String    @id @db.Uuid
+  staffId             String    @map("staff_id") @db.Uuid
+  tokenHash           String    @unique(map: "web_sessions_token_hash_key") @map("token_hash") @db.VarChar(64)
+  authVersion         Int       @map("auth_version")
+  channel             String    @default("CRM") @db.VarChar(16)
+  initdataDigest      String?   @map("initdata_digest") @db.VarChar(64)
+  initdataExchangedAt DateTime? @map("initdata_exchanged_at") @db.Timestamptz(6)
+  telegramLink        StaffTelegramLink? @relation(fields: [telegramLinkId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  telegramLinkId      String?   @map("telegram_link_id") @db.Uuid
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  idleExpiresAt       DateTime  @map("idle_expires_at") @db.Timestamptz(6)
+  absoluteExpiresAt   DateTime  @map("absolute_expires_at") @db.Timestamptz(6)
+  revokedAt           DateTime? @map("revoked_at") @db.Timestamptz(6)
+  staff               Staff     @relation(fields: [staffId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([staffId], map: "web_sessions_staff_id_idx")
+  @@index([absoluteExpiresAt], map: "web_sessions_absolute_expiry_idx")
+  @@map("web_sessions")
+  @@schema("foundation")
+}
+
+model WebAuthThrottle {
+  keyHash  String           @id @map("key_hash") @db.VarChar(64)
+  attempts WebAuthAttempt[]
+
+  @@map("web_auth_throttles")
+  @@schema("foundation")
+}
+
+model WebAuthAttempt {
+  id          String          @id @db.Uuid
+  keyHash     String          @map("key_hash") @db.VarChar(64)
+  reservedAt  DateTime        @map("reserved_at") @db.Timestamptz(6)
+  expiresAt   DateTime        @map("expires_at") @db.Timestamptz(6)
+  failedAt    DateTime?       @map("failed_at") @db.Timestamptz(6)
+  completedAt DateTime?       @map("completed_at") @db.Timestamptz(6)
+  throttle    WebAuthThrottle @relation(fields: [keyHash], references: [keyHash], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([keyHash, expiresAt], map: "web_auth_attempts_key_expiry_idx")
+  @@index([expiresAt], map: "web_auth_attempts_expiry_idx")
+  @@map("web_auth_attempts")
+  @@schema("foundation")
+}
+
+model OutboxEvent {
+  id              String    @id @db.Uuid
+  eventId         String    @unique(map: "outbox_events_event_id_key") @map("event_id") @db.Uuid
+  eventType       String    @map("event_type") @db.VarChar(64)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  status          String    @default("PENDING") @db.VarChar(16)
+  payload         Json      @default("{}") @db.JsonB
+  attemptCount    Int       @default(0) @map("attempt_count")
+  leaseOwner      String?   @map("lease_owner") @db.Uuid
+  leaseGeneration BigInt    @default(0) @map("lease_generation")
+  leaseExpiresAt  DateTime? @map("lease_expires_at") @db.Timestamptz(6)
+  nextAttemptAt   DateTime  @default(now()) @map("next_attempt_at") @db.Timestamptz(6)
+  lastErrorCode   String?   @map("last_error_code") @db.VarChar(32)
+  // Migration 024: a P05 command receipt names its own outbox row exactly once.
+  requestCommandReceipts RequestCommandReceipt[]
+
+  @@index([status, createdAt], map: "outbox_events_queue_idx")
+  @@index([status, nextAttemptAt, createdAt, id], map: "outbox_events_due_idx")
+  @@map("outbox_events")
+  @@schema("foundation")
+}
+
+// P03-01 city foundation. Stable city identity (not a tenant); row_version is
+// bumped by the city_guard_update trigger in migration SQL, never by the caller.
+// The composite (id, current_version_id) FK to service_city_versions(city_id, id)
+// forbids a foreign city's history; ACTIVE-requires-pointer, the lifecycle/code
+// CHECKs, the timezone trigger and the immutability triggers live only in
+// migration SQL. No "at most one ACTIVE city" rule exists here on purpose.
+model ServiceCity {
+  id               String                   @id @db.Uuid
+  code             String                   @unique(map: "service_cities_code_key") @db.VarChar(32)
+  lifecycle        String                   @default("DRAFT") @db.VarChar(16)
+  rowVersion       Int                      @default(1) @map("row_version")
+  currentVersionId String?                  @map("current_version_id") @db.Uuid
+  currentVersion   ServiceCityVersion?      @relation("ServiceCityCurrentVersion", fields: [id, currentVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict)
+  versions         ServiceCityVersion[]     @relation("ServiceCityVersions")
+  settingsVersions BusinessSettingsVersion[]
+  districts        AdministrativeDistrict[]
+  serviceAreas     ServiceArea[]
+  adminAssignments StaffAdminCityAssignment[]
+  cityMemberships  TechnicianCityMembership[]
+  referenceEntries ReferenceEntry[]
+  referenceEntryVersions ReferenceEntryVersion[] @relation("ReferenceEntryVersionCity")
+  contentBlocks    ContentBlock[] @relation("ContentBlockCity")
+  requestSessions  RequestSession[] @relation("RequestSessionCity")
+  catalogPriceSeries CatalogPriceSeries[]
+  priceRuleSeries PriceRuleSeries[]
+  pricingPolicySeries PricingPolicySeries?
+  publicPriceEstimateSeries PublicPriceEstimateSeries[]
+  p04Receipts P04CommandReceipt[] @relation("P04ReceiptCity")
+  requests Request[] @relation("RequestCity")
+
+  @@map("service_cities")
+  @@schema("foundation")
+}
+
+// Immutable reviewed snapshot of one city's local settings: display name, IANA
+// timezone, public contact and office hours. Every row is published; UPDATE,
+// DELETE and TRUNCATE are refused by migration SQL triggers, so a correction is a
+// new (city_id, version) row. office_hours is exactly seven ISO weekday arrays
+// Mon..Sun of [startMinute, endMinute] pairs; [] is an explicitly closed day.
+model ServiceCityVersion {
+  id             String   @id @db.Uuid
+  cityId         String   @map("city_id") @db.Uuid
+  version        Int
+  displayName    String   @map("display_name")
+  addressDisplay String?  @map("address_display")
+  timezone       String
+  publicContact  String   @map("public_contact")
+  officeHours    Json     @map("office_hours") @db.JsonB
+  reviewedBy     String   @map("reviewed_by") @db.Uuid
+  publishedAt    DateTime @default(now()) @map("published_at") @db.Timestamptz(6)
+  city           ServiceCity @relation("ServiceCityVersions", fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  reviewer       Staff    @relation("CityVersionReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  currentFor     ServiceCity[] @relation("ServiceCityCurrentVersion")
+  referenceEntryVersions ReferenceEntryVersion[] @relation("ReferenceEntryVersionCityVersion")
+  requestSessions RequestSession[] @relation("RequestSessionCityVersion")
+  catalogPriceVersions CatalogPriceVersion[] @relation("CatalogPriceCityVersion")
+  priceRuleVersions PriceRuleVersion[] @relation("PriceRuleCityVersion")
+  pricingPolicyVersions PricingPolicyVersion[] @relation("PricingPolicyCityVersion")
+  publicPriceEstimates PublicPriceEstimate[] @relation("PublicPriceEstimateCityVersion")
+  intakeRequests Request[] @relation("RequestIntakeCityVersion")
+  requestCoverageAssessments RequestCoverageAssessment[] @relation("RequestCoverageAssessmentCityVersion")
+
+  @@unique([cityId, version], map: "service_city_versions_city_version_key")
+  @@unique([cityId, id], map: "service_city_versions_city_id_key")
+  @@map("service_city_versions")
+  @@schema("foundation")
+}
+
+// Published company settings revision. Deliberately has no city timezone/contact/
+// office-hours columns: those live only in service_city_versions, so there is no
+// second editable copy. MULTI_CITY is reserved vocabulary only - the resolver
+// enables SINGLE_CITY and treats MULTI_CITY as unsupported configuration. No DRAFT
+// state and no seeded row: the current revision is max(version). Immutability
+// triggers live in migration SQL.
+//
+// P03-03 adds company-wide provenance as NULLable text: NULL means "unknown", never an
+// approved legal/security/upload/retention value. Non-blank and bounded-length rules
+// (business_settings_versions_*_check) live only in migration SQL. A policy ref is
+// reviewed provenance, not the policy implementation itself. Existing revisions are
+// preserved as-is and therefore keep meaning "unknown" for these columns.
+model BusinessSettingsVersion {
+  id                       String   @id @db.Uuid
+  version                  Int
+  launchMode               String   @map("launch_mode") @db.VarChar(16)
+  primaryCityId            String   @map("primary_city_id") @db.Uuid
+  reviewedBy               String   @map("reviewed_by") @db.Uuid
+  publishedAt              DateTime @default(now()) @map("published_at") @db.Timestamptz(6)
+  operatorName             String?  @map("operator_name")
+  operatorRegistrationId   String?  @map("operator_registration_id")
+  operatorAddress          String?  @map("operator_address")
+  legalReviewRef           String?  @map("legal_review_ref")
+  securityPolicyRef        String?  @map("security_policy_ref")
+  retentionPolicyRef       String?  @map("retention_policy_ref")
+  uploadPolicyRef          String?  @map("upload_policy_ref")
+  primaryCity   ServiceCity @relation(fields: [primaryCityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  reviewer      Staff    @relation("BusinessSettingsReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([version], map: "business_settings_versions_version_key")
+  @@map("business_settings_versions")
+  @@schema("foundation")
+}
+
+// P03-02 geography: real administrative district of one city. Optional reference
+// data (a city may have none) that is archived, never deleted, because request
+// snapshots keep the district label they were reviewed with. row_version is owned
+// by the administrative_districts_guard_update trigger in migration SQL, and
+// id/city/code are stable there. No seed, no runtime privilege.
+model AdministrativeDistrict {
+  id        String    @id @db.Uuid
+  cityId    String    @map("city_id") @db.Uuid
+  code      String    @db.VarChar(32)
+  name      String
+  archivedAt DateTime? @map("archived_at") @db.Timestamptz(6)
+  rowVersion Int      @default(1) @map("row_version")
+  city      ServiceCity @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  coverage  ServiceAreaDistrictCoverage[]
+  addressRevisions RequestAddressRevision[]
+
+  @@unique([cityId, code], map: "administrative_districts_city_code_key")
+  @@unique([cityId, id], map: "administrative_districts_city_id_key")
+  @@map("administrative_districts")
+  @@schema("foundation")
+}
+
+// Stable service area identity inside one city: a company trip zone, not a
+// district and not a tenant. current_version_id may only name a published revision
+// of the same city and area; the composite (id, city_id, current_version_id) FK and
+// the published-pointer trigger live in migration SQL, which also owns row_version.
+model ServiceArea {
+  id               String    @id @db.Uuid
+  cityId           String    @map("city_id") @db.Uuid
+  code             String    @db.VarChar(32)
+  currentVersionId String?   @map("current_version_id") @db.Uuid
+  archivedAt       DateTime? @map("archived_at") @db.Timestamptz(6)
+  rowVersion       Int       @default(1) @map("row_version")
+  city             ServiceCity @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  currentVersion   ServiceAreaVersion? @relation("ServiceAreaCurrentVersion", fields: [id, cityId, currentVersionId], references: [areaId, cityId, id], onDelete: Restrict, onUpdate: Restrict)
+  versions         ServiceAreaVersion[] @relation("ServiceAreaVersions")
+  zoneAdmissions   TechnicianServiceArea[]
+
+  @@unique([cityId, code], map: "service_areas_city_code_key")
+  @@unique([cityId, id], map: "service_areas_city_id_key")
+  @@map("service_areas")
+  @@schema("foundation")
+}
+
+// Revision of one service area. Created as a draft (published_at/published_by
+// NULL); a draft is editable and its district coverage is editable, then one UPDATE
+// publishes it without changing the reviewed content. Published revisions and their
+// coverage are append-only (UPDATE/DELETE/TRUNCATE refused in migration SQL), so
+// changing the zone is a new revision and old history keeps explaining itself.
+model ServiceAreaVersion {
+  id                  String    @id @db.Uuid
+  cityId              String    @map("city_id") @db.Uuid
+  areaId              String    @map("area_id") @db.Uuid
+  version             Int
+  name                String
+  coverageDescription String?   @map("coverage_description")
+  addressCriteria     String?   @map("address_criteria")
+  createdBy           String    @map("created_by") @db.Uuid
+  publishedAt         DateTime? @map("published_at") @db.Timestamptz(6)
+  publishedBy         String?   @map("published_by") @db.Uuid
+  rowVersion          Int       @default(1) @map("row_version")
+  area                ServiceArea @relation("ServiceAreaVersions", fields: [cityId, areaId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict)
+  creator             Staff     @relation("ServiceAreaVersionCreator", fields: [createdBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  publisher           Staff?    @relation("ServiceAreaVersionPublisher", fields: [publishedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  currentFor          ServiceArea[] @relation("ServiceAreaCurrentVersion")
+  coverage            ServiceAreaDistrictCoverage[]
+  requestCoverageAssessments RequestCoverageAssessment[] @relation("RequestCoverageAssessmentAreaVersion")
+
+  @@unique([cityId, areaId, version], map: "service_area_versions_city_area_version_key")
+  @@unique([cityId, id], map: "service_area_versions_city_id_key")
+  @@unique([areaId, cityId, id], map: "service_area_versions_area_city_id_key")
+  @@map("service_area_versions")
+  @@schema("foundation")
+}
+
+// Manual M:N coverage of one area revision by real districts of the same city. Both
+// composite FKs are city-scoped, so a foreign district or a foreign revision cannot
+// be mapped. FULL/PARTIAL is an advisory candidate only: neither value qualifies a
+// concrete address, and no address is stored or derived here. Editable only while
+// the parent revision is a draft; the child-change trigger locks the parent row and
+// bumps its draft row_version, which serializes coverage edits against publication.
+model ServiceAreaDistrictCoverage {
+  cityId        String  @map("city_id") @db.Uuid
+  areaVersionId String  @map("area_version_id") @db.Uuid
+  districtId    String  @map("district_id") @db.Uuid
+  relation      String  @db.VarChar(16)
+  description   String?
+  areaVersion   ServiceAreaVersion @relation(fields: [cityId, areaVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict)
+  district      AdministrativeDistrict @relation(fields: [cityId, districtId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([areaVersionId, districtId])
+  @@index([cityId, districtId], map: "service_area_district_coverage_district_idx")
+  @@map("service_area_district_coverage")
+  @@schema("foundation")
+}
+
+// P03-02 geography access (012). One row per permission code issued to one bootstrap
+// assignment. This is NOT a role grant: the authorization layer resolves it only for
+// the caller's current assignment, so a reassignment, a revocation or a replay cannot
+// resurrect it. The founder binding is re-proved by geography_bootstrap_guard on every
+// INSERT, INSERT is owner-only (runtime cannot insert), and revoked_at is the only
+// mutable column and only null -> value; DELETE is refused. SQL-only guards.
+model GeographyBootstrapPermission {
+  assignmentId   String    @map("assignment_id") @db.Uuid
+  permissionCode String    @map("permission_code") @db.VarChar(64)
+  revokedAt      DateTime? @map("revoked_at") @db.Timestamptz(6)
+  assignment     StaffRoleAssignment @relation(fields: [assignmentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  permission     Permission @relation(fields: [permissionCode], references: [code], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([assignmentId, permissionCode])
+  @@map("geography_bootstrap_permissions")
+  @@schema("foundation")
+}
+
+// Administrative city assignment: a territory boundary for an operation, never a role
+// grant and never technician work eligibility. One live row per staff+city pair (partial
+// unique index is SQL-only); history stays as revoked rows and DELETE is refused by
+// geography_admin_assignment_guard. granted_at is database-stamped; the guard requires
+// an active web staff member with a current role and an active actor other than the
+// subject. Revocation is the only UPDATE.
+model StaffAdminCityAssignment {
+  id        String    @id @db.Uuid
+  staffId   String    @map("staff_id") @db.Uuid
+  cityId    String    @map("city_id") @db.Uuid
+  grantedBy String    @map("granted_by") @db.Uuid
+  grantedAt DateTime  @default(dbgenerated("statement_timestamp()")) @map("granted_at") @db.Timestamptz(6)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revokedBy String?   @map("revoked_by") @db.Uuid
+  staff     Staff     @relation("AdminCityAssignmentSubject", fields: [staffId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  city      ServiceCity @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  grantor   Staff     @relation("AdminCityAssignmentGrantor", fields: [grantedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  revoker   Staff?    @relation("AdminCityAssignmentRevoker", fields: [revokedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("staff_admin_city_assignments")
+  @@schema("foundation")
+}
+
+// Dated technician work eligibility in one city. At most one live row per
+// technician+city pair (partial unique index is SQL-only and is also the overlap
+// guard). The period is immutable: a different period is a new row, revocation is an
+// UPDATE of revoked_at/revoked_by only. The composite (technician_id, city_id, id)
+// unique index is the same-city target for zone admissions.
+model TechnicianCityMembership {
+  id           String    @id @db.Uuid
+  technicianId String    @map("technician_id") @db.Uuid
+  cityId       String    @map("city_id") @db.Uuid
+  validFrom    DateTime  @map("valid_from") @db.Timestamptz(6)
+  validTo      DateTime? @map("valid_to") @db.Timestamptz(6)
+  approvedBy   String    @map("approved_by") @db.Uuid
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revokedBy    String?   @map("revoked_by") @db.Uuid
+  technician   Staff     @relation("TechnicianCityMembershipSubject", fields: [technicianId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  city         ServiceCity @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  approver     Staff     @relation("TechnicianCityMembershipApprover", fields: [approvedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  revoker      Staff?    @relation("TechnicianCityMembershipRevoker", fields: [revokedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  zoneAdmissions TechnicianServiceArea[]
+
+  @@unique([technicianId, cityId, id], map: "technician_city_memberships_identity_key")
+  @@index([technicianId, cityId], map: "technician_city_memberships_technician_city_idx")
+  @@map("technician_city_memberships")
+  @@schema("foundation")
+}
+
+// Dated technician eligibility for one area of the same city. Both parent links are
+// composite and city-scoped, so a foreign area or a foreign city admission cannot be
+// used. geography_zone_guard additionally requires the whole admission period to sit
+// inside its city membership period and refuses a revoked membership; the deferred
+// geography_membership_zone_consistency trigger refuses a committed state where an
+// active zone admission outlives its revoked city membership. Period is immutable,
+// revocation is the only UPDATE, DELETE is refused.
+model TechnicianServiceArea {
+  id            String    @id @db.Uuid
+  technicianId  String    @map("technician_id") @db.Uuid
+  cityId        String    @map("city_id") @db.Uuid
+  serviceAreaId String    @map("service_area_id") @db.Uuid
+  membershipId  String    @map("membership_id") @db.Uuid
+  validFrom     DateTime  @map("valid_from") @db.Timestamptz(6)
+  validTo       DateTime? @map("valid_to") @db.Timestamptz(6)
+  approvedBy    String    @map("approved_by") @db.Uuid
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revokedBy     String?   @map("revoked_by") @db.Uuid
+  technician    Staff     @relation("TechnicianZoneSubject", fields: [technicianId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  serviceArea   ServiceArea @relation(fields: [cityId, serviceAreaId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict, map: "technician_service_areas_city_id_service_area_id_fkey")
+  // PostgreSQL truncates identifiers to 63 bytes, so the 012 name
+  // technician_service_areas_technician_id_city_id_membership_id_fkey is stored as the
+  // 63-byte form below; Prisma must map that exact catalog name or drift never converges.
+  membership    TechnicianCityMembership @relation(fields: [technicianId, cityId, membershipId], references: [technicianId, cityId, id], onDelete: Restrict, onUpdate: Restrict, map: "technician_service_areas_technician_id_city_id_membership_id_fk")
+  approver      Staff     @relation("TechnicianZoneApprover", fields: [approvedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  revoker       Staff?    @relation("TechnicianZoneRevoker", fields: [revokedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([technicianId, serviceAreaId], map: "technician_service_areas_technician_area_idx")
+  @@map("technician_service_areas")
+  @@schema("foundation")
+}
+
+// Idempotency evidence for a geography command: actor, operation name, Idempotency-Key,
+// SHA-256 of the canonical request and the created entity id/version. Deliberately no
+// request body, no free text and no personal data. Append-only: UPDATE/DELETE/TRUNCATE
+// are refused by geography_receipts_immutable in migration SQL.
+model GeographyCommandReceipt {
+  actorId       String   @map("actor_id") @db.Uuid
+  operation     String   @db.VarChar(64)
+  key           String   @db.Uuid
+  bodyHash      String   @map("body_hash") @db.Char(64)
+  entityId      String   @map("entity_id") @db.Uuid
+  entityVersion Int      @map("entity_version")
+  actor         Staff    @relation("GeographyReceiptActor", fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([actorId, operation, key])
+  @@map("geography_command_receipts")
+  @@schema("foundation")
+}
+
+// P03-05 (018): a personal GLOBAL source, never a role grant. SQL guards pin the
+// original bootstrap assignment, the closed code set and the one-way 1 -> 2
+// revocation; the database stamps revokedAt and increments rowVersion.
+model P03BootstrapPermission {
+  assignmentId   String              @map("assignment_id") @db.Uuid
+  permissionCode String              @map("permission_code") @db.VarChar(64)
+  rowVersion     Int                 @default(1) @map("row_version")
+  revokedAt      DateTime?           @map("revoked_at") @db.Timestamptz(6)
+  revokedBy      String?             @map("revoked_by") @db.Uuid
+  assignment     StaffRoleAssignment @relation(fields: [assignmentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  permission     Permission          @relation(fields: [permissionCode], references: [code], onDelete: Restrict, onUpdate: Restrict)
+  revoker        Staff?              @relation("P03BootstrapRevoker", fields: [revokedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([assignmentId, permissionCode])
+  @@map("p03_bootstrap_permissions")
+  @@schema("foundation")
+}
+
+// Immutable idempotency evidence, not a wire DTO. Entity and revision identity
+// are operation-specific; only actorId has a single concrete FK target. SQL owns
+// the closed operation and paired revision constraints and all write privileges.
+model P03CommandReceipt {
+  actorId         String   @map("actor_id") @db.Uuid
+  operation       String   @db.VarChar(64)
+  key             String   @db.Uuid
+  requestSha256   String   @map("request_sha256") @db.VarChar(64)
+  entityId        String   @map("entity_id") @db.Uuid
+  entityVersion   Int      @map("entity_version")
+  revisionId      String?  @map("revision_id") @db.Uuid
+  revisionVersion Int?     @map("revision_version")
+  createdAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  actor           Staff    @relation("P03ReceiptActor", fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([actorId, operation, key])
+  @@map("p03_command_receipts")
+  @@schema("foundation")
+}
+
+// P03-03 typed reference data (013). Stable identity, immutable reviewed versions and a
+// current pointer. CALLBACK_INTERVAL is strictly CITY scoped; PAYMENT_METHOD,
+// CANCEL_REASON, DECLINE_REASON and REQUEST_SOURCE are strictly COMPANY scoped. The
+// scope/city pairing CHECK, the partial unique code indexes (company: type+code, city:
+// city+type+code), the stable-identity/row_version guard and the append-only triggers
+// live only in migration SQL. Archived rows stay as history and are never deleted.
+model ReferenceEntry {
+  id               String                  @id @db.Uuid
+  type             String                  @db.VarChar(32)
+  scope            String                  @db.VarChar(16)
+  cityId           String?                 @map("city_id") @db.Uuid
+  code             String                  @db.VarChar(64)
+  rowVersion       Int                     @default(1) @map("row_version")
+  currentVersionId String?                 @map("current_version_id") @db.Uuid
+  archivedAt       DateTime?               @map("archived_at") @db.Timestamptz(6)
+  city             ServiceCity?            @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  currentVersion   ReferenceEntryVersion?  @relation("ReferenceEntryCurrentVersion", fields: [id, type, currentVersionId], references: [entryId, type, id], onDelete: Restrict, onUpdate: Restrict)
+  versions         ReferenceEntryVersion[] @relation("ReferenceEntryVersions")
+
+  @@unique([type, id], map: "reference_entries_type_id_key")
+  @@map("reference_entries")
+  @@schema("foundation")
+}
+
+// Immutable reviewed revision of one reference entry. city_id, city_version_id and the
+// callback minute window exist only for CALLBACK_INTERVAL (0 <= start < end <= 1440);
+// every other type keeps all four NULL. city_version_id is creation provenance only: the
+// timezone used by a consumer comes from an explicitly passed trusted intake/visit city
+// version of the same city. No DRAFT state: every row is a published revision.
+model ReferenceEntryVersion {
+  id             String         @id @db.Uuid
+  entryId        String         @map("entry_id") @db.Uuid
+  type           String         @db.VarChar(32)
+  cityId         String?        @map("city_id") @db.Uuid
+  version        Int
+  label          String
+  validFrom      DateTime       @map("valid_from") @db.Timestamptz(6)
+  validUntil     DateTime?      @map("valid_until") @db.Timestamptz(6)
+  sourceRef      String         @map("source_ref")
+  reviewedBy     String         @map("reviewed_by") @db.Uuid
+  publishedAt    DateTime       @default(now()) @map("published_at") @db.Timestamptz(6)
+  cityVersionId  String?        @map("city_version_id") @db.Uuid
+  startMinute    Int?           @map("start_minute")
+  endMinute      Int?           @map("end_minute")
+  entry          ReferenceEntry @relation("ReferenceEntryVersions", fields: [type, entryId], references: [type, id], onDelete: Restrict, onUpdate: Restrict)
+  city           ServiceCity?   @relation("ReferenceEntryVersionCity", fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  cityVersion    ServiceCityVersion? @relation("ReferenceEntryVersionCityVersion", fields: [cityId, cityVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict)
+  reviewer       Staff          @relation("ReferenceEntryVersionReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  currentFor     ReferenceEntry[] @relation("ReferenceEntryCurrentVersion")
+  intakeProvenanceSources  RequestIntakeProvenance[] @relation("IntakeProvenanceSource")
+  intakeProvenanceCallbacks RequestIntakeProvenance[] @relation("IntakeProvenanceCallback")
+
+  @@unique([entryId, version], map: "reference_entry_versions_entry_version_key")
+  @@unique([entryId, type, id], map: "reference_entry_versions_entry_type_id_key")
+  @@map("reference_entry_versions")
+  @@schema("foundation")
+}
+
+// P03-03 content block (013): stable identity with explicit COMPANY/CITY scope, a
+// current revision pointer and row_version owned by the database. A block never copies
+// city contacts, hours or timezone. allow_company_fallback is meaningful only for a
+// COMPANY block (it is the explicit permission to be used when a city has no block of
+// the same code). The scope/city CHECK, the partial unique code indexes, the
+// stable-identity/row_version guard and the append-only triggers live in migration SQL.
+model ContentBlock {
+  id                  String                 @id @db.Uuid
+  code                String                 @db.VarChar(64)
+  kind                String                 @db.VarChar(16)
+  scope               String                 @db.VarChar(16)
+  cityId              String?                @map("city_id") @db.Uuid
+  allowCompanyFallback Boolean               @default(false) @map("allow_company_fallback")
+  rowVersion          Int                    @default(1) @map("row_version")
+  currentRevisionId   String?                @map("current_revision_id") @db.Uuid
+  archivedAt          DateTime?              @map("archived_at") @db.Timestamptz(6)
+  city                ServiceCity?           @relation("ContentBlockCity", fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  currentRevision     ContentBlockRevision?  @relation("ContentBlockCurrentRevision", fields: [id, currentRevisionId], references: [blockId, id], onDelete: Restrict, onUpdate: Restrict)
+  revisions           ContentBlockRevision[] @relation("ContentBlockRevisions")
+
+  @@map("content_blocks")
+  @@schema("foundation")
+}
+
+// Immutable reviewed revision of one content block: title/body/source are the reviewed
+// snapshot, so a published correction is always a new revision row.
+model ContentBlockRevision {
+  id          String       @id @db.Uuid
+  blockId     String       @map("block_id") @db.Uuid
+  version     Int
+  title       String
+  body        String
+  sourceRef   String       @map("source_ref")
+  reviewedBy  String       @map("reviewed_by") @db.Uuid
+  publishedAt DateTime     @default(now()) @map("published_at") @db.Timestamptz(6)
+  block       ContentBlock @relation("ContentBlockRevisions", fields: [blockId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  reviewer    Staff        @relation("ContentBlockRevisionReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  currentFor  ContentBlock[] @relation("ContentBlockCurrentRevision")
+
+  @@unique([blockId, version], map: "content_block_revisions_block_version_key")
+  @@unique([blockId, id], map: "content_block_revisions_block_id_key")
+  @@map("content_block_revisions")
+  @@schema("foundation")
+}
+
+// P03-03 legal document identity (013): one stable document per (purpose, kind). purpose
+// is one of REQUEST_PROCESSING / ADDRESS_COVERAGE / MARKETING and kind separates the
+// privacy POLICY, the CONSENT_FORM a GIVEN consent must reference, and an OPT_IN_NOTICE.
+// row_version is bumped by the database guard; the current pointer is a CAS UPDATE.
+model LegalDocument {
+  id               String                 @id @db.Uuid
+  purpose          String                 @db.VarChar(32)
+  kind             String                 @db.VarChar(24)
+  rowVersion       Int                    @default(1) @map("row_version")
+  currentVersionId String?                @map("current_version_id") @db.Uuid
+  currentVersion   LegalDocumentVersion?  @relation("LegalDocumentCurrentVersion", fields: [id, currentVersionId], references: [documentId, id], onDelete: Restrict, onUpdate: Restrict)
+  versions         LegalDocumentVersion[] @relation("LegalDocumentVersions")
+
+  @@unique([purpose, kind], map: "legal_documents_purpose_kind_key")
+  @@unique([id, purpose, kind], map: "legal_documents_id_purpose_kind_key")
+  @@map("legal_documents")
+  @@schema("foundation")
+}
+
+// Immutable reviewed legal text. checksum is the SHA-256 of the exact UTF-8 body and is
+// verified by the database CHECK with the built-in pg sha256()/convert_to()/encode()
+// (no pgcrypto). purpose/kind are proven equal to the parent document by the composite
+// FK, and are immutable. A GIVEN consent may only reference a current CONSENT_FORM
+// version; a policy or notice document never accepts a consent event.
+model LegalDocumentVersion {
+  id           String            @id @db.Uuid
+  documentId   String            @map("document_id") @db.Uuid
+  purpose      String            @db.VarChar(32)
+  kind         String            @db.VarChar(24)
+  version      Int
+  title        String
+  body         String
+  checksum     String            @db.VarChar(64)
+  legalBasis   String            @map("legal_basis")
+  sourceRef    String            @map("source_ref")
+  reviewedBy   String            @map("reviewed_by") @db.Uuid
+  publishedAt  DateTime          @default(now()) @map("published_at") @db.Timestamptz(6)
+  document     LegalDocument     @relation("LegalDocumentVersions", fields: [documentId, purpose, kind], references: [id, purpose, kind], onDelete: Restrict, onUpdate: Restrict)
+  reviewer     Staff             @relation("LegalDocumentVersionReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  currentFor   LegalDocument[]   @relation("LegalDocumentCurrentVersion")
+  consents     ConsentRecord[]   @relation("ConsentDocumentVersion")
+
+  @@unique([documentId, version], map: "legal_document_versions_document_version_key")
+  @@unique([documentId, id], map: "legal_document_versions_document_id_key")
+  @@unique([documentId, id, purpose], map: "legal_document_versions_document_id_purpose_key")
+  @@map("legal_document_versions")
+  @@schema("foundation")
+}
+
+// Minimal pre-submit anchor for consent evidence: a server-generated secret hash and the
+// trusted intake city context only. Deliberately no name, phone, address, request or
+// customer column. created_at is forced from the database clock by the guard trigger and
+// expires_at is supplied by the trusted policy (no default TTL); both are immutable, and
+// only one revoke (revoked_at NULL -> database clock) is allowed. This is not public
+// authentication F; external session issuance is P05.
+model RequestSession {
+  id                  String    @id @db.Uuid
+  secretHash          String    @unique(map: "request_sessions_secret_hash_key") @map("secret_hash") @db.VarChar(64)
+  intakeCityId        String    @map("intake_city_id") @db.Uuid
+  intakeCityVersionId String    @map("intake_city_version_id") @db.Uuid
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt           DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt           DateTime? @map("revoked_at") @db.Timestamptz(6)
+  intakeCity          ServiceCity @relation("RequestSessionCity", fields: [intakeCityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  intakeCityVersion   ServiceCityVersion @relation("RequestSessionCityVersion", fields: [intakeCityId, intakeCityVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict)
+  consents            ConsentRecord[]
+  fileUploadIntents   FileUploadIntent[] @relation("FileUploadIntentSession")
+  requestEvents       RequestEvent[]
+  formGroupMembership FormSessionGroupMembership?
+  anchorSubmits       RequestSessionSubmit[] @relation("RequestSessionSubmitAnchor")
+
+  @@unique([id, intakeCityId, intakeCityVersionId], map: "request_sessions_intake_tuple_key")
+  @@map("request_sessions")
+  @@schema("foundation")
+}
+
+// Append-only consent evidence (013): one row per GIVEN/REVOKED event, never updated or
+// deleted. GIVEN needs a live unexpired anchor and the current CONSENT_FORM version (a
+// stale text is refused, not accepted silently); REVOKED must name the exact GIVEN event
+// of the same session/purpose/document/version and one revoke per GIVEN is enforced by
+// the unique supersedes index. occurred_at is forced from the database clock by the
+// guard and the runtime has no INSERT privilege on it. evidence_ref is a non-PII
+// reference; unique(session_id, evidence_ref) makes a replay detectable.
+model ConsentRecord {
+  id                String              @id @db.Uuid
+  sessionId         String              @map("session_id") @db.Uuid
+  documentId        String              @map("document_id") @db.Uuid
+  documentVersionId String              @map("document_version_id") @db.Uuid
+  purpose           String              @db.VarChar(32)
+  action            String              @db.VarChar(16)
+  legalBasis        String              @map("legal_basis")
+  source            String              @default("FORM") @db.VarChar(32)
+  evidenceRef       String              @map("evidence_ref") @db.Uuid
+  occurredAt        DateTime            @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  supersedesId      String?             @map("supersedes_id") @db.Uuid
+  session           RequestSession      @relation(fields: [sessionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  documentVersion   LegalDocumentVersion @relation("ConsentDocumentVersion", fields: [documentId, documentVersionId, purpose], references: [documentId, id, purpose], onDelete: Restrict, onUpdate: Restrict)
+  supersedes        ConsentRecord?      @relation("ConsentSupersedes", fields: [supersedesId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  supersededBy      ConsentRecord?      @relation("ConsentSupersedes")
+  fileUploadIntents FileUploadIntent[]  @relation("FileUploadIntentConsent")
+  sessionSubmits    RequestSessionSubmit[]
+
+  @@unique([sessionId, evidenceRef], map: "consent_records_session_evidence_key")
+  @@unique([supersedesId], map: "consent_records_supersedes_id_key")
+  @@unique([id, sessionId, documentVersionId, purpose], map: "consent_records_intent_basis_key")
+  // Migration 024: the exact six-column tuple an F submit edge pins its consent to.
+  @@unique([id, sessionId, documentId, documentVersionId, purpose, action], map: "consent_records_request_given_tuple_key")
+  @@map("consent_records")
+  @@schema("foundation")
+}
+
+// P03-04 slice A reservation intent (014): an immutable snapshot of one owner, the
+// exact consent basis it was granted under, the reviewed policy snapshot and the
+// declared MIME/bytes, plus the single RESERVED -> CANCELLED transition. There is no
+// object key, no file row and no READY state: this table reserves future capacity and
+// nothing else. Exactly one owner is set (request session XOR staff; the staff variant
+// has no runtime INSERT privilege until the P03-05 workflow with real authorization).
+// created_at, state, cancelled_at and row_version are database-owned: the INSERT guard
+// forces RESERVED/NULL/1 and the UPDATE guard stamps the cancel and OLD+1 row_version.
+// The DB-owned row_version guard, the owner-XOR/consent-basis/state/size/allowlist
+// CHECKs, the closed-MIME and expiry-vs-anchor rules, the quota check under
+// session -> document locks and the delete/truncate refusal live only in migration SQL.
+model FileUploadIntent {
+  id                       String         @id @db.Uuid
+  ownerRequestSessionId    String?        @map("owner_request_session_id") @db.Uuid
+  ownerStaffId             String?        @map("owner_staff_id") @db.Uuid
+  consentRecordId          String?        @map("consent_record_id") @db.Uuid
+  consentDocumentVersionId String?        @map("consent_document_version_id") @db.Uuid
+  consentPurpose           String?        @map("consent_purpose") @db.VarChar(32)
+  policyVersionId          String         @map("policy_version_id") @db.Uuid
+  policySourceRef          String         @map("policy_source_ref")
+  policySha256             String         @map("policy_sha256") @db.VarChar(64)
+  allowedMimeTypes         Json           @map("allowed_mime_types") @db.JsonB
+  maxFileBytes             BigInt         @map("max_file_bytes")
+  maxOwnerBytes            BigInt         @map("max_owner_bytes")
+  maxOwnerFiles            Int            @map("max_owner_files")
+  policyExpiresAt          DateTime       @map("policy_expires_at") @db.Timestamptz(6)
+  declaredMime             String         @map("declared_mime") @db.VarChar(100)
+  declaredBytes            BigInt         @map("declared_bytes")
+  expiresAt                DateTime       @map("expires_at") @db.Timestamptz(6)
+  createdAt                DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  idempotencyKey           String         @map("idempotency_key") @db.Uuid
+  bodySha256               String         @map("body_sha256") @db.VarChar(64)
+  state                    String         @map("state") @db.VarChar(16)
+  cancelledAt              DateTime?      @map("cancelled_at") @db.Timestamptz(6)
+  rowVersion               Int            @default(1) @map("row_version")
+  ownerRequestSession      RequestSession? @relation("FileUploadIntentSession", fields: [ownerRequestSessionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  ownerStaff               Staff?          @relation("FileUploadIntentStaff", fields: [ownerStaffId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  // Composite basis FK: the evidence row must belong to this session, this document
+  // version and this purpose. GIVEN/unrevoked/current is proven by the INSERT guard.
+  // The explicit map keeps the reviewed 014 constraint name instead of Prisma's
+  // truncated default, so `migrate diff` converges on the real catalog.
+  consentRecord            ConsentRecord?  @relation("FileUploadIntentConsent", fields: [consentRecordId, ownerRequestSessionId, consentDocumentVersionId, consentPurpose], references: [id, sessionId, documentVersionId, purpose], onDelete: Restrict, onUpdate: Restrict, map: "file_upload_intents_consent_basis_fkey")
+  uploadAttempts           FileUploadAttempt[]
+  privacyControl           FilePrivacyControl?
+  sanitizedAttempts        FileSanitizedAttempt[]
+  requestFiles             RequestFile[]
+
+  // The two owner+idempotency unique indexes and the pending-quota index are PARTIAL
+  // indexes (WHERE owner_... IS NOT NULL), which Prisma cannot express; they exist only
+  // in migration SQL, exactly like the other partial unique indexes in this schema.
+  @@unique([id, ownerRequestSessionId, declaredBytes], map: "file_upload_intents_attempt_basis_key")
+  @@unique([id, ownerRequestSessionId], map: "file_upload_intents_file_owner_key")
+  @@map("file_upload_intents")
+  @@schema("foundation")
+}
+
+// A privately registered transfer attempt. Migration 015 owns the partial indexes,
+// phase/probe CHECKs and transition guards, DB stamps, and runtime column ACLs.
+model FileUploadAttempt {
+  id                    String    @id @db.Uuid
+  intentId              String    @map("intent_id") @db.Uuid
+  ownerRequestSessionId String    @map("owner_request_session_id") @db.Uuid
+  idempotencyKey        String    @map("idempotency_key") @db.Uuid
+  generation            Int
+  uploadLeaseId         String    @map("upload_lease_id") @db.Uuid
+  uploadLeaseExpiresAt  DateTime  @map("upload_lease_expires_at") @db.Timestamptz(6)
+  objectKey             String    @unique(map: "file_upload_attempts_object_key_key") @map("object_key") @db.VarChar(84)
+  storageEndpoint       String    @map("storage_endpoint") @db.VarChar(32)
+  storageBucket         String    @map("storage_bucket") @db.VarChar(63)
+  storageRegion         String    @map("storage_region") @db.VarChar(63)
+  chargedBytes          BigInt    @map("charged_bytes")
+  state                 String    @default("REGISTERED") @db.VarChar(16)
+  createdAt             DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  dispatchedAt          DateTime? @map("dispatched_at") @db.Timestamptz(6)
+  verifiedBytes         BigInt?   @map("verified_bytes")
+  verifiedSha256        String?   @map("verified_sha256") @db.VarChar(64)
+  probeGeneration       Int       @default(0) @map("probe_generation")
+  probeHeldSlots        Int       @default(0) @map("probe_held_slots")
+  probeLeaseId          String?   @map("probe_lease_id") @db.Uuid
+  probeLeaseExpiresAt   DateTime? @map("probe_lease_expires_at") @db.Timestamptz(6)
+  observedAt            DateTime? @map("observed_at") @db.Timestamptz(6)
+  observation           String?   @db.VarChar(24)
+  observedBytes         BigInt?   @map("observed_bytes")
+  observedSha256        String?   @map("observed_sha256") @db.VarChar(64)
+
+  intent FileUploadIntent @relation(fields: [intentId, ownerRequestSessionId, chargedBytes], references: [id, ownerRequestSessionId, declaredBytes], onDelete: Restrict, onUpdate: Restrict, map: "file_upload_attempts_intent_basis_fkey")
+  // PostgreSQL's unique attempt_id permits at most one binding, but Prisma cannot
+  // infer singleton cardinality from just one column of the composite FK.
+  quarantineObjects FileQuarantineObject[]
+
+  @@unique([ownerRequestSessionId, idempotencyKey], map: "file_upload_attempts_owner_idempotency_key")
+  @@unique([intentId, generation], map: "file_upload_attempts_intent_generation_key")
+  @@unique([intentId, id, verifiedBytes, verifiedSha256], map: "file_upload_attempts_verified_tuple_key")
+  @@index([ownerRequestSessionId, state], map: "file_upload_attempts_owner_budget_idx")
+  @@map("file_upload_attempts")
+  @@schema("foundation")
+}
+
+// Existence is QUARANTINED only. The FK requires the verified tuple for the same
+// intent and attempt; target/key are not duplicated and nothing here serves bytes.
+model FileQuarantineObject {
+  id          String   @id @db.Uuid
+  intentId    String   @unique(map: "file_quarantine_objects_intent_id_key") @map("intent_id") @db.Uuid
+  attemptId   String   @unique(map: "file_quarantine_objects_attempt_id_key") @map("attempt_id") @db.Uuid
+  actualBytes BigInt   @map("actual_bytes")
+  sha256      String   @db.VarChar(64)
+  createdAt   DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+
+  attempt FileUploadAttempt @relation(fields: [intentId, attemptId, actualBytes, sha256], references: [intentId, id, verifiedBytes, verifiedSha256], onDelete: Restrict, onUpdate: Restrict, map: "file_quarantine_objects_verified_attempt_fkey")
+  sanitizedAttempts FileSanitizedAttempt[]
+  publications      FilePublication[]
+
+  @@unique([intentId, id], map: "file_quarantine_objects_intent_object_key")
+  @@unique([intentId, id, actualBytes, sha256], map: "file_quarantine_objects_raw_tuple_key")
+  @@map("file_quarantine_objects")
+  @@schema("foundation")
+}
+
+// Absent by default; only trusted operations can initialize or transition this
+// gate. The lock-only runtime grant and opening stamp are managed in SQL.
+model FileRuntimeEpoch {
+  singleton   Boolean   @id
+  namespaceId String    @map("namespace_id") @db.Uuid
+  epoch       BigInt
+  mode        String    @db.VarChar(16)
+  openedAt    DateTime? @map("opened_at") @db.Timestamptz(6)
+
+  @@map("file_runtime_epochs")
+  @@schema("foundation")
+}
+
+// Lazy coordination row. Occupied does not mean live; only holder settlement
+// and a matched application CAS may release a claim. SQL owns the version bump.
+model FilePrivacyControl {
+  intentId             String    @id @map("intent_id") @db.Uuid
+  rowVersion           BigInt    @default(1) @map("row_version")
+  accessEpoch          BigInt    @default(1) @map("access_epoch")
+  processingGeneration Int      @default(0) @map("processing_generation")
+  processingLeaseId    String?   @map("processing_lease_id") @db.Uuid
+  processingExpiresAt  DateTime? @map("processing_expires_at") @db.Timestamptz(6)
+  readGeneration       Int       @default(0) @map("read_generation")
+  readLeaseId          String?   @map("read_lease_id") @db.Uuid
+  readExpiresAt        DateTime? @map("read_expires_at") @db.Timestamptz(6)
+  holdActive           Boolean   @default(false) @map("hold_active")
+  holdActorId          String?   @map("hold_actor_id") @db.Uuid
+  holdReason           String?   @map("hold_reason") @db.VarChar(24)
+  holdAt               DateTime? @map("hold_at") @db.Timestamptz(6)
+  deleteState          String    @default("OPEN") @map("delete_state") @db.VarChar(24)
+  deleteEventId        String?   @unique(map: "file_privacy_controls_delete_event_id_key") @map("delete_event_id") @db.Uuid
+  deleteAt             DateTime? @map("delete_at") @db.Timestamptz(6)
+  deletePolicyId       String?   @map("delete_policy_id") @db.Uuid
+  deleteWriterEpoch    BigInt?   @map("delete_writer_epoch")
+  ledgerSeq            BigInt?   @map("ledger_seq")
+  ledgerHash           String?   @map("ledger_hash") @db.VarChar(64)
+  deleteGraphSha256    String?   @map("delete_graph_sha256") @db.VarChar(64)
+
+  intent      FileUploadIntent @relation(fields: [intentId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "file_privacy_controls_intent_id_fkey")
+  deleteItems FileDeleteItem[]
+  requestFiles RequestFile[]
+
+  @@unique([intentId, deleteEventId], map: "file_privacy_controls_intent_event_key")
+  // Migration 024: the (intent, delete_state) target of the P05 attachment interlock.
+  @@unique([intentId, deleteState], map: "file_privacy_controls_intent_open_key")
+  @@map("file_privacy_controls")
+  @@schema("foundation")
+}
+
+// Immutable target, charge and expected evidence; 016 SQL owns the transition
+// guards, active-intent partial index, stamps and runtime column ACLs.
+model FileSanitizedAttempt {
+  id                    String    @id @db.Uuid
+  intentId              String    @map("intent_id") @db.Uuid
+  ownerRequestSessionId String    @map("owner_request_session_id") @db.Uuid
+  quarantineId          String    @map("quarantine_id") @db.Uuid
+  generation            Int
+  leaseId               String    @map("lease_id") @db.Uuid
+  leaseExpiresAt        DateTime  @map("lease_expires_at") @db.Timestamptz(6)
+  objectKey             String    @unique(map: "file_sanitized_attempts_object_key_key") @map("object_key") @db.VarChar(83)
+  storageEndpoint       String    @map("storage_endpoint") @db.VarChar(32)
+  storageBucket         String    @map("storage_bucket") @db.VarChar(63)
+  storageRegion         String    @map("storage_region") @db.VarChar(63)
+  mime                  String    @db.VarChar(100)
+  chargedBytes          BigInt    @map("charged_bytes")
+  expectedSha256        String    @map("expected_sha256") @db.VarChar(64)
+  state                 String    @default("REGISTERED") @db.VarChar(16)
+  createdAt             DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  dispatchedAt          DateTime? @map("dispatched_at") @db.Timestamptz(6)
+  verifiedBytes         BigInt?   @map("verified_bytes")
+  verifiedSha256        String?   @map("verified_sha256") @db.VarChar(64)
+
+  intent      FileUploadIntent     @relation(fields: [intentId, ownerRequestSessionId], references: [id, ownerRequestSessionId], onDelete: Restrict, onUpdate: Restrict, map: "file_sanitized_attempts_intent_owner_fkey")
+  quarantine  FileQuarantineObject @relation(fields: [intentId, quarantineId], references: [intentId, id], onDelete: Restrict, onUpdate: Restrict, map: "file_sanitized_attempts_quarantine_fkey")
+  publications FilePublication[]
+
+  @@unique([intentId, generation], map: "file_sanitized_attempts_intent_generation_key")
+  @@unique([intentId, quarantineId, id, mime, verifiedBytes, verifiedSha256], map: "file_sanitized_attempts_verified_tuple_key")
+  @@index([ownerRequestSessionId, state], map: "file_sanitized_attempts_owner_budget_idx")
+  @@map("file_sanitized_attempts")
+  @@schema("foundation")
+}
+
+// Immutable evidence of the exact raw and sanitized scan tuples. Availability
+// is a fresh authorization decision, not a mutable attribute of this row.
+model FilePublication {
+  id                     String   @id @db.Uuid
+  intentId               String   @unique(map: "file_publications_intent_id_key") @map("intent_id") @db.Uuid
+  quarantineId           String   @unique(map: "file_publications_quarantine_id_key") @map("quarantine_id") @db.Uuid
+  rawBytes               BigInt   @map("raw_bytes")
+  rawSha256              String   @map("raw_sha256") @db.VarChar(64)
+  sanitizedAttemptId     String   @unique(map: "file_publications_sanitized_attempt_id_key") @map("sanitized_attempt_id") @db.Uuid
+  mime                   String   @db.VarChar(100)
+  servedBytes            BigInt   @map("served_bytes")
+  servedSha256           String   @map("served_sha256") @db.VarChar(64)
+  processingPolicyId     String   @map("processing_policy_id") @db.Uuid
+  processingPolicySha256 String   @map("processing_policy_sha256") @db.VarChar(64)
+  engineVersion          String   @map("engine_version") @db.VarChar(32)
+  engineImageSha256      String   @map("engine_image_sha256") @db.VarChar(64)
+  defsSha256             String   @map("defs_sha256") @db.VarChar(64)
+  defsBuiltAt            DateTime @map("defs_built_at") @db.Timestamptz(6)
+  publishedAt            DateTime @default(dbgenerated("clock_timestamp()")) @map("published_at") @db.Timestamptz(6)
+
+  quarantine       FileQuarantineObject @relation(fields: [intentId, quarantineId, rawBytes, rawSha256], references: [intentId, id, actualBytes, sha256], onDelete: Restrict, onUpdate: Restrict, map: "file_publications_raw_tuple_fkey")
+  sanitizedAttempt FileSanitizedAttempt @relation(fields: [intentId, quarantineId, sanitizedAttemptId, mime, servedBytes, servedSha256], references: [intentId, quarantineId, id, mime, verifiedBytes, verifiedSha256], onDelete: Restrict, onUpdate: Restrict, map: "file_publications_served_tuple_fkey")
+  requestFiles     RequestFile[]
+
+  // Migration 024: exact (intent, publication) pair a P05 attachment pins.
+  @@unique([intentId, id], map: "file_publications_intent_file_key")
+  @@map("file_publications")
+  @@schema("foundation")
+}
+
+// P03-04D: snapshot of one registered key in a frozen intent. Physical
+// absence and claim state have separate meaning; SQL owns the guards/stamp.
+model FileDeleteItem {
+  eventId        String    @map("event_id") @db.Uuid
+  attemptKind    String    @map("attempt_kind") @db.VarChar(9)
+  attemptId      String    @map("attempt_id") @db.Uuid
+  intentId       String    @map("intent_id") @db.Uuid
+  targetEndpoint String   @map("target_endpoint") @db.VarChar(32)
+  targetBucket   String    @map("target_bucket") @db.VarChar(63)
+  targetRegion   String    @map("target_region") @db.VarChar(63)
+  objectKey      String    @map("object_key") @db.VarChar(84)
+  writeProof     String    @map("write_proof") @db.VarChar(20)
+  state          String    @default("AUTHORIZED") @db.VarChar(24)
+  claimGeneration Int      @default(0) @map("claim_generation")
+  claimId        String?   @map("claim_id") @db.Uuid
+  claimExpiresAt DateTime? @map("claim_expires_at") @db.Timestamptz(6)
+  verifiedAt     DateTime? @map("verified_at") @db.Timestamptz(6)
+
+  control FilePrivacyControl @relation(fields: [intentId, eventId], references: [intentId, deleteEventId], onDelete: Restrict, onUpdate: Restrict, map: "file_delete_items_control_fkey")
+
+  @@id([eventId, attemptKind, attemptId])
+  @@unique([eventId, targetEndpoint, targetBucket, targetRegion, objectKey], map: "file_delete_items_event_target_key")
+  @@map("file_delete_items")
+  @@schema("foundation")
+}
+
+// P04-01: ordinary tables. Fixed discriminator CHECKs, canonical publication,
+// history protection and column-level runtime privileges live in SQL 019.
+model CatalogDirectoryEntry {
+  id               String    @id @db.Uuid
+  kind             String    @db.VarChar(16)
+  code             String    @db.VarChar(64)
+  categoryId       String?   @map("category_id") @db.Uuid
+  brandId          String?   @map("brand_id") @db.Uuid
+  categoryKind     String    @default("CATEGORY") @map("category_kind") @db.VarChar(16)
+  brandKind        String    @default("BRAND") @map("brand_kind") @db.VarChar(16)
+  rowVersion       Int       @default(1) @map("row_version")
+  currentVersionId String?   @map("current_version_id") @db.Uuid
+  archivedAt       DateTime? @map("archived_at") @db.Timestamptz(6)
+  category         CatalogDirectoryEntry? @relation("CatalogDirectoryCategory", fields: [categoryId, categoryKind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "catalog_directory_entries_category_fkey")
+  brand            CatalogDirectoryEntry? @relation("CatalogDirectoryBrand", fields: [brandId, brandKind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "catalog_directory_entries_brand_fkey")
+  categoryChildren CatalogDirectoryEntry[] @relation("CatalogDirectoryCategory")
+  brandChildren    CatalogDirectoryEntry[] @relation("CatalogDirectoryBrand")
+  currentVersion   CatalogDirectoryVersion? @relation("CatalogDirectoryCurrentVersion", fields: [id, currentVersionId], references: [entryId, id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_directory_entries_current_version_fkey")
+  versions         CatalogDirectoryVersion[] @relation("CatalogDirectoryVersions")
+  items            CatalogItem[] @relation("CatalogItemCategory")
+  faultMappings    CatalogFaultServiceMapping[] @relation("CatalogMappingFault")
+  priceRuleScopes  PriceRuleScope[] @relation("PriceRuleScopeCategory")
+  publicPriceEstimateSeries PublicPriceEstimateSeries[] @relation("PublicPriceEstimateCategory")
+  applianceCategories RequestApplianceRevision[] @relation("RequestApplianceCategory")
+  applianceModels    RequestApplianceRevision[] @relation("RequestApplianceModel")
+  requestFaults      RequestFault[] @relation("RequestFaultEntry")
+  requestApplianceBrands RequestApplianceBrand[] @relation("RequestApplianceBrandEntry")
+
+  @@unique([kind, code], map: "catalog_directory_entries_kind_code_key")
+  @@unique([id, kind], map: "catalog_directory_entries_id_kind_key")
+  @@unique([id, kind, categoryId], map: "catalog_directory_entries_category_identity_key")
+  @@map("catalog_directory_entries")
+  @@schema("foundation")
+}
+
+model CatalogDirectoryVersion {
+  id          String   @id @db.Uuid
+  entryId     String   @map("entry_id") @db.Uuid
+  version     Int
+  title       String
+  description String?
+  reviewedBy  String   @map("reviewed_by") @db.Uuid
+  publishedAt DateTime @default(dbgenerated("clock_timestamp()")) @map("published_at") @db.Timestamptz(6)
+  entry       CatalogDirectoryEntry @relation("CatalogDirectoryVersions", fields: [entryId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_directory_versions_entry_fkey")
+  reviewer    Staff @relation("CatalogDirectoryReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_directory_versions_reviewer_fkey")
+  currentFor  CatalogDirectoryEntry[] @relation("CatalogDirectoryCurrentVersion")
+  requestFaults RequestFault[] @relation("RequestFaultRevision")
+  applianceCategories RequestApplianceRevision[] @relation("RequestApplianceCategoryRevision")
+  applianceModels    RequestApplianceRevision[] @relation("RequestApplianceModelRevision")
+  requestApplianceBrands RequestApplianceBrand[] @relation("RequestApplianceBrandVersion")
+
+  @@unique([entryId, version], map: "catalog_directory_versions_entry_version_key")
+  @@unique([entryId, id], map: "catalog_directory_versions_entry_id_key")
+  @@map("catalog_directory_versions")
+  @@schema("foundation")
+}
+
+model CatalogItem {
+  id               String    @id @db.Uuid
+  kind             String    @db.VarChar(16)
+  code             String    @unique(map: "catalog_items_code_key") @db.VarChar(64)
+  categoryId       String?   @map("category_id") @db.Uuid
+  categoryKind     String    @default("CATEGORY") @map("category_kind") @db.VarChar(16)
+  unit             String    @db.VarChar(24)
+  rowVersion       Int       @default(1) @map("row_version")
+  currentVersionId String?   @map("current_version_id") @db.Uuid
+  archivedAt       DateTime? @map("archived_at") @db.Timestamptz(6)
+  category         CatalogDirectoryEntry? @relation("CatalogItemCategory", fields: [categoryId, categoryKind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "catalog_items_category_fkey")
+  currentVersion   CatalogItemVersion? @relation("CatalogItemCurrentVersion", fields: [id, currentVersionId], references: [itemId, id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_items_current_version_fkey")
+  versions         CatalogItemVersion[] @relation("CatalogItemVersions")
+  faultMappings    CatalogFaultServiceMapping[] @relation("CatalogMappingItem")
+  priceSeries      CatalogPriceSeries[]
+
+  @@unique([id, kind], map: "catalog_items_id_kind_key")
+  @@unique([id, kind, categoryId], map: "catalog_items_category_identity_key")
+  @@map("catalog_items")
+  @@schema("foundation")
+}
+
+model CatalogItemVersion {
+  id                String   @id @db.Uuid
+  itemId            String   @map("item_id") @db.Uuid
+  kind              String   @db.VarChar(16)
+  version           Int
+  title             String
+  description       String?
+  durationMinutes   Int?     @map("duration_minutes")
+  technicianVisible Boolean  @map("technician_visible")
+  publicVisible     Boolean  @map("public_visible")
+  reviewedBy        String   @map("reviewed_by") @db.Uuid
+  publishedAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("published_at") @db.Timestamptz(6)
+  item              CatalogItem @relation("CatalogItemVersions", fields: [itemId, kind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "catalog_item_versions_item_fkey")
+  reviewer          Staff @relation("CatalogItemReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_item_versions_reviewer_fkey")
+  currentFor        CatalogItem[] @relation("CatalogItemCurrentVersion")
+  prices            CatalogPriceVersion[] @relation("CatalogPriceItemVersion")
+
+  @@unique([itemId, version], map: "catalog_item_versions_item_version_key")
+  @@unique([itemId, id], map: "catalog_item_versions_item_id_key")
+  @@map("catalog_item_versions")
+  @@schema("foundation")
+}
+
+model CatalogFaultServiceMapping {
+  id          String    @id @db.Uuid
+  categoryId  String    @map("category_id") @db.Uuid
+  faultId     String    @map("fault_id") @db.Uuid
+  faultKind   String    @default("FAULT") @map("fault_kind") @db.VarChar(16)
+  itemId      String    @map("item_id") @db.Uuid
+  itemKind    String    @default("WORK") @map("item_kind") @db.VarChar(16)
+  rowVersion  Int       @default(1) @map("row_version")
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(6)
+  publishedBy String?   @map("published_by") @db.Uuid
+  archivedAt  DateTime? @map("archived_at") @db.Timestamptz(6)
+  fault       CatalogDirectoryEntry @relation("CatalogMappingFault", fields: [faultId, faultKind, categoryId], references: [id, kind, categoryId], onDelete: Restrict, onUpdate: Restrict, map: "catalog_fault_service_mappings_fault_fkey")
+  item        CatalogItem @relation("CatalogMappingItem", fields: [itemId, itemKind, categoryId], references: [id, kind, categoryId], onDelete: Restrict, onUpdate: Restrict, map: "catalog_fault_service_mappings_item_fkey")
+  publisher   Staff? @relation("CatalogMappingPublisher", fields: [publishedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_fault_service_mappings_publisher_fkey")
+
+  @@unique([faultId, itemId], map: "catalog_fault_service_mappings_pair_key")
+  @@map("catalog_fault_service_mappings")
+  @@schema("foundation")
+}
+
+model CatalogPriceSeries {
+  id         String @id @db.Uuid
+  cityId     String @map("city_id") @db.Uuid
+  itemId     String @map("item_id") @db.Uuid
+  rowVersion Int    @default(1) @map("row_version")
+  city       ServiceCity @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_price_series_city_fkey")
+  item       CatalogItem @relation(fields: [itemId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_price_series_item_fkey")
+  versions   CatalogPriceVersion[]
+
+  @@unique([cityId, itemId], map: "catalog_price_series_city_item_key")
+  @@unique([id, cityId, itemId], map: "catalog_price_series_identity_key")
+  @@map("catalog_price_series")
+  @@schema("foundation")
+}
+
+// The reviewed price and original schedule are entirely immutable. SQL owns
+// the reverse FK's DEFERRABLE INITIALLY DEFERRED semantics.
+model CatalogPriceVersion {
+  id            String    @id @db.Uuid
+  seriesId      String    @map("series_id") @db.Uuid
+  cityId        String    @map("city_id") @db.Uuid
+  cityVersionId String    @map("city_version_id") @db.Uuid
+  itemId        String    @map("item_id") @db.Uuid
+  itemVersionId String    @map("item_version_id") @db.Uuid
+  version       Int
+  amountMinor   BigInt    @map("amount_minor")
+  currency      String    @db.VarChar(3)
+  zeroBasis     String?   @map("zero_basis")
+  sourceRef     String    @map("source_ref")
+  reviewedBy    String    @map("reviewed_by") @db.Uuid
+  publishedAt   DateTime  @default(dbgenerated("clock_timestamp()")) @map("published_at") @db.Timestamptz(6)
+  validFrom     DateTime  @map("valid_from") @db.Timestamptz(6)
+  validUntil    DateTime? @map("valid_until") @db.Timestamptz(6)
+  series        CatalogPriceSeries @relation(fields: [seriesId, cityId, itemId], references: [id, cityId, itemId], onDelete: Restrict, onUpdate: Restrict, map: "catalog_price_versions_series_fkey")
+  cityVersion   ServiceCityVersion @relation("CatalogPriceCityVersion", fields: [cityId, cityVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_price_versions_city_version_fkey")
+  itemVersion   CatalogItemVersion @relation("CatalogPriceItemVersion", fields: [itemId, itemVersionId], references: [itemId, id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_price_versions_item_version_fkey")
+  reviewer      Staff @relation("CatalogPriceReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "catalog_price_versions_reviewer_fkey")
+  requiredPeriod CatalogPricePeriod @relation("CatalogPriceRequiredPeriod", fields: [id], references: [priceVersionId], onDelete: NoAction, onUpdate: NoAction, map: "catalog_price_versions_period_fkey")
+  periodIdentity CatalogPricePeriod[] @relation("CatalogPricePeriodIdentity")
+
+  @@unique([cityId, id], map: "catalog_price_versions_city_id_key")
+  @@unique([seriesId, version], map: "catalog_price_versions_series_version_key")
+  @@unique([id, seriesId, cityId, itemId], map: "catalog_price_versions_identity_key")
+  @@map("catalog_price_versions")
+  @@schema("foundation")
+}
+
+// The PK and two FKs enforce exact 1:1 pairing in SQL. Prisma models the
+// composite link as a list inverse because the uniqueness is on its PK subset.
+// Finite millisecond alignment, the GiST exclusion and final clock are SQL-only.
+model CatalogPricePeriod {
+  priceVersionId       String    @id @map("price_version_id") @db.Uuid
+  seriesId             String    @map("series_id") @db.Uuid
+  cityId               String    @map("city_id") @db.Uuid
+  itemId               String    @map("item_id") @db.Uuid
+  validFrom            DateTime  @map("valid_from") @db.Timestamptz(6)
+  scheduledUntil       DateTime? @map("scheduled_until") @db.Timestamptz(6)
+  closedEffectiveUntil DateTime? @map("closed_effective_until") @db.Timestamptz(6)
+  priceVersion         CatalogPriceVersion @relation("CatalogPricePeriodIdentity", fields: [priceVersionId, seriesId, cityId, itemId], references: [id, seriesId, cityId, itemId], onDelete: Restrict, onUpdate: Restrict, map: "catalog_price_periods_version_fkey")
+  requiredBy           CatalogPriceVersion? @relation("CatalogPriceRequiredPeriod")
+
+  @@map("catalog_price_periods")
+  @@schema("foundation")
+}
+
+// P04-02: immutable pricing definitions, per-city schedules and internal ranges.
+// CHECKs, exact child counts, trigger guards and ACL are enforced by SQL 020.
+model PriceRule {
+  id           String    @id @db.Uuid
+  code         String    @unique(map: "price_rules_code_key") @db.VarChar(64)
+  kind         String    @db.VarChar(16)
+  rowVersion   Int       @default(1) @map("row_version")
+  archivedAt   DateTime? @map("archived_at") @db.Timestamptz(6)
+  series       PriceRuleSeries[]
+  versions     PriceRuleVersion[] @relation("PriceRuleKind")
+  priorities   PriceRulePriority[]
+  leftInPairs  PriceRuleCompatibility[] @relation("PriceRuleCompatibilityLeft")
+  rightInPairs PriceRuleCompatibility[] @relation("PriceRuleCompatibilityRight")
+
+  @@unique([id, kind], map: "price_rules_id_kind_key")
+  @@map("price_rules")
+  @@schema("foundation")
+}
+
+model PriceRuleSeries {
+  id         String @id @db.Uuid
+  cityId     String @map("city_id") @db.Uuid
+  ruleId     String @map("rule_id") @db.Uuid
+  rowVersion Int    @default(1) @map("row_version")
+  city       ServiceCity @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_series_city_fkey")
+  rule       PriceRule @relation(fields: [ruleId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_series_rule_fkey")
+  versions   PriceRuleVersion[]
+
+  @@unique([cityId, ruleId], map: "price_rule_series_city_rule_key")
+  @@unique([id, cityId, ruleId], map: "price_rule_series_identity_key")
+  @@map("price_rule_series")
+  @@schema("foundation")
+}
+
+model PriceRuleVersion {
+  id            String    @id @db.Uuid
+  seriesId      String    @map("series_id") @db.Uuid
+  cityId        String    @map("city_id") @db.Uuid
+  cityVersionId String    @map("city_version_id") @db.Uuid
+  version       Int
+  sourceRef     String    @map("source_ref")
+  reviewedBy    String    @map("reviewed_by") @db.Uuid
+  publishedAt   DateTime  @default(dbgenerated("clock_timestamp()")) @map("published_at") @db.Timestamptz(6)
+  validFrom     DateTime  @map("valid_from") @db.Timestamptz(6)
+  validUntil    DateTime? @map("valid_until") @db.Timestamptz(6)
+  ruleId        String    @map("rule_id") @db.Uuid
+  kind          String    @db.VarChar(16)
+  title         String
+  method        String    @db.VarChar(16)
+  base          String    @db.VarChar(16)
+  currency      String    @db.VarChar(3)
+  fixedMinor    BigInt?   @map("fixed_minor")
+  rateBps       Int?      @map("rate_bps")
+  minBase       BigInt?   @map("min_base")
+  maxBase       BigInt?   @map("max_base")
+  minDelta      BigInt?   @map("min_delta")
+  maxDelta      BigInt?   @map("max_delta")
+  startMinute   Int?      @map("start_minute")
+  endMinute     Int?      @map("end_minute")
+  wrapsMidnight Boolean?  @map("wraps_midnight")
+  scopeCount    Int       @map("scope_count")
+  series        PriceRuleSeries @relation(fields: [seriesId, cityId, ruleId], references: [id, cityId, ruleId], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_versions_series_fkey")
+  rule          PriceRule @relation("PriceRuleKind", fields: [ruleId, kind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_versions_rule_fkey")
+  cityVersion   ServiceCityVersion @relation("PriceRuleCityVersion", fields: [cityId, cityVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_versions_city_version_fkey")
+  reviewer      Staff @relation("PriceRuleReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_versions_reviewer_fkey")
+  scopes        PriceRuleScope[]
+  requiredPeriod PriceRulePeriod @relation("PriceRuleRequiredPeriod", fields: [id], references: [versionId], onDelete: NoAction, onUpdate: NoAction, map: "price_rule_versions_period_fkey")
+  periodIdentity PriceRulePeriod[] @relation("PriceRulePeriodIdentity")
+
+  @@unique([seriesId, version], map: "price_rule_versions_series_version_key")
+  @@unique([id, seriesId, cityId], map: "price_rule_versions_identity_key")
+  @@map("price_rule_versions")
+  @@schema("foundation")
+}
+
+model PriceRuleScope {
+  ruleVersionId String @map("rule_version_id") @db.Uuid
+  categoryId    String @map("category_id") @db.Uuid
+  categoryKind  String @default("CATEGORY") @map("category_kind") @db.VarChar(16)
+  ruleVersion   PriceRuleVersion @relation(fields: [ruleVersionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_scopes_version_fkey")
+  category      CatalogDirectoryEntry @relation("PriceRuleScopeCategory", fields: [categoryId, categoryKind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_scopes_category_fkey")
+
+  @@id([ruleVersionId, categoryId])
+  @@map("price_rule_scopes")
+  @@schema("foundation")
+}
+
+model PricingPolicySeries {
+  id         String @id @db.Uuid
+  cityId     String @unique(map: "pricing_policy_series_city_key") @map("city_id") @db.Uuid
+  rowVersion Int    @default(1) @map("row_version")
+  city       ServiceCity @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "pricing_policy_series_city_fkey")
+  versions   PricingPolicyVersion[]
+
+  @@unique([id, cityId], map: "pricing_policy_series_identity_key")
+  @@map("pricing_policy_series")
+  @@schema("foundation")
+}
+
+model PricingPolicyVersion {
+  id                  String    @id @db.Uuid
+  seriesId            String    @map("series_id") @db.Uuid
+  cityId              String    @map("city_id") @db.Uuid
+  cityVersionId       String    @map("city_version_id") @db.Uuid
+  version             Int
+  sourceRef           String    @map("source_ref")
+  reviewedBy          String    @map("reviewed_by") @db.Uuid
+  publishedAt         DateTime  @default(dbgenerated("clock_timestamp()")) @map("published_at") @db.Timestamptz(6)
+  validFrom           DateTime  @map("valid_from") @db.Timestamptz(6)
+  validUntil          DateTime? @map("valid_until") @db.Timestamptz(6)
+  currency            String    @db.VarChar(3)
+  taxDisplay          String    @map("tax_display")
+  roundingMode        String    @map("rounding_mode") @db.VarChar(16)
+  units               Json      @db.JsonB
+  maxManualDeltaMinor BigInt    @map("max_manual_delta_minor")
+  priorityCount       Int       @map("priority_count")
+  compatibilityCount  Int       @map("compatibility_count")
+  series              PricingPolicySeries @relation(fields: [seriesId, cityId], references: [id, cityId], onDelete: Restrict, onUpdate: Restrict, map: "pricing_policy_versions_series_fkey")
+  cityVersion         ServiceCityVersion @relation("PricingPolicyCityVersion", fields: [cityId, cityVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict, map: "pricing_policy_versions_city_version_fkey")
+  reviewer            Staff @relation("PricingPolicyReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "pricing_policy_versions_reviewer_fkey")
+  priorities          PriceRulePriority[]
+  compatibilities     PriceRuleCompatibility[]
+  requiredPeriod      PricingPolicyPeriod @relation("PricingPolicyRequiredPeriod", fields: [id], references: [versionId], onDelete: NoAction, onUpdate: NoAction, map: "pricing_policy_versions_period_fkey")
+  periodIdentity      PricingPolicyPeriod[] @relation("PricingPolicyPeriodIdentity")
+
+  @@unique([seriesId, version], map: "pricing_policy_versions_series_version_key")
+  @@unique([id, seriesId, cityId], map: "pricing_policy_versions_identity_key")
+  @@map("pricing_policy_versions")
+  @@schema("foundation")
+}
+
+model PriceRulePriority {
+  policyVersionId String @map("policy_version_id") @db.Uuid
+  ruleId          String @map("rule_id") @db.Uuid
+  priority        Int
+  policyVersion   PricingPolicyVersion @relation(fields: [policyVersionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_priorities_version_fkey")
+  rule            PriceRule @relation(fields: [ruleId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_priorities_rule_fkey")
+
+  @@id([policyVersionId, ruleId])
+  @@map("price_rule_priorities")
+  @@schema("foundation")
+}
+
+model PriceRuleCompatibility {
+  policyVersionId String @map("policy_version_id") @db.Uuid
+  leftRuleId      String @map("left_rule_id") @db.Uuid
+  rightRuleId     String @map("right_rule_id") @db.Uuid
+  policyVersion   PricingPolicyVersion @relation(fields: [policyVersionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_compatibilities_version_fkey")
+  leftRule        PriceRule @relation("PriceRuleCompatibilityLeft", fields: [leftRuleId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_compatibilities_left_rule_fkey")
+  rightRule       PriceRule @relation("PriceRuleCompatibilityRight", fields: [rightRuleId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_compatibilities_right_rule_fkey")
+
+  @@id([policyVersionId, leftRuleId, rightRuleId])
+  @@map("price_rule_compatibilities")
+  @@schema("foundation")
+}
+
+model PublicPriceEstimateSeries {
+  id           String    @id @db.Uuid
+  cityId       String    @map("city_id") @db.Uuid
+  categoryId   String    @map("category_id") @db.Uuid
+  categoryKind String    @default("CATEGORY") @map("category_kind") @db.VarChar(16)
+  code         String    @db.VarChar(64)
+  rowVersion   Int       @default(1) @map("row_version")
+  archivedAt   DateTime? @map("archived_at") @db.Timestamptz(6)
+  city         ServiceCity @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "public_price_estimate_series_city_fkey")
+  category     CatalogDirectoryEntry @relation("PublicPriceEstimateCategory", fields: [categoryId, categoryKind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "public_price_estimate_series_category_fkey")
+  versions     PublicPriceEstimate[]
+
+  @@unique([cityId, categoryId, code], map: "public_price_estimate_series_city_category_code_key")
+  @@unique([id, cityId], map: "public_price_estimate_series_identity_key")
+  @@map("public_price_estimate_series")
+  @@schema("foundation")
+}
+
+model PublicPriceEstimate {
+  id            String    @id @db.Uuid
+  seriesId      String    @map("series_id") @db.Uuid
+  cityId        String    @map("city_id") @db.Uuid
+  cityVersionId String    @map("city_version_id") @db.Uuid
+  version       Int
+  sourceRef     String    @map("source_ref")
+  reviewedBy    String    @map("reviewed_by") @db.Uuid
+  publishedAt   DateTime  @default(dbgenerated("clock_timestamp()")) @map("published_at") @db.Timestamptz(6)
+  validFrom     DateTime  @map("valid_from") @db.Timestamptz(6)
+  validUntil    DateTime? @map("valid_until") @db.Timestamptz(6)
+  title         String
+  currency      String    @db.VarChar(3)
+  minMinor      BigInt    @map("min_minor")
+  maxMinor      BigInt    @map("max_minor")
+  conditions    String?
+  disclaimer    String
+  series        PublicPriceEstimateSeries @relation(fields: [seriesId, cityId], references: [id, cityId], onDelete: Restrict, onUpdate: Restrict, map: "public_price_estimates_series_fkey")
+  cityVersion   ServiceCityVersion @relation("PublicPriceEstimateCityVersion", fields: [cityId, cityVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict, map: "public_price_estimates_city_version_fkey")
+  reviewer      Staff @relation("PublicPriceEstimateReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "public_price_estimates_reviewer_fkey")
+  requiredPeriod PublicPriceEstimatePeriod @relation("PublicPriceEstimateRequiredPeriod", fields: [id], references: [versionId], onDelete: NoAction, onUpdate: NoAction, map: "public_price_estimates_period_fkey")
+  periodIdentity PublicPriceEstimatePeriod[] @relation("PublicPriceEstimatePeriodIdentity")
+
+  @@unique([seriesId, version], map: "public_price_estimates_series_version_key")
+  @@unique([id, seriesId, cityId], map: "public_price_estimates_identity_key")
+  @@map("public_price_estimates")
+  @@schema("foundation")
+}
+
+// SQL enforces exact 1:1 pairing (including the reverse deferred FK),
+// finite millisecond boundaries, exclusion and one terminal closure.
+// Composite inverses are lists because only the versionId subset is the PK.
+model PriceRulePeriod {
+  versionId            String    @id @map("version_id") @db.Uuid
+  seriesId             String    @map("series_id") @db.Uuid
+  cityId               String    @map("city_id") @db.Uuid
+  validFrom            DateTime  @map("valid_from") @db.Timestamptz(6)
+  scheduledUntil       DateTime? @map("scheduled_until") @db.Timestamptz(6)
+  closedEffectiveUntil DateTime? @map("closed_effective_until") @db.Timestamptz(6)
+  version              PriceRuleVersion @relation("PriceRulePeriodIdentity", fields: [versionId, seriesId, cityId], references: [id, seriesId, cityId], onDelete: Restrict, onUpdate: Restrict, map: "price_rule_periods_version_fkey")
+  requiredBy           PriceRuleVersion? @relation("PriceRuleRequiredPeriod")
+
+  @@map("price_rule_periods")
+  @@schema("foundation")
+}
+
+model PricingPolicyPeriod {
+  versionId            String    @id @map("version_id") @db.Uuid
+  seriesId             String    @map("series_id") @db.Uuid
+  cityId               String    @map("city_id") @db.Uuid
+  validFrom            DateTime  @map("valid_from") @db.Timestamptz(6)
+  scheduledUntil       DateTime? @map("scheduled_until") @db.Timestamptz(6)
+  closedEffectiveUntil DateTime? @map("closed_effective_until") @db.Timestamptz(6)
+  version              PricingPolicyVersion @relation("PricingPolicyPeriodIdentity", fields: [versionId, seriesId, cityId], references: [id, seriesId, cityId], onDelete: Restrict, onUpdate: Restrict, map: "pricing_policy_periods_version_fkey")
+  requiredBy           PricingPolicyVersion? @relation("PricingPolicyRequiredPeriod")
+
+  @@map("pricing_policy_periods")
+  @@schema("foundation")
+}
+
+model PublicPriceEstimatePeriod {
+  versionId            String    @id @map("version_id") @db.Uuid
+  seriesId             String    @map("series_id") @db.Uuid
+  cityId               String    @map("city_id") @db.Uuid
+  validFrom            DateTime  @map("valid_from") @db.Timestamptz(6)
+  scheduledUntil       DateTime? @map("scheduled_until") @db.Timestamptz(6)
+  closedEffectiveUntil DateTime? @map("closed_effective_until") @db.Timestamptz(6)
+  version              PublicPriceEstimate @relation("PublicPriceEstimatePeriodIdentity", fields: [versionId, seriesId, cityId], references: [id, seriesId, cityId], onDelete: Restrict, onUpdate: Restrict, map: "public_price_estimate_periods_version_fkey")
+  requiredBy           PublicPriceEstimate? @relation("PublicPriceEstimateRequiredPeriod")
+
+  @@map("public_price_estimate_periods")
+  @@schema("foundation")
+}
+
+// P04-03 (021) synthetic fixture-only personal source. The SQL guard binds this
+// to the original bootstrap assignment and permits a single owner revocation.
+model P04BootstrapPermission {
+  assignmentId   String              @map("assignment_id") @db.Uuid
+  permissionCode String              @map("permission_code") @db.VarChar(64)
+  rowVersion     Int                 @default(1) @map("row_version")
+  revokedAt      DateTime?           @map("revoked_at") @db.Timestamptz(6)
+  revokedBy      String?             @map("revoked_by") @db.Uuid
+  assignment     StaffRoleAssignment @relation(fields: [assignmentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  permission     Permission          @relation(fields: [permissionCode], references: [code], onDelete: Restrict, onUpdate: Restrict)
+  revoker        Staff?              @relation("P04BootstrapRevoker", fields: [revokedBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([assignmentId, permissionCode])
+  @@map("p04_bootstrap_permissions")
+  @@schema("foundation")
+}
+
+// Immutable command evidence; subject/entity/revision targets are polymorphic.
+// SQL checks the closed operation set and exact shape, and runtime resolves the
+// polymorphic IDs with operation-specific authority rather than generic joins.
+model P04CommandReceipt {
+  actorId         String       @map("actor_id") @db.Uuid
+  operation       String       @db.VarChar(64)
+  key             String       @db.Uuid
+  requestSha256   String       @map("request_sha256") @db.VarChar(64)
+  cityId          String?      @map("city_id") @db.Uuid
+  subjectId       String       @map("subject_id") @db.Uuid
+  targetVersionId String?      @map("target_version_id") @db.Uuid
+  entityId        String       @map("entity_id") @db.Uuid
+  entityVersion   Int          @map("entity_version")
+  revisionId      String?      @map("revision_id") @db.Uuid
+  revisionVersion Int?         @map("revision_version")
+  createdAt       DateTime     @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  actor           Staff        @relation("P04ReceiptActor", fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  city            ServiceCity? @relation("P04ReceiptCity", fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([actorId, operation, key])
+  @@map("p04_command_receipts")
+  @@schema("foundation")
+}
+
+enum ExternalReviewKind {
+  PROFILE
+  REVIEW
+
+  @@map("external_review_kind")
+  @@schema("foundation")
+}
+
+// Stable manual Avito identity. The same-owner pointer and fixed PROFILE parent
+// are typed FKs; archiving never deletes the identity or its published history.
+model ExternalReview {
+  id               String                  @id @db.Uuid
+  code             String                  @db.VarChar(64)
+  kind             ExternalReviewKind
+  profileId        String?                 @map("profile_id") @db.Uuid
+  profileKind      ExternalReviewKind      @default(PROFILE) @map("profile_kind")
+  currentVersionId String?                 @map("current_version_id") @db.Uuid
+  rowVersion       Int                     @default(1) @map("row_version")
+  archivedAt       DateTime?               @map("archived_at") @db.Timestamptz(6)
+  profile          ExternalReview?         @relation("ExternalReviewProfile", fields: [profileId, profileKind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "external_reviews_profile_fkey")
+  reviewEntries    ExternalReview[]        @relation("ExternalReviewProfile")
+  currentVersion   ExternalReviewRevision? @relation("ExternalReviewCurrentVersion", fields: [id, kind, currentVersionId], references: [entryId, kind, id], onDelete: Restrict, onUpdate: Restrict, map: "external_reviews_current_version_fkey")
+  versions         ExternalReviewRevision[] @relation("ExternalReviewVersions")
+
+  @@unique([kind, code], map: "external_reviews_kind_code_key")
+  @@unique([id, kind], map: "external_reviews_id_kind_key")
+  @@map("external_reviews")
+  @@schema("foundation")
+}
+
+// Immutable publication. For a REVIEW, the composite self-FK records the exact
+// revision of its PROFILE parent; SQL pins the owner and current/live basis.
+model ExternalReviewRevision {
+  id                String                   @id @db.Uuid
+  entryId           String                   @map("entry_id") @db.Uuid
+  kind              ExternalReviewKind
+  version           Int
+  title             String
+  sourceUrl         String                   @map("source_url")
+  sourceDate        DateTime?                @map("source_date") @db.Date
+  excerpt           String?
+  rating            Int?
+  permissionRef     String                   @map("permission_ref")
+  profileRevisionId String?                  @map("profile_revision_id") @db.Uuid
+  reviewedBy        String                   @map("reviewed_by") @db.Uuid
+  publishedAt       DateTime                 @default(dbgenerated("clock_timestamp()")) @map("published_at") @db.Timestamptz(6)
+  profileId         String?                  @map("profile_id") @db.Uuid
+  profileKind       ExternalReviewKind       @default(PROFILE) @map("profile_kind")
+  entry             ExternalReview           @relation("ExternalReviewVersions", fields: [entryId, kind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "external_review_revisions_entry_fkey")
+  currentFor        ExternalReview[]         @relation("ExternalReviewCurrentVersion")
+  profileRevision   ExternalReviewRevision?  @relation("ExternalReviewRevisionProfile", fields: [profileId, profileKind, profileRevisionId], references: [entryId, kind, id], onDelete: Restrict, onUpdate: Restrict, map: "external_review_revisions_profile_fkey")
+  sourcedReviews    ExternalReviewRevision[] @relation("ExternalReviewRevisionProfile")
+  reviewer          Staff                    @relation("ExternalReviewReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "external_review_revisions_reviewer_fkey")
+
+  @@unique([entryId, version], map: "external_review_revisions_entry_version_key")
+  @@unique([entryId, kind, id], map: "external_review_revisions_entry_kind_id_key")
+  @@map("external_review_revisions")
+  @@schema("foundation")
+}
+
+// ---------------------------------------------------------------------------
+// P05-01 (022, schema profile S1): request intake foundation. Immutable policy
+// packages, the business customer record, the request aggregate and its typed
+// encrypted history. All SQL guards/triggers/grants live in migration 022.
+// ---------------------------------------------------------------------------
+
+// Reviewed intake/workflow policy metadata pair; versions are provisioned by
+// the isolated test stand, never by a runtime seed. Append-only.
+model RequestPolicyPackage {
+  id              String   @id @db.Uuid
+  // Migration 024 drops request_policy_packages_workflow_version_key: several
+  // reviewed policy revisions may pin the same workflow package semantics, so the
+  // workflow version is no longer unique on its own. The pair rule
+  // (requests.workflow_package_id = requests.intake_policy_revision_id) is a CHECK
+  // added by the same migration and lives only in SQL.
+  workflowVersion String   @map("workflow_version") @db.VarChar(64)
+  policyRevision  String   @map("policy_revision") @unique @db.VarChar(68)
+  metadataSha256  String   @map("metadata_sha256") @db.VarChar(64)
+  metadata        Json     @default("{}")
+  createdAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  requests           Request[] @relation("RequestWorkflowPackage")
+  intakePolicyFor    Request[] @relation("RequestIntakePolicy")
+
+  @@map("request_policy_packages")
+  @@schema("foundation")
+}
+
+// Q03: a business record, not an auth principal. No plaintext personal column;
+// every personal value lives in RequestPayloadCell ciphertext.
+model Customer {
+  id        String   @id @db.Uuid
+  createdAt DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  requests  Request[]
+
+  @@map("customers")
+  @@schema("foundation")
+}
+
+// One random DEK per payload, wrapped under a versioned external KEK. The AAD
+// is rebuilt from the immutable (request, kind, revision) identity.
+model RequestPayloadCell {
+  id         String   @id @db.Uuid
+  requestId  String   @map("request_id") @db.Uuid
+  kind       String   @db.VarChar(24)
+  revision   Int
+  keyId      String   @map("key_id") @db.VarChar(64)
+  wrappedDek Bytes    @map("wrapped_dek")
+  nonce      Bytes
+  ciphertext Bytes
+  authTag    Bytes    @map("auth_tag")
+  aadContext String   @map("aad_context") @db.VarChar(128)
+  createdAt  DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  request    Request @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_payload_cells_request_id_fkey")
+  contacts   RequestContactRevision[]
+  addresses  RequestAddressRevision[]
+  appliances RequestApplianceRevision[]
+
+  @@unique([requestId, kind, revision], map: "request_payload_cells_request_kind_revision_key")
+  @@unique([requestId, id], map: "request_payload_cells_request_id_id_key")
+  @@map("request_payload_cells")
+  @@schema("foundation")
+}
+
+model Request {
+  id                          String  @id @db.Uuid
+  publicNumber                BigInt  @default(autoincrement()) @map("public_number")
+  type                        String  @db.VarChar(16)
+  status                      String  @db.VarChar(32)
+  rowVersion                  Int     @default(1) @map("row_version")
+  customerId                  String  @map("customer_id") @db.Uuid
+  cityId                      String  @map("city_id") @db.Uuid
+  intakeCityVersionId         String  @map("intake_city_version_id") @db.Uuid
+  workflowPackageId           String  @map("workflow_package_id") @db.Uuid
+  intakePolicyRevisionId      String  @map("intake_policy_revision_id") @db.Uuid
+  currentContactRevisionId    String? @map("current_contact_revision_id") @db.Uuid
+  currentAddressRevisionId    String? @map("current_address_revision_id") @db.Uuid
+  currentApplianceRevisionId  String? @map("current_appliance_revision_id") @db.Uuid
+  currentPreferenceRevisionId String? @map("current_preference_revision_id") @db.Uuid
+  currentAssessmentId         String? @map("current_assessment_id") @db.Uuid
+  createdAt                   DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  updatedAt                   DateTime @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
+  isWaitingLink               Boolean @default(dbgenerated("((status)::text = ANY ((ARRAY['WAITING_TELEGRAM_LINK'::character varying, 'WAITING_CHANNEL_LINK'::character varying])::text[]))")) @map("is_waiting_link")
+  customer                    Customer @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "requests_customer_id_fkey")
+  city                        ServiceCity @relation("RequestCity", fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "requests_city_id_fkey")
+  intakeCityVersion           ServiceCityVersion @relation("RequestIntakeCityVersion", fields: [cityId, intakeCityVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict, map: "requests_city_id_intake_city_version_id_fkey")
+  workflowPackage             RequestPolicyPackage @relation("RequestWorkflowPackage", fields: [workflowPackageId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "requests_workflow_package_id_fkey")
+  intakePolicyRevision        RequestPolicyPackage @relation("RequestIntakePolicy", fields: [intakePolicyRevisionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "requests_intake_policy_revision_id_fkey")
+  currentContactRevision      RequestContactRevision? @relation("RequestCurrentContact", fields: [id, currentContactRevisionId], references: [requestId, id], onDelete: Restrict, onUpdate: Restrict, map: "requests_current_contact_revision_fkey")
+  currentAddressRevision      RequestAddressRevision? @relation("RequestCurrentAddress", fields: [id, currentAddressRevisionId], references: [requestId, id], onDelete: Restrict, onUpdate: Restrict, map: "requests_current_address_revision_fkey")
+  currentApplianceRevision    RequestApplianceRevision? @relation("RequestCurrentAppliance", fields: [id, currentApplianceRevisionId], references: [requestId, id], onDelete: Restrict, onUpdate: Restrict, map: "requests_current_appliance_revision_fkey")
+  currentPreferenceRevision   RequestPreferenceRevision? @relation("RequestCurrentPreference", fields: [id, currentPreferenceRevisionId], references: [requestId, id], onDelete: Restrict, onUpdate: Restrict, map: "requests_current_preference_revision_fkey")
+  // Migration 024 adds current_assessment_id and a composite FK to
+  // (request_id, address_revision_id, id). The target unique exists in SQL, so the
+  // relation is modellable; DEFERRABLE INITIALLY DEFERRED itself is SQL-only.
+  currentAssessment           RequestCoverageAssessment? @relation("RequestCurrentAssessment", fields: [id, currentAddressRevisionId, currentAssessmentId], references: [requestId, addressRevisionId, id], onDelete: Restrict, onUpdate: NoAction, map: "requests_current_assessment_fkey")
+  payloadCells                RequestPayloadCell[]
+  contacts                    RequestContactRevision[] @relation("RequestContactHistory")
+  addresses                   RequestAddressRevision[] @relation("RequestAddressHistory")
+  appliances                  RequestApplianceRevision[] @relation("RequestApplianceHistory")
+  preferences                 RequestPreferenceRevision[]
+  events                      RequestEvent[]
+  staffEvidence               RequestStaffEvidence[]
+  cityPairSessionSubmit       RequestSessionSubmit[] @relation("RequestSessionSubmitCityPair")
+  customerPairSessionSubmit   RequestSessionSubmit[] @relation("RequestSessionSubmitCustomer")
+  channelChoice               RequestChannelChoice?
+  assessmentCityPair          RequestCoverageAssessment[] @relation("RequestCoverageAssessmentCity")
+  intakeProvenance            RequestIntakeProvenance?
+
+  @@unique([publicNumber], map: "requests_public_number_key")
+  @@unique([id, customerId], map: "requests_id_customer_id_key")
+  @@unique([id, cityId], map: "requests_id_city_key")
+  @@unique([id, cityId, intakeCityVersionId], map: "requests_id_city_id_intake_city_version_id_key")
+  @@unique([id, currentContactRevisionId], map: "requests_current_contact_key")
+  @@unique([id, currentAddressRevisionId], map: "requests_current_address_key")
+  @@unique([id, currentApplianceRevisionId], map: "requests_current_appliance_key")
+  @@unique([id, currentPreferenceRevisionId], map: "requests_current_preference_key")
+  @@index([customerId], map: "requests_customer_id_idx")
+  @@map("requests")
+  @@schema("foundation")
+}
+
+model RequestContactRevision {
+  id            String   @id @db.Uuid
+  requestId     String   @map("request_id") @db.Uuid
+  revision      Int
+  mode          String   @db.VarChar(16)
+  payloadCellId String   @map("payload_cell_id") @db.Uuid
+  createdAt     DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  request       Request @relation("RequestContactHistory", fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_contact_revisions_request_id_fkey")
+  payloadCell   RequestPayloadCell @relation(fields: [requestId, payloadCellId], references: [requestId, id], onDelete: Restrict, onUpdate: Restrict, map: "request_contact_revisions_payload_fkey")
+  currentFor    Request[] @relation("RequestCurrentContact")
+  phonePermissions PhonePermissionEvent[]
+
+  @@unique([requestId, revision], map: "request_contact_revisions_request_revision_key")
+  @@unique([requestId, id], map: "request_contact_revisions_request_id_id_key")
+  @@map("request_contact_revisions")
+  @@schema("foundation")
+}
+
+model RequestAddressRevision {
+  id            String   @id @db.Uuid
+  requestId     String   @map("request_id") @db.Uuid
+  revision      Int
+  districtId         String?  @map("district_id") @db.Uuid
+  districtRowVersion Int?     @map("district_row_version")
+  payloadCellId String   @map("payload_cell_id") @db.Uuid
+  createdAt     DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  request       Request @relation("RequestAddressHistory", fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_address_revisions_request_id_fkey")
+  district      AdministrativeDistrict? @relation(fields: [districtId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_address_revisions_district_fkey")
+  payloadCell   RequestPayloadCell @relation(fields: [requestId, payloadCellId], references: [requestId, id], onDelete: Restrict, onUpdate: Restrict, map: "request_address_revisions_payload_fkey")
+  currentFor    Request[] @relation("RequestCurrentAddress")
+  coverageAssessments RequestCoverageAssessment[]
+
+  @@unique([requestId, revision], map: "request_address_revisions_request_revision_key")
+  @@unique([requestId, id], map: "request_address_revisions_request_id_id_key")
+  @@map("request_address_revisions")
+  @@schema("foundation")
+}
+
+model RequestApplianceRevision {
+  id            String   @id @db.Uuid
+  requestId     String   @map("request_id") @db.Uuid
+  revision      Int
+  categoryId         String   @map("category_id") @db.Uuid
+  categoryKind       String   @default("CATEGORY") @map("category_kind") @db.VarChar(16)
+  categoryVersionId  String   @map("category_version_id") @db.Uuid
+  modelId            String?  @map("model_id") @db.Uuid
+  modelKind          String   @default("MODEL") @map("model_kind") @db.VarChar(16)
+  modelVersionId     String?  @map("model_version_id") @db.Uuid
+  payloadCellId String   @map("payload_cell_id") @db.Uuid
+  createdAt     DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  request       Request @relation("RequestApplianceHistory", fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_appliance_revisions_request_id_fkey")
+  category      CatalogDirectoryEntry @relation("RequestApplianceCategory", fields: [categoryId, categoryKind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "request_appliance_revisions_category_fkey")
+  model         CatalogDirectoryEntry? @relation("RequestApplianceModel", fields: [modelId, modelKind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "request_appliance_revisions_model_fkey")
+  categoryVersion CatalogDirectoryVersion @relation("RequestApplianceCategoryRevision", fields: [categoryId, categoryVersionId], references: [entryId, id], onDelete: Restrict, onUpdate: Restrict, map: "request_appliance_revisions_category_revision_fkey")
+  modelVersion    CatalogDirectoryVersion? @relation("RequestApplianceModelRevision", fields: [modelId, modelVersionId], references: [entryId, id], onDelete: Restrict, onUpdate: Restrict, map: "request_appliance_revisions_model_revision_fkey")
+  payloadCell   RequestPayloadCell @relation(fields: [requestId, payloadCellId], references: [requestId, id], onDelete: Restrict, onUpdate: Restrict, map: "request_appliance_revisions_payload_fkey")
+  currentFor    Request[] @relation("RequestCurrentAppliance")
+  faults        RequestFault[]
+  brands        RequestApplianceBrand[]
+
+  @@unique([requestId, revision], map: "request_appliance_revisions_request_revision_key")
+  @@unique([requestId, id], map: "request_appliance_revisions_request_id_id_key")
+  @@map("request_appliance_revisions")
+  @@schema("foundation")
+}
+
+model RequestFault {
+  id                   String  @id @db.Uuid
+  requestId            String  @map("request_id") @db.Uuid
+  applianceRevisionId  String  @map("appliance_revision_id") @db.Uuid
+  isOther              Boolean @default(false) @map("is_other")
+  faultId              String? @map("fault_id") @db.Uuid
+  faultKind            String  @default("FAULT") @map("fault_kind") @db.VarChar(16)
+  faultVersionId       String? @map("fault_version_id") @db.Uuid
+  categoryId           String  @map("category_id") @db.Uuid
+  categoryKind         String  @default("CATEGORY") @map("category_kind") @db.VarChar(16)
+  applianceRevision    RequestApplianceRevision @relation(fields: [requestId, applianceRevisionId], references: [requestId, id], onDelete: Restrict, onUpdate: Restrict, map: "request_faults_request_id_appliance_revision_id_fkey")
+  fault                CatalogDirectoryEntry? @relation("RequestFaultEntry", fields: [faultId, faultKind, categoryId], references: [id, kind, categoryId], onDelete: Restrict, onUpdate: Restrict, map: "request_faults_fault_entry_fkey")
+  faultVersion         CatalogDirectoryVersion? @relation("RequestFaultRevision", fields: [faultId, faultVersionId], references: [entryId, id], onDelete: Restrict, onUpdate: Restrict, map: "request_faults_fault_revision_fkey")
+
+  @@unique([requestId, applianceRevisionId, faultId], map: "request_faults_request_revision_key")
+  @@map("request_faults")
+  @@schema("foundation")
+}
+
+model RequestPreferenceRevision {
+  id               String   @id @db.Uuid
+  requestId        String   @map("request_id") @db.Uuid
+  revision         Int
+  urgency          String?  @db.VarChar(16)
+  preferredWindows Json     @default("[]") @map("preferred_windows")
+  // Migration 024: explicit contact preference of the command that wrote this
+  // revision. NULL on legacy (S1 lab) rows; never reclassified as permission.
+  contactMode      String?  @map("contact_mode") @db.VarChar(16)
+  createdAt        DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  request          Request @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_preference_revisions_request_id_fkey")
+  currentFor       Request[] @relation("RequestCurrentPreference")
+
+  @@unique([requestId, revision], map: "request_preference_revisions_request_revision_key")
+  @@unique([requestId, id], map: "request_preference_revisions_request_id_id_key")
+  @@map("request_preference_revisions")
+  @@schema("foundation")
+}
+
+// Append-only business event; UNIQUE(principal,operation,idempotency_key) is
+// the durable command identity of the idempotency contract.
+model RequestEvent {
+  id               String   @id @db.Uuid
+  requestId        String   @map("request_id") @db.Uuid
+  command          String   @db.VarChar(64)
+  principal        String   @db.VarChar(160)
+  operation        String   @db.VarChar(64)
+  idempotencyKey   String   @map("idempotency_key") @db.Uuid
+  actorType        String   @map("actor_type") @db.VarChar(12)
+  actorSessionId   String?  @map("actor_session_id") @db.Uuid
+  actorStaffId     String?  @map("actor_staff_id") @db.Uuid
+  resultingVersion Int      @map("resulting_version")
+  correlationId    String   @map("correlation_id") @db.Uuid
+  details          Json     @default("{}")
+  createdAt        DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  request          Request @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_events_request_id_fkey")
+  actorSession     RequestSession? @relation(fields: [actorSessionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_events_actor_session_id_fkey")
+  actorStaff       Staff? @relation("RequestEventActor", fields: [actorStaffId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "request_events_actor_staff_id_fkey")
+  // Inverse sides are lists even where SQL makes the pair unique: Prisma demands a
+  // source-side unique to accept 1:1, and inventing one would add an index the
+  // reviewed SQL does not have. The real uniqueness stays in migration 024.
+  commandReceipts  RequestCommandReceipt[]
+  sessionSubmits   RequestSessionSubmit[] @relation("RequestEventSessionSubmits")
+
+  @@unique([principal, operation, idempotencyKey], map: "request_events_principal_operation_key_key")
+  @@unique([requestId, resultingVersion], map: "request_events_request_version_key")
+  @@unique([id, requestId, resultingVersion, correlationId, command], map: "request_events_receipt_tuple_key")
+  @@unique([id, requestId, command, actorSessionId], map: "request_events_form_submit_key")
+  @@index([requestId, createdAt], map: "request_events_request_idx")
+  @@map("request_events")
+  @@schema("foundation")
+}
+
+// P05-02 opaque browser group: a server-side hash of an opaque grouping secret
+// plus a trusted expiry window. Not an F-session and not an identity; no PII,
+// no revoke. Expiry is decided by comparing the stored timestamps with the
+// database clock, so the row always stays: UPDATE and DELETE are refused by the
+// form_browser_groups_guard trigger (23514), which also pins created_at to the
+// database clock on every INSERT. Expired groups are never deleted either:
+// form session group memberships outlive as history and reference them.
+model FormBrowserGroup {
+  id          String   @id @db.Uuid
+  secretHash  String   @unique(map: "form_browser_groups_secret_hash_key") @map("secret_hash") @db.VarChar(64)
+  createdAt   DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  expiresAt   DateTime @map("expires_at") @db.Timestamptz(6)
+  memberships FormSessionGroupMembership[]
+
+  @@map("form_browser_groups")
+  @@schema("foundation")
+}
+
+// P05-02 form session group membership (S2): the thin 1:1 mapping of a
+// request_sessions.id issued through the F protocol to its browser group.
+// session_id is both the primary key and the P03 anchor reference — there is
+// no second anchor id, no second secret hash and no own expiry, revoke or
+// intake pair here; the anchor secret, expiry and provenance keep living in
+// request_sessions (013), so the same F token keeps authorizing
+// reserveFileUpload (014) and consent_records (013). The
+// form_session_group_memberships_guard trigger (23514) requires the browser
+// group and a live (unrevoked, unexpired) request session to exist, pins the
+// anchor expiry to the group expiry and pins created_at to the database clock
+// on INSERT; UPDATE and DELETE are refused.
+model FormSessionGroupMembership {
+  sessionId String   @id @map("session_id") @db.Uuid
+  groupId   String   @map("group_id") @db.Uuid
+  createdAt DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  group     FormBrowserGroup @relation(fields: [groupId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  session   RequestSession   @relation(fields: [sessionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([groupId], map: "form_session_group_memberships_group_id_idx")
+  @@map("form_session_group_memberships")
+  @@schema("foundation")
+}
+
+// P05-02 bounded fixed-window throttle counters for the form session issuance
+// paths. A bucket is a keyed counter, not a policy and not PII. Identity and
+// window columns are immutable, hit_count can only grow or stay (the
+// form_throttle_buckets_guard trigger refuses a decrease and any DELETE); a new
+// window is a new row keyed by UNIQUE(kind,key_hash,window_started_at).
+model FormThrottleBucket {
+  id              String   @id @db.Uuid
+  kind            String   @db.VarChar(16)
+  keyHash         String   @map("key_hash") @db.VarChar(64)
+  windowStartedAt DateTime @map("window_started_at") @db.Timestamptz(6)
+  windowSeconds   Int      @map("window_seconds")
+  hitCount        Int      @map("hit_count")
+
+  @@unique([kind, keyHash, windowStartedAt], map: "form_throttle_buckets_kind_key_hash_window_started_at_key")
+  @@map("form_throttle_buckets")
+  @@schema("foundation")
+}
+
+// ---------------------------------------------------------------------------
+// P05-03/P05-04 (S3, migration 024 request_intake_effects): command evidence,
+// submit receipts, phone permission, attachment interlock, coverage basis and
+// manual provenance. These are the tables the Prisma layer of P05 writes and
+// reads; every guard, immutability trigger, exact runtime column ACL and
+// deferred completeness constraint lives only in migration 024 SQL.
+//
+// Naming contract for this block: `onDelete: Restrict` wherever the SQL says
+// ON DELETE RESTRICT, and `onUpdate: NoAction` wherever the SQL omits the
+// ON UPDATE clause (PostgreSQL then stores NO ACTION, which is a different
+// catalog value than RESTRICT). The single exception is
+// request_files.intent_id -> open_state, which SQL declares ON UPDATE RESTRICT.
+//
+// Three things stay SQL-only and must not be "fixed" by regenerating this
+// schema: partial unique indexes (WHERE ...), CHECK constraints, and
+// DEFERRABLE INITIALLY DEFERRED foreign keys.
+// ---------------------------------------------------------------------------
+
+// Staff-side intake evidence: the exact reviewed procedure revision and the
+// declaration window a manual/no-call command was taken under. Append-only.
+// `request_staff_one_source_key` is a PARTIAL unique index
+// (WHERE purpose='MANUAL_INTAKE'): one request has at most one manual source.
+model RequestStaffEvidence {
+  id                String   @id @db.Uuid
+  requestId         String   @map("request_id") @db.Uuid
+  staffId           String   @map("staff_id") @db.Uuid
+  purpose           String   @db.VarChar(32)
+  procedureRevision String   @map("procedure_revision") @db.VarChar(68)
+  validUntil        DateTime @map("valid_until") @db.Timestamptz(6)
+  declaredAt        DateTime @default(dbgenerated("clock_timestamp()")) @map("declared_at") @db.Timestamptz(6)
+  request           Request  @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  staff             Staff    @relation(fields: [staffId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  phonePermissions  PhonePermissionEvent[]
+
+  @@unique([id, requestId])
+  @@map("request_staff_evidence")
+  @@schema("foundation")
+}
+
+// Durable command identity next to the receipt: one row per committed command
+// event, bound to the exact request event tuple and to its own audit/outbox rows.
+// The audit_id/outbox_id uniques make a second receipt for the same evidence
+// impossible; the composite FK pins (event, request, version, correlation, command).
+model RequestCommandReceipt {
+  eventId             String   @id @map("event_id") @db.Uuid
+  requestId           String   @map("request_id") @db.Uuid
+  version             Int
+  correlationId       String   @map("correlation_id") @db.Uuid
+  command             String   @db.VarChar(64)
+  keyId               String   @map("key_id") @db.VarChar(64)
+  fingerprint         Bytes
+  resultingStatus     String   @map("resulting_status") @db.VarChar(32)
+  auditId             String   @unique(map: "request_command_receipts_audit_id_key") @map("audit_id") @db.Uuid
+  outboxId            String   @unique(map: "request_command_receipts_outbox_id_key") @map("outbox_id") @db.Uuid
+  event               RequestEvent @relation(fields: [eventId, requestId, version, correlationId, command], references: [id, requestId, resultingVersion, correlationId, command], onDelete: Restrict, onUpdate: NoAction)
+  audit               AuditLog @relation(fields: [auditId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  outbox              OutboxEvent @relation(fields: [outboxId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  sessionSubmits      RequestSessionSubmit[]
+  phonePermissions    PhonePermissionEvent[]
+  coverageAssessments RequestCoverageAssessment[]
+
+  @@unique([eventId, requestId])
+  @@map("request_command_receipts")
+  @@schema("foundation")
+}
+
+// F-origin submit edge: exactly one immutable row per consumed F anchor and per
+// request. It binds the anchor tuple, the exact consent basis, the city/version
+// pair and the submit event, so an F submit cannot be re-pointed at another
+// request, city, customer or consent after the fact.
+model RequestSessionSubmit {
+  sessionId           String   @id @map("session_id") @db.Uuid
+  requestId           String   @unique(map: "request_session_submits_request_id_key") @map("request_id") @db.Uuid
+  customerId          String   @map("customer_id") @db.Uuid
+  intakeCityId        String   @map("intake_city_id") @db.Uuid
+  intakeCityVersionId String   @map("intake_city_version_id") @db.Uuid
+  consentId           String   @map("consent_id") @db.Uuid
+  documentId          String   @map("document_id") @db.Uuid
+  documentVersionId   String   @map("document_version_id") @db.Uuid
+  purpose             String   @default("REQUEST_PROCESSING") @db.VarChar(32)
+  action              String   @default("GIVEN") @db.VarChar(16)
+  eventId             String   @unique(map: "request_session_submits_event_id_key") @map("event_id") @db.Uuid
+  submitCommand       String   @map("submit_command") @db.VarChar(64)
+  cityPairRequest     Request  @relation("RequestSessionSubmitCityPair", fields: [requestId, intakeCityId, intakeCityVersionId], references: [id, cityId, intakeCityVersionId], onDelete: Restrict, onUpdate: NoAction)
+  customerPairRequest Request  @relation("RequestSessionSubmitCustomer", fields: [requestId, customerId], references: [id, customerId], onDelete: Restrict, onUpdate: NoAction)
+  anchorPair          RequestSession @relation("RequestSessionSubmitAnchor", fields: [sessionId, intakeCityId, intakeCityVersionId], references: [id, intakeCityId, intakeCityVersionId], onDelete: Restrict, onUpdate: NoAction)
+  consent             ConsentRecord @relation(fields: [consentId, sessionId, documentId, documentVersionId, purpose, action], references: [id, sessionId, documentId, documentVersionId, purpose, action], onDelete: Restrict, onUpdate: NoAction)
+  event               RequestEvent @relation("RequestEventSessionSubmits", fields: [eventId, requestId, submitCommand, sessionId], references: [id, requestId, command, actorSessionId], onDelete: Restrict, onUpdate: NoAction)
+  receipt             RequestCommandReceipt @relation(fields: [eventId, requestId], references: [eventId, requestId], onDelete: Restrict, onUpdate: NoAction)
+  files               RequestFile[]
+
+  @@unique([requestId, sessionId])
+  @@map("request_session_submits")
+  @@schema("foundation")
+}
+
+// Append-only PHONE permission history (§4.4). GIVEN carries no supersedes id;
+// REVOKED must name the exact GIVEN row of the same request/contact/purpose, so
+// one GIVEN has at most one REVOKED. `request_one_phone_given_key` is a PARTIAL
+// unique index (WHERE action='GIVEN'): one live GIVEN per contact revision.
+model PhonePermissionEvent {
+  id                String   @id @db.Uuid
+  requestId         String   @map("request_id") @db.Uuid
+  contactRevisionId String   @map("contact_revision_id") @db.Uuid
+  purpose           String   @default("REQUEST_SERVICE_CALL") @db.VarChar(32)
+  action            String   @db.VarChar(16)
+  supersedesGivenId String?  @unique(map: "phone_permission_events_supersedes_given_id_key") @map("supersedes_given_id") @db.Uuid
+  givenAction       String   @default("GIVEN") @map("given_action") @db.VarChar(16)
+  eventId           String   @unique(map: "phone_permission_events_event_id_key") @map("event_id") @db.Uuid
+  staffEvidenceId   String?  @map("staff_evidence_id") @db.Uuid
+  occurredAt        DateTime @default(dbgenerated("clock_timestamp()")) @map("occurred_at") @db.Timestamptz(6)
+  contactRevision   RequestContactRevision @relation(fields: [requestId, contactRevisionId], references: [requestId, id], onDelete: Restrict, onUpdate: NoAction)
+  supersedes        PhonePermissionEvent? @relation("PhonePermissionSupersedes", fields: [supersedesGivenId, requestId, contactRevisionId, purpose, givenAction], references: [id, requestId, contactRevisionId, purpose, action], onDelete: Restrict, onUpdate: NoAction)
+  supersededBy      PhonePermissionEvent[] @relation("PhonePermissionSupersedes")
+  receipt           RequestCommandReceipt @relation(fields: [eventId, requestId], references: [eventId, requestId], onDelete: Restrict, onUpdate: NoAction)
+  staffEvidence     RequestStaffEvidence? @relation(fields: [staffEvidenceId, requestId], references: [id, requestId], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([id, requestId, contactRevisionId, purpose, action])
+  @@map("phone_permission_events")
+  @@schema("foundation")
+}
+
+// P05 attachment interlock (§5.2): one READY publication per request, exactly
+// once. The (intent_id, open_state) FK to file_privacy_controls(intent_id,
+// delete_state) with open_state pinned to 'OPEN' is the DB backstop that makes an
+// attachment impossible while the intent is not OPEN — including a concurrent
+// OPEN -> PENDING_LEDGER transition by the old writer.
+model RequestFile {
+  requestId      String @map("request_id") @db.Uuid
+  ownerSessionId String @map("owner_session_id") @db.Uuid
+  intentId       String @unique(map: "request_files_intent_id_key") @map("intent_id") @db.Uuid
+  fileId         String @unique(map: "request_files_file_id_key") @map("file_id") @db.Uuid
+  openState      String @default("OPEN") @map("open_state") @db.VarChar(24)
+  submit         RequestSessionSubmit @relation(fields: [requestId, ownerSessionId], references: [requestId, sessionId], onDelete: Restrict, onUpdate: NoAction)
+  intent         FileUploadIntent @relation(fields: [intentId, ownerSessionId], references: [id, ownerRequestSessionId], onDelete: Restrict, onUpdate: NoAction)
+  publication    FilePublication @relation(fields: [intentId, fileId], references: [intentId, id], onDelete: Restrict, onUpdate: NoAction)
+  privacyControl FilePrivacyControl @relation(fields: [intentId, openState], references: [intentId, deleteState], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([requestId, fileId])
+  @@map("request_files")
+  @@schema("foundation")
+}
+
+// Exact reviewed brand (and brand version) snapshot of one appliance revision.
+// The entry/version FKs are kind-scoped so a brand cannot be pinned to another
+// catalog kind.
+model RequestApplianceBrand {
+  applianceRevisionId String @id @map("appliance_revision_id") @db.Uuid
+  requestId           String @map("request_id") @db.Uuid
+  brandId             String @map("brand_id") @db.Uuid
+  brandKind           String @default("BRAND") @map("brand_kind") @db.VarChar(16)
+  brandVersionId      String @map("brand_version_id") @db.Uuid
+  applianceRevision   RequestApplianceRevision @relation(fields: [requestId, applianceRevisionId], references: [requestId, id], onDelete: Restrict, onUpdate: NoAction)
+  brandEntry          CatalogDirectoryEntry @relation("RequestApplianceBrandEntry", fields: [brandId, brandKind], references: [id, kind], onDelete: Restrict, onUpdate: NoAction)
+  brandVersion        CatalogDirectoryVersion @relation("RequestApplianceBrandVersion", fields: [brandId, brandVersionId], references: [entryId, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@map("request_appliance_brands")
+  @@schema("foundation")
+}
+
+// The admitted no-call channel choice of a request: exactly one per request, with
+// the catalog/option/readiness basis it was verified against.
+model RequestChannelChoice {
+  requestId        String   @id @map("request_id") @db.Uuid
+  provider         String   @db.VarChar(8)
+  catalogVersionId String   @map("catalog_version_id") @db.Uuid
+  optionVersionId  String   @map("option_version_id") @db.Uuid
+  readinessBasisId String   @map("readiness_basis_id") @db.Uuid
+  checkedAt        DateTime @default(dbgenerated("clock_timestamp()")) @map("checked_at") @db.Timestamptz(6)
+  request          Request  @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@map("request_channel_choices")
+  @@schema("foundation")
+}
+
+// Bounded append-only audit of one address-coverage review attempt. It is
+// committed on a separate guarded connection BEFORE the plaintext comparison, so
+// it deliberately has NO foreign key to the request or the address revision.
+model RequestAddressReviewAttempt {
+  evidenceId        String   @id @map("evidence_id") @db.Uuid
+  staffId           String   @map("staff_id") @db.Uuid
+  requestId         String   @map("request_id") @db.Uuid
+  addressRevisionId String   @map("address_revision_id") @db.Uuid
+  purpose           String   @db.VarChar(24)
+  correlationId     String   @unique(map: "request_address_review_attempts_correlation_id_key") @map("correlation_id") @db.Uuid
+  occurredAt        DateTime @default(dbgenerated("clock_timestamp()")) @map("occurred_at") @db.Timestamptz(6)
+  assessments       RequestCoverageAssessment[]
+
+  @@unique([correlationId, requestId, addressRevisionId, staffId], map: "request_address_review_attemp_correlation_id_request_id_add_key")
+  @@map("request_address_review_attempts")
+  @@schema("foundation")
+}
+
+// Immutable coverage assessment (§5.1): the exact address revision, the city and
+// city version, the selected same-city area version, the digest of the whole
+// normalized basis and the outcome/reason pair. The DB CHECKs in migration 024
+// enforce area_id <-> area_version_id and the outcome/reason combinations; the
+// attempt_correlation_id FK proves a committed review attempt exists first.
+model RequestCoverageAssessment {
+  id                   String   @id @db.Uuid
+  requestId            String   @map("request_id") @db.Uuid
+  addressRevisionId    String   @map("address_revision_id") @db.Uuid
+  cityId               String   @map("city_id") @db.Uuid
+  cityVersionId        String   @map("city_version_id") @db.Uuid
+  areaId               String?  @map("area_id") @db.Uuid
+  areaVersionId        String?  @map("area_version_id") @db.Uuid
+  basisDigest          String   @map("basis_digest") @db.VarChar(64)
+  outcome              String   @db.VarChar(16)
+  reason               String?  @db.VarChar(24)
+  staffId              String   @map("staff_id") @db.Uuid
+  attemptCorrelationId String   @unique(map: "request_coverage_assessments_attempt_correlation_id_key") @map("attempt_correlation_id") @db.Uuid
+  eventId              String   @unique(map: "request_coverage_assessments_event_id_key") @map("event_id") @db.Uuid
+  createdAt            DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  addressRevision      RequestAddressRevision @relation(fields: [requestId, addressRevisionId], references: [requestId, id], onDelete: Restrict, onUpdate: NoAction)
+  cityVersion          ServiceCityVersion @relation("RequestCoverageAssessmentCityVersion", fields: [cityId, cityVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: NoAction)
+  areaVersion          ServiceAreaVersion? @relation("RequestCoverageAssessmentAreaVersion", fields: [areaId, cityId, areaVersionId], references: [areaId, cityId, id], onDelete: Restrict, onUpdate: NoAction)
+  cityPairRequest      Request  @relation("RequestCoverageAssessmentCity", fields: [requestId, cityId], references: [id, cityId], onDelete: Restrict, onUpdate: NoAction)
+  attempt              RequestAddressReviewAttempt @relation(fields: [attemptCorrelationId, requestId, addressRevisionId, staffId], references: [correlationId, requestId, addressRevisionId, staffId], onDelete: Restrict, onUpdate: NoAction)
+  staff                Staff    @relation(fields: [staffId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  receipt              RequestCommandReceipt @relation(fields: [eventId, requestId], references: [eventId, requestId], onDelete: Restrict, onUpdate: NoAction)
+  currentFor           Request[] @relation("RequestCurrentAssessment")
+
+  @@unique([requestId, addressRevisionId, id])
+  @@map("request_coverage_assessments")
+  @@schema("foundation")
+}
+
+// Manual intake provenance: the exact reviewed source entry/version and the
+// optional callback-interval reference, both kind-scoped to reference entries.
+model RequestIntakeProvenance {
+  requestId         String  @id @map("request_id") @db.Uuid
+  sourceEntryId     String  @map("source_entry_id") @db.Uuid
+  sourceVersionId   String  @map("source_version_id") @db.Uuid
+  sourceType        String  @default("REQUEST_SOURCE") @map("source_type") @db.VarChar(32)
+  callbackEntryId   String? @map("callback_entry_id") @db.Uuid
+  callbackVersionId String? @map("callback_version_id") @db.Uuid
+  callbackType      String  @default("CALLBACK_INTERVAL") @map("callback_type") @db.VarChar(32)
+  request           Request @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  source            ReferenceEntryVersion @relation("IntakeProvenanceSource", fields: [sourceEntryId, sourceType, sourceVersionId], references: [entryId, type, id], onDelete: Restrict, onUpdate: NoAction)
+  callback          ReferenceEntryVersion? @relation("IntakeProvenanceCallback", fields: [callbackEntryId, callbackType, callbackVersionId], references: [entryId, type, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@map("request_intake_provenance")
+  @@schema("foundation")
+}

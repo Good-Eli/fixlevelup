@@ -7,13 +7,12 @@ import { pathToFileURL } from 'node:url';
 
 // Gitleaks' default rules are pinned by the checksummed 8.30.1 binary. Never use
 // a repository baseline, custom allowlist or ambient GITLEAKS_* override.
-// Two owner-approved false positives are declared in .gitleaksignore: both lines
-// are migration-name lists, not credentials. Each approval is bound to one
-// immutable commit/path/line/rule and to the SHA-256 of that exact blob, so any
-// edited, relocated, duplicated or differently-committed content stays an
-// unexpected finding. The first applies to the tracked tree and history; the
-// second is history only, so a working-tree copy is never concealed even when
-// its bytes happen to have the approved hash.
+// Two owner-approved false positives and two historical test-fixture false positives
+// are declared in .gitleaksignore. Both link-ID exceptions are history-only and bind
+// one immutable commit/path/line/rule to the SHA-256 of that exact blob. They cannot
+// suppress a current-tree finding or a changed, relocated, copied, or differently
+// committed value. The first exception applies to the tracked tree and history;
+// every other exception is history-only.
 export const APPROVED_EXCEPTION = Object.freeze({
   fingerprint: '5ff927854947a07605677ffe74a0fc5bac607640:info/Полный diff P02-06.patch:generic-api-key:203',
   commit: '5ff927854947a07605677ffe74a0fc5bac607640',
@@ -32,7 +31,27 @@ export const HISTORY_EXCEPTION = Object.freeze({
   blobSha256: 'e590d0786b6ad455cdc2a3475a05ecfe9361769ca24facd096b6774cb5d123fa',
   scopes: Object.freeze(['history']),
 });
-export const APPROVED_EXCEPTIONS = Object.freeze([APPROVED_EXCEPTION, HISTORY_EXCEPTION]);
+export const LINK_UUID_HISTORY_EXCEPTION = Object.freeze({
+  fingerprint: 'd087ebc1bdd9cc75bd38d777187500b4e2aa7a53:apps/api/tests/p07-channel-link-unit.test.ts:generic-api-key:72',
+  commit: 'd087ebc1bdd9cc75bd38d777187500b4e2aa7a53',
+  path: 'apps/api/tests/p07-channel-link-unit.test.ts',
+  line: 72,
+  rule: 'generic-api-key',
+  blobSha256: '23f865f5467ec9b79aeb6feef75f1e79b149a21733c7f46b3c2c7c7befd6c38a',
+  scopes: Object.freeze(['history']),
+});
+export const LINK_UUID_ROTATION_HISTORY_EXCEPTION = Object.freeze({
+  fingerprint: '30116ad2c98948b78eb4bf86d6ae5bc7e2497046:apps/api/tests/p07-channel-link-unit.test.ts:generic-api-key:72',
+  commit: '30116ad2c98948b78eb4bf86d6ae5bc7e2497046',
+  path: 'apps/api/tests/p07-channel-link-unit.test.ts',
+  line: 72,
+  rule: 'generic-api-key',
+  blobSha256: 'ed80978b3ab5f2a39e164314c624a17ec0f3ac111f9c6a2b4d08377ee5fa0e99',
+  scopes: Object.freeze(['history']),
+});
+export const APPROVED_EXCEPTIONS = Object.freeze([
+  APPROVED_EXCEPTION, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION, LINK_UUID_ROTATION_HISTORY_EXCEPTION,
+]);
 const DECLARATION = APPROVED_EXCEPTIONS.map(exception => exception.fingerprint).join('\n');
 const RULE = /^[a-z0-9-]{1,100}$/;
 const IGNORE_NAME = '.gitleaksignore';
@@ -90,6 +109,7 @@ export function classifyScan(findings, { scope, root = null, exceptions = APPROV
   }
   if (scope === 'repository' && typeof root !== 'string') { throw new Error('Invalid scanner root'); }
   const unexpected = [];
+  const unexpectedLocations = [];
   const approved = new Set();
   for (const finding of findings) {
     assertFinding(finding, scope);
@@ -98,10 +118,21 @@ export function classifyScan(findings, { scope, root = null, exceptions = APPROV
       && item.line === finding.StartLine && item.rule === finding.RuleID
       && (scope !== 'history' || item.commit === finding.Commit));
     const evidenced = exception !== undefined && (perException ? contentMatches[exception.fingerprint] === true : contentMatches);
-    if (exception !== undefined && evidenced && !approved.has(exception.fingerprint)) { approved.add(exception.fingerprint); } else { unexpected.push(finding); }
+    if (exception !== undefined && evidenced && !approved.has(exception.fingerprint)) {
+      approved.add(exception.fingerprint);
+    } else {
+      unexpected.push(finding);
+      unexpectedLocations.push({
+        file: path ?? '<outside-repository>',
+        line: finding.StartLine,
+        rule: finding.RuleID,
+        ...(scope === 'history' ? { commit: finding.Commit } : {}),
+      });
+    }
   }
   const summary = summarizeFindings(unexpected);
-  return { findings: summary.findings, rules: summary.rules, approved: approved.size, raw: findings.length };
+  return { findings: summary.findings, rules: summary.rules, approved: approved.size, raw: findings.length,
+    locations: unexpectedLocations };
 }
 // Only the single validated root declaration may exist. A nested declaration
 // (any case) could hide findings in the directory scan, so it is rejected.

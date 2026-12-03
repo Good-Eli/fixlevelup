@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { probeP07Catalog } from '../../infrastructure/database/p07-profile-catalog.js';
 import { ledgerGraphSha256 } from '../file-ledger/index.js';
 import type { LedgerGraph, LedgerItem, LedgerScope } from '../file-ledger/index.js';
 import { probeAttachmentInterlock } from '../file-lifecycle/authorization.js';
@@ -87,13 +88,18 @@ export function requireRetentionInterlock(mode: AttachmentInterlock): 'S3' | 'PR
 }
 
 const ATTACHMENT_EXCLUSION = `NOT EXISTS (SELECT 1 FROM foundation.request_files rf WHERE rf.intent_id=i.id)`;
+const PRELIMINARY_DUE = `EXISTS (SELECT 1 FROM foundation.intake_preliminary_file_cleanup c WHERE c.intent_id=i.id)`;
+
+function retentionDue(preliminaryCleanup: boolean): string {
+  return preliminaryCleanup ? `(${PRELIMINARY_DUE} OR (${DUE}))` : DUE;
+}
 
 /**
  * Candidate selection. On the exact S3 profile an attached intent is excluded
  * before the `LIMIT`, so it cannot consume a batch slot; on the exact pre-S3
  * profile the reviewed relation does not exist and the legacy query is unchanged.
  */
-export function retentionCandidateSql(mode: AttachmentInterlock): string {
+export function retentionCandidateSql(mode: AttachmentInterlock, preliminaryCleanup = false): string {
   const interlock = requireRetentionInterlock(mode);
   return `WITH now AS MATERIALIZED (SELECT clock_timestamp() AS t)
       SELECT i.id FROM ${T.intents} i CROSS JOIN now LEFT JOIN ${T.controls} c ON c.intent_id=i.id
@@ -102,7 +108,7 @@ export function retentionCandidateSql(mode: AttachmentInterlock): string {
         AND (SELECT count(*) FROM (SELECT 1 FROM ${T.raw} a WHERE a.intent_id=i.id
           UNION ALL SELECT 1 FROM ${T.sanitized} a WHERE a.intent_id=i.id LIMIT ($5::integer + 1)) bounded) <= $5::integer
         ${interlock === 'S3' ? `AND ${ATTACHMENT_EXCLUSION}` : ''}
-        AND ${DUE} ORDER BY i.id LIMIT $6`;
+        AND ${retentionDue(preliminaryCleanup)} ORDER BY i.id LIMIT $6`;
 }
 
 /**
@@ -118,7 +124,7 @@ export function retentionAttachmentGuardSql(mode: AttachmentInterlock): string |
 }
 
 async function decide(ctx: DatabaseContext, scope: LedgerScope, intentId: string, signal: AbortSignal,
-  mode: AttachmentInterlock,
+  mode: AttachmentInterlock, preliminaryCleanup: boolean,
 ): Promise<boolean> {
   return await privacyTx(ctx.pool, async (client) => {
     const row = await lockDecision(client, ctx, intentId, 'ACTIVE', true);
@@ -131,7 +137,7 @@ async function decide(ctx: DatabaseContext, scope: LedgerScope, intentId: string
     const items = await lockAttempts(client, intentId, ctx.policy.maxItemsPerIntent);
     if (items === undefined || items.length === 0) { return false; }
     const { rows: [due] } = await client.query<{ due: boolean }>(`WITH now AS MATERIALIZED (SELECT clock_timestamp() AS t)
-      SELECT ${DUE} AS due FROM ${T.intents} i CROSS JOIN now WHERE i.id=$5`, [...ages(ctx), intentId]);
+      SELECT ${retentionDue(preliminaryCleanup)} AS due FROM ${T.intents} i CROSS JOIN now WHERE i.id=$5`, [...ages(ctx), intentId]);
     if (due?.due !== true) { return false; }
     await requireFreshPolicy(client, ctx);
     checkSignal(signal);
@@ -166,15 +172,19 @@ export async function planRetention(input: RetentionContext, abort: AbortSignal)
     await lockPrivacyRuntime(client, ctx, 'ACTIVE');
     // Explicit interlock probe: catalog facts only, never a caught SQL error.
     const mode = await probeAttachmentInterlock(client);
-    const { rows } = await client.query<{ id: string }>(retentionCandidateSql(mode),
+    const preliminaryCleanup = mode === 'S3' && (await client.query<{ present: boolean }>(
+      "SELECT to_regclass('foundation.intake_preliminary_file_cleanup') IS NOT NULL AS present",
+    )).rows[0]?.present === true;
+    if (preliminaryCleanup && !await probeP07Catalog(client)) { return refusePrivacy('NOT_CONFIGURED'); }
+    const { rows } = await client.query<{ id: string }>(retentionCandidateSql(mode, preliminaryCleanup),
       [...ages(ctx), ctx.policy.maxItemsPerIntent, ctx.policy.maxBatch]);
     await requireFreshPolicy(client, ctx);
-    return { mode, rows };
+    return { mode, preliminaryCleanup, rows };
   });
   let advanced = 0;
   for (const { id } of planned.rows) {
     checkSignal(signal);
-    if (await decide(ctx, scope, id, signal, planned.mode)) { advanced++; }
+    if (await decide(ctx, scope, id, signal, planned.mode, planned.preliminaryCleanup)) { advanced++; }
   }
   return { examined: planned.rows.length, advanced, deferred: planned.rows.length - advanced };
 }

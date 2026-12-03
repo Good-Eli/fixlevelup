@@ -77,10 +77,90 @@ export const REQUEST_PHONE_HISTORY_COMPLETE = `((e.actor_type<>'F' OR e.command 
       WHEN e.command='WithdrawPhonePermission' THEN 'REVOKED'
       ELSE 'NONE' END AS action) expected))`;
 
-/** Joined effect readiness on a known S3 client. The caller gates the physical
+export const REQUEST_CHANNEL_NO_PHONE = `NOT EXISTS (
+  SELECT FROM foundation.phone_permission_events p WHERE p.event_id=e.id)`;
+
+/**
+ * Durable channel evidence. Legal revocation or a closed binding leaves the original
+ * effect intact.
+ *
+ * TWO C commands are durable evidence of a channel chain and they are different facts:
+ *
+ *   * `CreateRepair` — the customer CREATED the request in `NEW`, at version 1, with no
+ *     phone effect and no channel choice;
+ *   * `BindPhoneRequestEndpoint` (P07-03b, D73) — the customer bound an endpoint to a
+ *     request a manager created by phone. It is a `same → same` command: the status does
+ *     NOT change and the version is NOT 1, so the creation predicate above can never
+ *     describe it. Its own shape is proved by the origin it wrote, the proof it spent
+ *     and the consumed invitation of that very event.
+ *
+ * The Bind branch is deliberately not "an origin that names this event exists". A
+ * readiness or receipt read that accepted that would call a request complete while the
+ * chain has no invitation, no confirmation and no tie between the proof and the
+ * connection — and the history read trusts exactly those columns to decide access. So
+ * the branch walks the ONE chain the origin names: the CONSUMED invitation spent by the
+ * event on the origin's proof and endpoint, the CLIENT_CONFIRMED attestation of that
+ * invitation on the contact revision the event produced, and the proof belonging to the
+ * same connection and endpoint. The revision is resolved AS OF the event's version, not
+ * from the request's current contact: a later contact change closes visibility without
+ * rewriting this history.
+ */
+const CHANNEL_CREATE_HISTORY_COMPLETE = `((e.command='CreateRepair' AND r.resulting_status='NEW'
+    AND e.resulting_version=1 AND ${REQUEST_CHANNEL_NO_PHONE}
+    AND NOT EXISTS (SELECT FROM foundation.request_channel_choices ch WHERE ch.request_id=e.request_id)
+    AND EXISTS (
+      SELECT FROM foundation.request_channel_origins origin
+      JOIN foundation.channel_proofs proof ON proof.id=origin.proof_id AND proof.state='CONSUMED'
+        AND proof.consumed_by_request_id=origin.request_id AND proof.endpoint_id=origin.endpoint_id
+        AND proof.connection_id=origin.connection_id
+      JOIN foundation.consent_records consent ON consent.id=origin.consent_id AND consent.source='CHANNEL'
+        AND consent.action='GIVEN' AND consent.purpose='REQUEST_PROCESSING'
+        AND consent.channel_endpoint_id=origin.endpoint_id
+      JOIN foundation.endpoint_bindings binding ON binding.id=origin.binding_id
+        AND binding.endpoint_id=origin.endpoint_id AND binding.identity_id=origin.identity_id
+      JOIN foundation.request_call_policies policy ON policy.request_id=origin.request_id AND policy.event_id=e.id
+      WHERE origin.request_id=e.request_id AND origin.endpoint_id=e.actor_channel_endpoint_id))
+  OR (e.command='BindPhoneRequestEndpoint' AND ${REQUEST_CHANNEL_NO_PHONE}
+    AND EXISTS (
+      SELECT FROM foundation.request_channel_origins origin
+      JOIN foundation.request_phone_link_challenges invitation
+        ON invitation.request_id=origin.request_id
+        AND invitation.state='CONSUMED'
+        AND invitation.consumed_event_id=origin.created_event_id
+        AND invitation.consumed_proof_id=origin.proof_id
+        AND invitation.consumed_endpoint_id=origin.endpoint_id
+      JOIN foundation.request_contact_attestations attestation
+        ON attestation.request_id=origin.request_id
+        AND attestation.invitation_id=invitation.id
+        AND attestation.event_id=origin.created_event_id
+        AND attestation.proof_id=origin.proof_id
+        AND attestation.contact_revision_id=invitation.contact_revision_id
+        AND attestation.state='CLIENT_CONFIRMED' AND attestation.source='CHANNEL'
+      JOIN foundation.channel_proofs proof ON proof.id=origin.proof_id AND proof.state='CONSUMED'
+        AND proof.consumed_by_request_id=origin.request_id AND proof.endpoint_id=origin.endpoint_id
+        AND proof.connection_id=origin.connection_id
+      JOIN foundation.consent_records consent ON consent.id=origin.consent_id AND consent.source='CHANNEL'
+        AND consent.action='GIVEN' AND consent.purpose='REQUEST_PROCESSING'
+        AND consent.channel_endpoint_id=origin.endpoint_id
+      JOIN foundation.endpoint_bindings binding ON binding.id=origin.binding_id
+        AND binding.endpoint_id=origin.endpoint_id AND binding.identity_id=origin.identity_id
+      WHERE origin.request_id=e.request_id AND origin.endpoint_id=e.actor_channel_endpoint_id
+        AND origin.created_event_id=e.id
+        AND attestation.contact_revision_id=(SELECT c.id FROM foundation.request_contact_revisions c
+          WHERE c.request_id=e.request_id AND c.revision<=e.resulting_version
+          ORDER BY c.revision DESC LIMIT 1))))`;
+
+/** Requires aliases e/r. Use the channel branch only on an admitted P07 schema. */
+export function requestEffectHistorySql(hasChannelRequests: boolean): string {
+  return hasChannelRequests
+    ? `CASE WHEN e.actor_type='C' THEN ${CHANNEL_CREATE_HISTORY_COMPLETE} ELSE ${REQUEST_PHONE_HISTORY_COMPLETE} END`
+    : REQUEST_PHONE_HISTORY_COMPLETE;
+}
+
+/** Joined effect readiness on a known S3 or P07 client. The caller gates the physical
  * profile separately; the same predicate is usable inside a transaction before
  * its constraints have run, without relaxing checks or committing bad data. */
-export async function requestEffectsHistoryComplete(client: Pick<PoolClient,'query'>): Promise<boolean> {
+export async function requestEffectsHistoryComplete(client: Pick<PoolClient,'query'>, hasChannelRequests = false): Promise<boolean> {
   const { rows: [state] } = await client.query<{ complete: boolean }>(`SELECT
     NOT EXISTS (SELECT FROM foundation.requests q WHERE NOT EXISTS (
       SELECT FROM foundation.request_command_receipts r WHERE r.request_id=q.id AND r.version=q.row_version))
@@ -95,7 +175,7 @@ export async function requestEffectsHistoryComplete(client: Pick<PoolClient,'que
           WHEN 'ReadyForDispatch' THEN 'REQUEST_READY_FOR_ASSIGNMENT' ELSE 'REQUEST_EFFECT_RECORDED' END
         AND o.payload->>'requestId'=e.request_id::text
         AND o.payload->>'version'=e.resulting_version::text,false)
-        OR NOT ${REQUEST_PHONE_HISTORY_COMPLETE}
+        OR NOT coalesce((${requestEffectHistorySql(hasChannelRequests)}),false)
         OR (e.command IN ('CreateCallback','CreateRepair') AND ((e.actor_type='F' AND NOT EXISTS (
           SELECT FROM foundation.request_session_submits s WHERE s.event_id=e.id AND s.request_id=e.request_id
             AND s.session_id=e.actor_session_id AND s.submit_command=e.command)) OR (e.actor_type='STAFF' AND NOT EXISTS (

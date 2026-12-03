@@ -15,6 +15,7 @@ import {
   addRequestComment, readRegistry, readRegistryOptions, readRequestCard, readRequestComments,
   readRequestContactDetails, readRequestEvents, searchRegistry,
 } from '../app/crm/requests/client';
+import { requestEventActorLabel } from '../app/crm/requests/format';
 import { DashboardError, readDashboard, readSnapshot } from '../app/crm/dashboard/client';
 import { readyMetrics, snapshotHref, unavailableMetrics, type ReadyMetric } from '../app/crm/dashboard/metrics';
 
@@ -218,6 +219,13 @@ describe('P06 request card decoder', () => {
     });
   });
 
+  it('decodes the optional P07 channel projection for channel and historical requests', async () => {
+    mock(cardReply({ ...fullCard({ contactMode: 'CHANNEL', provider: 'VK' }), channel: { provider: 'VK' } }),
+      cardReply({ ...fullCard({ provider: null }), channel: null }));
+    expect(await readFullCard()).toMatchObject({ provider: 'VK', channel: { provider: 'VK' } });
+    expect(await readFullCard()).toMatchObject({ provider: null, channel: null });
+  });
+
   it('gates startReview and addComment proofs on headers and section state', async () => {
     mock(
       cardReply(fullCard({ canStartReview: false }), { 'x-command-etag': ETAG, 'x-command-csrf': CSRF, 'x-comment-csrf': COMMENT_CSRF }),
@@ -251,6 +259,8 @@ describe('P06 request card decoder', () => {
       fullCard({ createdAt: '2026-11-27T10:00:00Z' }),
       fullCard({ contactMode: 'EMAIL' }),
       fullCard({ provider: 'WA' }),
+      { ...fullCard(), channel: { provider: 'WA' } },
+      { ...fullCard(), channel: { provider: 'TG', endpointId: OTHER_ID } },
       fullCard({ unavailable: { ...sections(), appointments: 'pending' } }),
       fullCard({ unavailable: { ...sections(), messages: 'available' } }),
       fullCard({ facts: { source: null, category: null, district: null, urgency: 'SOON', coverage: 'IN_ZONE' } }),
@@ -357,10 +367,25 @@ describe('P06 request events decoder', () => {
     })));
   });
 
+  it.each([['TG', 'Клиент (Telegram)'], ['VK', 'Клиент (ВКонтакте)'], ['MAX', 'Клиент (MAX)']])(
+    'decodes the public provider and identifies a %s channel actor', async (actorChannel, actorLabel) => {
+      mock(reply({ items: [{ ...event('CreateRepair', 1), actorKind: 'C', actorChannel }] }));
+      const [created] = await readRequestEvents(REQUEST_ID, signal());
+      expect(created).toEqual({ version: 1, label: 'Создана заявка на ремонт', actorKind: 'C', actorChannel, createdAt: CREATED_AT });
+      if (!created) { throw new Error('Missing channel event'); }
+      expect(requestEventActorLabel(created)).toBe(actorLabel);
+    },
+  );
+
   it('rejects unknown commands, bad actor kinds and more than 100 events', async () => {
     const payloads = [
       { items: [event('Unknown', 1)] },
       { items: [{ ...event('CreateRepair', 1), actorKind: 'SYSTEM' }] },
+      { items: [{ ...event('CreateRepair', 1), actorKind: 'C' }] },
+      { items: [{ ...event('CreateRepair', 1), actorKind: 'C', actorChannel: 'UNKNOWN' }] },
+      { items: [{ ...event('StartReview', 2), actorKind: 'C', actorChannel: 'TG' }] },
+      { items: [{ ...event('CreateRepair', 1), actorKind: 'C', actorChannel: 'TG', endpointId: OTHER_ID }] },
+      { items: [{ ...event('CreateRepair', 1), actorChannel: 'TG' }] },
       { items: Array.from({ length: 101 }, (_, index) => event('CreateRepair', index + 1)) },
     ];
     mock(...payloads.map(payload => reply(payload)));

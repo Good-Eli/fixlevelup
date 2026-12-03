@@ -90,14 +90,52 @@ export const P05_SCOPE_CONTRACT = {
   'requests.contact.manage': ['CITY', 'GLOBAL'],
   'requests.ready': ['CITY', 'GLOBAL'],
   'requests.cancel': ['CITY', 'GLOBAL'],
+  /**
+   * P07-03b · the city queue of preliminary intakes (D71/D72).
+   *
+   * CITY is the ONLY scope: the queue of a city belongs to the managers assigned to
+   * that city, and a GLOBAL queue would be a different product decision. The code is
+   * also DERIVED-ONLY — see `DERIVED_ONLY_CAPABILITIES` below — so this entry
+   * describes the scope the derived grant takes, not a row that may be stored.
+   */
+  'requests.preliminary.read': ['CITY'],
 } as const satisfies Record<string, readonly GrantScope[]>;
 export type P05Capability = keyof typeof P05_SCOPE_CONTRACT;
 export type P05Scope = 'CITY' | 'GLOBAL';
 export interface P05Grant { readonly code: P05Capability; readonly scope: P05Scope }
 export const P05_CAPABILITIES = Object.freeze(Object.keys(P05_SCOPE_CONTRACT) as P05Capability[]);
+/**
+ * The seven codes that existed before P07-03b.
+ *
+ * They are kept as a separate, closed list because several accepted fixtures and
+ * regressions seed and assert "exactly the seven": folding the new code into them
+ * would silently widen what those tests prove.
+ */
+export const HISTORICAL_P05_CAPABILITIES: readonly P05Capability[] = Object.freeze([
+  'requests.read', 'requests.create', 'requests.review', 'requests.coverage.assess',
+  'requests.contact.manage', 'requests.ready', 'requests.cancel',
+]);
+/**
+ * Codes that may never be STORED in `role_permissions`.
+ *
+ * `requests.preliminary.read` is granted automatically to every manager inside the
+ * cities they are assigned to, so there is no delegation to perform and no row to
+ * write. The derived grant is computed from the LIVE role and the CURRENT city
+ * assignment, which means a revocation takes effect without touching any grant row.
+ * Migration 035 enforces the same ban in the database (a `BEFORE INSERT OR UPDATE`
+ * trigger on `role_permissions`), so a migrator, a fixture and a role editor all fail
+ * the same way.
+ */
+export const DERIVED_ONLY_CAPABILITIES: readonly P05Capability[] = Object.freeze([
+  'requests.preliminary.read',
+]);
 export const P05_MODULE = 'requests' as const;
 export function isP05Capability(value: unknown): value is P05Capability {
   return typeof value === 'string' && Object.hasOwn(P05_SCOPE_CONTRACT, value);
+}
+/** A derived-only code is authority only as a computation, never as a stored row. */
+export function isDerivedOnlyCapability(value: unknown): value is P05Capability {
+  return typeof value === 'string' && (DERIVED_ONLY_CAPABILITIES as readonly string[]).includes(value);
 }
 export type PermissionCode = Capability | GeoCapability | P03Capability | P04Capability | P05Capability;
 export const PERMISSION_CODES: readonly PermissionCode[] = Object.freeze([

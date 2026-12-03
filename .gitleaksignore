@@ -1,2 +1,4 @@
 5ff927854947a07605677ffe74a0fc5bac607640:info/Полный diff P02-06.patch:generic-api-key:203
 3677960f4ba6cc355ea4338e18cad782932e60b3:apps/api/tests/auth-db-fixture.ts:generic-api-key:11
+d087ebc1bdd9cc75bd38d777187500b4e2aa7a53:apps/api/tests/p07-channel-link-unit.test.ts:generic-api-key:72
+30116ad2c98948b78eb4bf86d6ae5bc7e2497046:apps/api/tests/p07-channel-link-unit.test.ts:generic-api-key:72

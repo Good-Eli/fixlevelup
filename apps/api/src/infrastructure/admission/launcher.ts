@@ -6,6 +6,7 @@ import { witnessVisible } from './witness.js';
 import type { WitnessKey } from './witness.js';
 import { launchBindingOf, matchesLaunchBinding } from './process-admission.js';
 import type { LaunchBinding, LauncherMessage } from './process-admission.js';
+import { verifyP07OperatorProfile } from './physical-profile.js';
 
 const apiRequire = createRequire(new URL('../../../package.json', import.meta.url));
 const { Client } = apiRequire('pg') as typeof import('pg');
@@ -19,13 +20,14 @@ type Db = { readonly host: string; readonly port: number; readonly database: str
   readonly user: string; readonly password: string };
 
 export interface LauncherDeps {
+  /** For P07, this is the operator connection authorized to read migration history. */
   readonly app: Db;
   readonly control: Db;
   readonly witnessKeyOf: (instanceId: string) => WitnessKey;
   readonly ackTimeoutMs: number;
 }
 
-type Refusal = 'BINDING' | 'WITNESS' | 'CAS' | 'COMMIT_UNKNOWN' | 'EXPIRED' | 'NO_ACK' | 'IPC';
+type Refusal = 'BINDING' | 'WITNESS' | 'PROFILE' | 'CAS' | 'COMMIT_UNKNOWN' | 'EXPIRED' | 'NO_ACK' | 'IPC';
 export type LaunchDecision =
   | { readonly approved: true; readonly acked: true; readonly instanceId: string; readonly launchNonce: string }
   | { readonly approved: false; readonly reason: Refusal };
@@ -47,7 +49,8 @@ function pg(db: Db): import('pg').Client {
   return client;
 }
 
-async function checkWitness(deps: LauncherDeps, bound: LaunchBinding, expiry?: Date): Promise<Refusal | undefined> {
+async function checkWitness(deps: LauncherDeps, bound: LaunchBinding, expiry?: Date,
+  checkProfile = false): Promise<Refusal | undefined> {
   if (deps.app.database !== bound.database) { return 'BINDING'; }
   const app = pg(deps.app);
   try {
@@ -55,6 +58,8 @@ async function checkWitness(deps: LauncherDeps, bound: LaunchBinding, expiry?: D
     const { rows } = await app.query<{ oid: number; db: string }>(`SELECT current_database() AS db,
       (SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) AS oid`);
     if (rows[0]?.db !== bound.database || rows[0].oid !== bound.databaseOid) { return 'BINDING'; }
+    if (checkProfile && bound.profile === 'P07'
+      && !await verifyP07OperatorProfile(app, bound).catch(() => false)) { return 'PROFILE'; }
     const live = await witnessVisible(app, deps.witnessKeyOf(bound.instanceId), bound.witnessHolderPid);
     if (!live.visible) { return 'WITNESS'; }
     if (expiry) {
@@ -85,7 +90,7 @@ export async function decideLaunch(deps: LauncherDeps, expected: ExpectedChild, 
     || typeof handshake !== 'object' || handshake === null || !('type' in handshake)
     || handshake.type !== 'p05/launch/handshake' || !matchesLaunchBinding(handshake, bound)) { return reject('BINDING'); }
   if (!transport.live()) { return reject('IPC'); }
-  const before = await checkWitness(deps, bound);
+  const before = await checkWitness(deps, bound, undefined, true);
   if (before) { return reject(before); }
   if (!transport.live()) { return reject('IPC'); }
   const control = pg(deps.control);
@@ -111,7 +116,7 @@ export async function decideLaunch(deps: LauncherDeps, expected: ExpectedChild, 
   if (typeof ack !== 'object' || ack === null || !('type' in ack) || ack.type !== 'p05/launch/active'
     || !matchesLaunchBinding(ack, bound)) { return reject('NO_ACK'); }
   if (!transport.live()) { return reject('IPC'); }
-  const final = await checkWitness(deps, bound, expiry);
+  const final = await checkWitness(deps, bound, expiry, true);
   if (final) { return reject(final); }
   if (!transport.live() || !await bounded(transport.send({ ...bound, type: 'p05/launch/activate' }), timeout, false)
     || !transport.live()) { return reject('IPC'); }
@@ -231,7 +236,7 @@ export function superviseLaunch(deps: LauncherDeps, expected: ExpectedChild, chi
     if (result.approved) { return result; }
     // A definite rejection may be reported to the child before closing. No
     // message or reread can recover an indeterminate or unacked launch.
-    if (result.reason === 'BINDING' || result.reason === 'WITNESS' || result.reason === 'EXPIRED') {
+    if (result.reason === 'BINDING' || result.reason === 'WITNESS' || result.reason === 'PROFILE' || result.reason === 'EXPIRED') {
       const observed = await bounded(send({ ...bound, type: 'p05/launch/reject' }), Math.min(250, deps.ackTimeoutMs), false);
       if (observed) { await bounded(closed.then(() => true), Math.min(250, grace), false); }
     }

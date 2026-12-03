@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import { preS3Absent, probeP05Layer } from '../../infrastructure/database/p05-profile-catalog.js';
+import { probeP07Catalog } from '../../infrastructure/database/p07-profile-catalog.js';
 import { currentPurposeConsent, requireLiveAnchor } from '../../settings/legal/index.js';
 import type { CurrentConsent } from '../../settings/legal/index.js';
 import { FileReservationError, isFileMimeType, mapLegalPortError } from '../reservations/index.js';
@@ -314,7 +315,8 @@ function requireOpenAttachmentControl(control: AttachmentControl): AttachmentCon
  * but returns `delete_state` as well so the attachment can require `OPEN` instead of
  * inferring it from the access epoch alone.
  */
-export async function lockAttachmentFileAuthorization(client: PoolClient, command: FFile,
+export async function lockAttachmentFileAuthorization(client: PoolClient,
+  command: { readonly intentId: string; readonly session: Pick<FFile['session'], 'sessionId'> },
   runtime: RuntimeEpoch, consent: CurrentConsent,
 ): Promise<FileAuthorization> {
   const { rows: [intent] } = await client.query<Intent>(`SELECT id,state,row_version,consent_record_id,
@@ -376,6 +378,39 @@ const ATTACHMENT_CONSTRAINTS = [
   'p:request_id,file_id',
   'u:file_id',
   'u:intent_id',
+] as const;
+
+/**
+ * The P07-03b shape of the same interlock (§3, «Файлы»).
+ *
+ * Migration 035 gives `request_files` a SECOND submission edge for a row of a converted
+ * preliminary, because such a request has no F submit of its own. The reviewed change is
+ * exactly this and nothing else:
+ *
+ *   * two new columns — the nullable `preliminary_id` and the STORED generated
+ *     `f_owner_session_id` that makes the two edges mutually exclusive;
+ *   * the old `(request_id, owner_session_id)` FK is REPLACED by
+ *     `(request_id, f_owner_session_id)`, so the original NOT NULL
+ *     `owner_session_id` and every other S3 FK, index and check stay untouched;
+ *   * one added FK `(preliminary_id, request_id, owner_session_id)` onto the
+ *     conversion edge.
+ *
+ * A database with any OTHER difference matches neither list and stays `DRIFTED`, so the
+ * widening is a reviewed fact rather than a loosened comparison.
+ */
+const P07_ATTACHMENT_COLUMNS = [
+  ...ATTACHMENT_COLUMNS,
+  // PostgreSQL records a STORED generated column as nullable with a default, because
+  // its value is the generation expression rather than a caller-supplied NOT NULL.
+  'f_owner_session_id:uuid:NULL:DEFAULT',
+  'preliminary_id:uuid:NULL:NODEFAULT',
+] as const;
+
+const P07_ATTACHMENT_CONSTRAINTS = [
+  ...ATTACHMENT_CONSTRAINTS.filter((constraint) =>
+    constraint !== 'f:request_id,owner_session_id->request_session_submits:request_id,session_id:BLOCK'),
+  'f:preliminary_id,request_id,owner_session_id->intake_preliminary_conversions:preliminary_id,request_id,owner_session_id:BLOCK',
+  'f:request_id,f_owner_session_id->request_session_submits:request_id,session_id:BLOCK',
 ] as const;
 
 /**
@@ -566,7 +601,12 @@ export function classifyAttachmentInterlock(facts: AttachmentInterlockFacts | un
   }
   if (!sameSet(columns as string[], ATTACHMENT_COLUMNS)
     || !sameSet(constraints as string[], ATTACHMENT_CONSTRAINTS)) {
-    return 'DRIFTED';
+    // The P07-03b shape of the SAME interlock: the two reviewed column/constraint sets
+    // above are the only alternative, and anything else is drift.
+    if (!sameSet(columns as string[], P07_ATTACHMENT_COLUMNS)
+      || !sameSet(constraints as string[], P07_ATTACHMENT_CONSTRAINTS)) {
+      return 'DRIFTED';
+    }
   }
   return 'S3';
 }
@@ -584,9 +624,8 @@ export function classifyAttachmentInterlock(facts: AttachmentInterlockFacts | un
  * 3. `PRE_S3` requires the *whole* reviewed pre-S3 absence predicate (shared
  *    `preS3Absent`: no S3 table, index, function or permission code anywhere), not
  *    just a missing `request_files`;
- * 4. `S3` additionally requires the exact reviewed S3 fingerprint
- *    (`probeP05Layer('S3')`), the same instrument launch admission uses, so a
- *    hand-written "looks close" schema is refused.
+ * 4. `S3` requires the reviewed S3 or P07 fingerprint. P07 preserves the file
+ *    interlock and carries its own pin for the request chain it extends.
  *
  * `DRIFTED` is never a fallback: callers fail closed.
  */
@@ -604,5 +643,5 @@ export async function probeAttachmentInterlock(client: Pick<PoolClient, 'query'>
   if (classifyAttachmentInterlock(row) !== 'S3') {
     return 'DRIFTED';
   }
-  return await probeP05Layer(client, 'S3') ? 'S3' : 'DRIFTED';
+  return await probeP05Layer(client, 'S3') || await probeP07Catalog(client) ? 'S3' : 'DRIFTED';
 }

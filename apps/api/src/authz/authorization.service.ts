@@ -104,6 +104,8 @@ export interface P04AuthorizationApi {
  * they never block each other and cannot invert against a policy writer, while a
  * revocation still wins for every later command. */
 export interface P05Context {
+  /** The transaction. On the SCOPED service path this is the same connection behind a
+   * statement guard: reads pass, and a write must name one of `P05_SCOPED_WRITE_TABLES`. */
   readonly client: PoolClient;
   readonly staffId: string;
   /** Exact locked web session row, for receipts that bind a staff actor. */
@@ -115,11 +117,130 @@ export interface P05Context {
   readonly hasCityGrant: (code: P05Capability, cityId: string) => Promise<boolean>;
   readonly recheck: () => Promise<Date>;
 }
+/**
+ * Where the receipt of a P05 command goes (§1).
+ *
+ * `REQUEST` is the ordinary per-request receipt, `AGGREGATE` is the journal row of a
+ * command whose draft has no `request_id` yet, and `NONE` is the closed service-write
+ * path, which must not claim a receipt it does not write.
+ */
+export type P05ReceiptTarget = 'REQUEST' | 'AGGREGATE' | 'NONE';
+
+/**
+ * §1 O3 · the ONLY tables a scoped service command may write.
+ *
+ * `MatchPreliminary` must write a disclosure journal row and spend a quota attempt
+ * without changing a request aggregate. Naming the two tables here is what turns the
+ * "closed set of service writes" from a comment into a rule: the scoped callback gets a
+ * statement-guarded client, and a write to any other table is refused before PostgreSQL
+ * sees it. Reads (including `FOR UPDATE` locks) are not restricted: the match path has
+ * to find the draft it discloses.
+ */
+export const P05_SCOPED_WRITE_TABLES: readonly string[] = Object.freeze([
+  'foundation.intake_call_throttle_buckets',
+  'foundation.intake_preliminary_match_attempts',
+]);
+
+const P05_SCOPED_READ = /^\s*(?:select|values|show|explain|table)\b/i;
+const P05_SCOPED_WRITE = /^\s*(?:insert|update|delete|with|merge)\b/i;
+/** DDL and maintenance are never a service write, whatever table they name. */
+const P05_SCOPED_FORBIDDEN =
+  /^\s*(?:truncate|alter|drop|create|grant|revoke|copy|comment|reindex|cluster|vacuum|analyze|set|reset|call|do)\b/i;
+const FOUNDATION_TABLE_REF = /\bfoundation\.([a-z_][a-z0-9_]*)/gi;
+
+/**
+ * Whether a statement is allowed through the scoped client: a read, or a DML statement
+ * that touches nothing but the closed service-write set.
+ */
+export function isP05ScopedWriteStatement(sql: string): boolean {
+  if (P05_SCOPED_READ.test(sql)) { return true; }
+  if (P05_SCOPED_FORBIDDEN.test(sql) || !P05_SCOPED_WRITE.test(sql)) { return false; }
+  const tables = [...sql.matchAll(FOUNDATION_TABLE_REF)].map((match) => `foundation.${(match[1] ?? '').toLowerCase()}`);
+  return tables.length > 0 && tables.every((table) => P05_SCOPED_WRITE_TABLES.includes(table));
+}
+
+/**
+ * The transaction as a scoped service command may see it: `query`, and nothing else.
+ *
+ * The guard is a proxy over the real connection, so the driver member that would end
+ * the transaction (`release`), open a COPY stream or hand out the raw socket is simply
+ * not reachable from the callback. A refused statement is a 500 and rolls the whole
+ * command back: silently widening the set is the failure this exists to prevent.
+ */
+function guardedClient(client: PoolClient, allowed: (sql: string) => boolean): PoolClient {
+  const guarded = (text: unknown, values?: unknown[]): Promise<unknown> => {
+    if (typeof text !== 'string' || !allowed(text)) { throw new InternalServerErrorException(); }
+    return values === undefined ? client.query(text) : client.query(text, values);
+  };
+  return new Proxy(client, {
+    get(_target, property) {
+      if (property === 'query') { return guarded; }
+      // Neither a thenable nor an inspectable tag: the guard must not look like either.
+      if (property === 'then' || typeof property === 'symbol') { return undefined; }
+      throw new InternalServerErrorException();
+    },
+  });
+}
+
+const P05_READ_ONLY_STATEMENT = /^\s*(?:select|values|show|explain|table)\b/i;
+
+/**
+ * The transaction as a CLEAN READ may see it: statements that cannot write.
+ *
+ * `SET TRANSACTION READ ONLY` would be the physical form of the same rule, and it is
+ * NOT used on purpose: PostgreSQL refuses a locking clause in a read-only transaction
+ * (`25006`), while this path must take `FOR SHARE` on the staff row, the session and the
+ * telegram link so a concurrent revocation cannot pass between the policy read and the
+ * decision. Weakening those locks to buy the flag would trade a real guarantee for a
+ * cosmetic one; the guard refuses the write instead, and the transaction still commits
+ * nothing that was not a read.
+ */
+function readOnlyClient(client: PoolClient): PoolClient {
+  return guardedClient(client, (sql) => P05_READ_ONLY_STATEMENT.test(sql));
+}
+
+function scopedServiceClient(client: PoolClient): PoolClient {
+  return guardedClient(client, isP05ScopedWriteStatement);
+}
 export interface P05AuthorizationApi {
   withP05<T>(proof: SessionProof, required: readonly P05Capability[], callback: (ctx: P05Context) => Promise<T>): Promise<T>;
   withP05<Prepared, Result>(proof: SessionProof, required: readonly P05Capability[],
     prepare: (ctx: P05Context) => Promise<Prepared>, decide: (prepared: Prepared, clock: Date) => Result,
     receipt?: 'write'): Promise<Result>;
+  /**
+   * P07-03b: the three additional surfaces of the queue (§1, O3).
+   *
+   * `withP05Read` is a clean read under an exact code set (no implicit
+   * `requests.read`, no receipt); `withP05ScopedCommand` allows the closed service
+   * writes of a matching attempt without a request receipt; `withP05Command` is the
+   * ordinary command path whose receipt is AGGREGATE because the draft has no
+   * `request_id` yet.
+   */
+  withP05Read<T>(proof: SessionProof, required: readonly P05Capability[],
+    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
+  /**
+   * `receiptTarget` is an ARGUMENT, not a comment: a caller states where the receipt of
+   * this command goes. The closed service-write path can only mean `'NONE'` — it writes
+   * no receipt at all — so any other target is refused.
+   *
+   * The two-argument shape is the same call with the target elided; it is kept because
+   * the P05 queue caller predates the explicit target, and it means exactly `'NONE'`.
+   */
+  withP05ScopedCommand<T>(proof: SessionProof, required: readonly P05Capability[], receiptTarget: P05ReceiptTarget,
+    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
+  withP05ScopedCommand<T>(proof: SessionProof, required: readonly P05Capability[],
+    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
+  /**
+   * `receiptTarget` is required in the contract: `'REQUEST'` for the conversion, whose
+   * receipt hangs on the created request, and `'AGGREGATE'` for the cancellation, whose
+   * only receipt is the journal row. `'NONE'` is refused — a command that changes an
+   * aggregate without a receipt would be an unauditable write. The two-argument shape is
+   * the same path with the target elided, and validates only what it is given.
+   */
+  withP05Command<T>(proof: SessionProof, required: readonly P05Capability[], receiptTarget: P05ReceiptTarget,
+    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
+  withP05Command<T>(proof: SessionProof, required: readonly P05Capability[],
+    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
 }
 
 const P04_COMPANY_ACTIONS: readonly (readonly P04Capability[])[] = [
@@ -607,6 +728,231 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
       }
       return result;
     }, write && 'P05');
+  }
+
+  /**
+   * §1 · the CLEAN read path of the preliminary queue (D72).
+   *
+   * `withP05` always adds `requests.read` and treats every other code as a write; the
+   * queue needs neither: it is opened by `requests.preliminary.read` ALONE, and the
+   * contract says explicitly that `requests.read` is not required and must not be
+   * silently demanded. This path therefore:
+   *   * requires the exact listed codes and adds nothing;
+   *   * opens the transaction in `read` policy mode and takes no receipt;
+   *   * hands the callback a READ-ONLY statement guard, so a write cannot be issued on
+   *     this path at all (see `readOnlyClient` for why the physical flag is not used);
+   *   * still verifies the live session and the target city, and still re-reads the
+   *     proof before COMMIT, so it is not a weaker authorization — only a narrower one.
+   */
+  async withP05Read<T>(proof: SessionProof, required: readonly P05Capability[],
+    callback: (ctx: P05Context) => Promise<T>): Promise<T> {
+    const codes = [...required];
+    if (!codes.length || codes.some((code) => !isP05Capability(code))) { throw new BadRequestException(); }
+    const needed = Object.freeze([...new Set<P05Capability>(codes)]);
+    return this.transaction('read', async (client) => {
+      const locked = await this.lockedPrincipal(client, proof);
+      const { principal } = locked;
+      if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+      const authorizeTargets = async (targets: readonly string[], sampleDecisionClock = false) => {
+        const view = await this.policy(client, principal);
+        const p05Permissions = await effectiveP05Grants(client, principal, view.role);
+        const grants = needed.map((code) => p05Permissions.find((grant) => grant.code === code));
+        if (grants.some((grant) => !grant)) { throw new AuthorizationError('FORBIDDEN'); }
+        const cityIds = grants.some((grant) => grant?.scope === 'CITY')
+          ? await activeAdminCityIds(client, principal.staffId) : null;
+        for (const cityId of targets) {
+          if (cityIds !== null && !cityIds.includes(cityId)) { throw new NotFoundException(); }
+          if ((await client.query('SELECT id FROM foundation.service_cities WHERE id=$1', [cityId])).rowCount !== 1) {
+            throw new NotFoundException();
+          }
+        }
+        const clock = await this.assertProofCurrent(client, locked, false, sampleDecisionClock);
+        return { cityIds, role: view.role, clock, grants: p05Permissions };
+      };
+      const checked: string[] = [];
+      const authorizeCity = async (cityId: string): Promise<void> => {
+        if (typeof cityId !== 'string' || !UUID.test(cityId)) { throw new BadRequestException(); }
+        const city = cityId.toLowerCase();
+        checked.push(city);
+        await authorizeTargets([city]);
+      };
+      const recheck = async (): Promise<Date> => {
+        const { clock } = await authorizeTargets([...checked], true);
+        if (!clock) { throw new AuthorizationError('FAILED'); }
+        return clock;
+      };
+      const initial = await authorizeTargets([]);
+      const hasCityGrant = async (code: P05Capability, cityId: string): Promise<boolean> => {
+        const grant = initial.grants.find((candidate) => candidate.code === code);
+        return checked.includes(cityId) && (grant?.scope === 'GLOBAL'
+          || (grant?.scope === 'CITY'
+            && (initial.cityIds ?? await activeAdminCityIds(client, principal.staffId)).includes(cityId)));
+      };
+      const result = await callback(Object.freeze({ client: readOnlyClient(client), staffId: principal.staffId,
+        sessionId: locked.sessionId, role: initial.role, cityIds: initial.cityIds, authorizeCity,
+        hasCityGrant, recheck }));
+      if (!checked.length) { throw new InternalServerErrorException(); }
+      const { clock } = await authorizeTargets([...checked], true);
+      if (!clock) { throw new AuthorizationError('FAILED'); }
+      return result;
+    });
+  }
+
+  /**
+   * §1 · the NARROW service path of `MatchPreliminary` (O3).
+   *
+   * Matching by code both WRITES a disclosure audit row and SPENDS a quota attempt, so
+   * it is not a read; but it changes no request aggregate, so a command receipt would
+   * be a lie. This path is the third one the contract names: the exact code set, no
+   * receipt (`receiptTarget: 'NONE'`), and only the service writes the caller is
+   * allowed to perform — the throttle bucket and the match attempt row. The transaction
+   * is a `write` one for the policy lock, so a concurrent grant change cannot slip in.
+   *
+   * The callback receives the transaction through a statement guard rather than as a
+   * raw `PoolClient`: every write must name one of `P05_SCOPED_WRITE_TABLES`, so the
+   * closed set is enforced and not merely documented, and no other driver member
+   * (`release`, a COPY stream) is reachable from inside the transaction.
+   */
+  async withP05ScopedCommand<T>(proof: SessionProof, required: readonly P05Capability[],
+    receiptTarget: P05ReceiptTarget, callback: (ctx: P05Context) => Promise<T>): Promise<T>;
+  async withP05ScopedCommand<T>(proof: SessionProof, required: readonly P05Capability[],
+    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
+  async withP05ScopedCommand<T>(proof: SessionProof, required: readonly P05Capability[],
+    targetOrCallback: P05ReceiptTarget | ((ctx: P05Context) => Promise<T>),
+    maybeCallback?: (ctx: P05Context) => Promise<T>): Promise<T> {
+    const callback = typeof targetOrCallback === 'function' ? targetOrCallback : maybeCallback;
+    // A scoped command writes no receipt: any other target would describe an effect that
+    // never happens, and the legacy shape can only mean "no receipt".
+    const receiptTarget = typeof targetOrCallback === 'function' ? 'NONE' : targetOrCallback;
+    if (!callback || receiptTarget !== 'NONE') { throw new BadRequestException(); }
+    const codes = [...required];
+    if (!codes.length || codes.some((code) => !isP05Capability(code))) { throw new BadRequestException(); }
+    const needed = Object.freeze([...new Set<P05Capability>(codes)]);
+    return this.transaction('read', async (client) => {
+      const locked = await this.lockedPrincipal(client, proof);
+      const { principal } = locked;
+      if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+      const authorizeTargets = async (targets: readonly string[], sampleDecisionClock = false) => {
+        const view = await this.policy(client, principal);
+        const p05Permissions = await effectiveP05Grants(client, principal, view.role);
+        const grants = needed.map((code) => p05Permissions.find((grant) => grant.code === code));
+        if (grants.some((grant) => !grant)) { throw new AuthorizationError('FORBIDDEN'); }
+        const cityIds = grants.some((grant) => grant?.scope === 'CITY')
+          ? await activeAdminCityIds(client, principal.staffId) : null;
+        for (const cityId of targets) {
+          if (cityIds !== null && !cityIds.includes(cityId)) { throw new NotFoundException(); }
+          if ((await client.query('SELECT id FROM foundation.service_cities WHERE id=$1', [cityId])).rowCount !== 1) {
+            throw new NotFoundException();
+          }
+        }
+        const clock = await this.assertProofCurrent(client, locked, false, sampleDecisionClock);
+        return { cityIds, role: view.role, clock, grants: p05Permissions };
+      };
+      const checked: string[] = [];
+      const authorizeCity = async (cityId: string): Promise<void> => {
+        if (typeof cityId !== 'string' || !UUID.test(cityId)) { throw new BadRequestException(); }
+        const city = cityId.toLowerCase();
+        checked.push(city);
+        await authorizeTargets([city]);
+      };
+      const recheck = async (): Promise<Date> => {
+        const { clock } = await authorizeTargets([...checked], true);
+        if (!clock) { throw new AuthorizationError('FAILED'); }
+        return clock;
+      };
+      const initial = await authorizeTargets([]);
+      const hasCityGrant = async (code: P05Capability, cityId: string): Promise<boolean> => {
+        const grant = initial.grants.find((candidate) => candidate.code === code);
+        return checked.includes(cityId) && (grant?.scope === 'GLOBAL'
+          || (grant?.scope === 'CITY'
+            && (initial.cityIds ?? await activeAdminCityIds(client, principal.staffId)).includes(cityId)));
+      };
+      const result = await callback(Object.freeze({ client: scopedServiceClient(client), staffId: principal.staffId,
+        sessionId: locked.sessionId, role: initial.role, cityIds: initial.cityIds, authorizeCity,
+        hasCityGrant, recheck }));
+      if (!checked.length) { throw new InternalServerErrorException(); }
+      const { clock } = await authorizeTargets([...checked], true);
+      if (!clock) { throw new AuthorizationError('FAILED'); }
+      return result;
+    }, 'P05');
+  }
+
+  /**
+   * §1 · the ordinary command path with an EXPLICIT receipt target.
+   *
+   * `withP05` hard-codes `requests.read` and writes a per-REQUEST receipt. Two 03b
+   * commands need neither: `CancelPreliminary` changes an OPEN draft that has no
+   * `request_id` at all, so its receipt is AGGREGATE (the caller writes it into
+   * `intake_call_operations`), and `ListPreliminary` is a read. The command path keeps
+   * every other property of `withP05` — exact codes, live session, city check, proof
+   * re-read and the unknown-COMMIT signal — and only names where the receipt goes.
+   *
+   * `receiptTarget` is therefore a required argument of the contract: `'REQUEST'` for the
+   * conversion (the receipt hangs on the created request) and `'AGGREGATE'` for the
+   * cancellation (the journal row is all there is). `'NONE'` is refused — a command that
+   * changes an aggregate without a receipt would be an unauditable write.
+   */
+  async withP05Command<T>(proof: SessionProof, required: readonly P05Capability[], receiptTarget: P05ReceiptTarget,
+    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
+  async withP05Command<T>(proof: SessionProof, required: readonly P05Capability[],
+    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
+  async withP05Command<T>(proof: SessionProof, required: readonly P05Capability[],
+    targetOrCallback: P05ReceiptTarget | ((ctx: P05Context) => Promise<T>),
+    maybeCallback?: (ctx: P05Context) => Promise<T>): Promise<T> {
+    const callback = typeof targetOrCallback === 'function' ? targetOrCallback : maybeCallback;
+    const receiptTarget = typeof targetOrCallback === 'function' ? undefined : targetOrCallback;
+    if (!callback) { throw new BadRequestException(); }
+    // A command writes an aggregate, so it always owes a receipt somewhere.
+    if (receiptTarget === 'NONE') { throw new BadRequestException(); }
+    const codes = [...required];
+    if (!codes.length || codes.some((code) => !isP05Capability(code))) { throw new BadRequestException(); }
+    const needed = Object.freeze([...new Set<P05Capability>(codes)]);
+    return this.transaction('read', async (client) => {
+      const locked = await this.lockedPrincipal(client, proof);
+      const { principal } = locked;
+      if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+      const authorizeTargets = async (targets: readonly string[], sampleDecisionClock = false) => {
+        const view = await this.policy(client, principal);
+        const p05Permissions = await effectiveP05Grants(client, principal, view.role);
+        const grants = needed.map((code) => p05Permissions.find((grant) => grant.code === code));
+        if (grants.some((grant) => !grant)) { throw new AuthorizationError('FORBIDDEN'); }
+        const cityIds = grants.some((grant) => grant?.scope === 'CITY')
+          ? await activeAdminCityIds(client, principal.staffId) : null;
+        for (const cityId of targets) {
+          if (cityIds !== null && !cityIds.includes(cityId)) { throw new NotFoundException(); }
+          if ((await client.query('SELECT id FROM foundation.service_cities WHERE id=$1', [cityId])).rowCount !== 1) {
+            throw new NotFoundException();
+          }
+        }
+        const clock = await this.assertProofCurrent(client, locked, false, sampleDecisionClock);
+        return { cityIds, role: view.role, clock, grants: p05Permissions };
+      };
+      const checked: string[] = [];
+      const authorizeCity = async (cityId: string): Promise<void> => {
+        if (typeof cityId !== 'string' || !UUID.test(cityId)) { throw new BadRequestException(); }
+        const city = cityId.toLowerCase();
+        checked.push(city);
+        await authorizeTargets([city]);
+      };
+      const recheck = async (): Promise<Date> => {
+        const { clock } = await authorizeTargets([...checked], true);
+        if (!clock) { throw new AuthorizationError('FAILED'); }
+        return clock;
+      };
+      const initial = await authorizeTargets([]);
+      const hasCityGrant = async (code: P05Capability, cityId: string): Promise<boolean> => {
+        const grant = initial.grants.find((candidate) => candidate.code === code);
+        return checked.includes(cityId) && (grant?.scope === 'GLOBAL'
+          || (grant?.scope === 'CITY'
+            && (initial.cityIds ?? await activeAdminCityIds(client, principal.staffId)).includes(cityId)));
+      };
+      const result = await callback(Object.freeze({ client, staffId: principal.staffId,
+        sessionId: locked.sessionId, role: initial.role, cityIds: initial.cityIds, authorizeCity,
+        hasCityGrant, recheck }));
+      if (!checked.length) { throw new InternalServerErrorException(); }
+      await authorizeTargets([...checked], true);
+      return result;
+    }, 'P05');
   }
 
   private p04Target(value: unknown): P04Target {

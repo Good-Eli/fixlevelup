@@ -12,7 +12,7 @@ import { FormSessionController, FORM_SESSION_HTTP_DEPS } from '../src/form-sessi
 import { FormSessionService } from '../src/form-session/service.js';
 import type { FormSessionConfig } from '../src/form-session/service.js';
 import { RequestIntake } from '../src/requests/intake/service.js';
-import type { RequestIntakeConfig } from '../src/requests/intake/service.js';
+import type { RequestIntakeConfig, SyntheticChannelPort } from '../src/requests/intake/service.js';
 import { intakeBody, IntakeProblemFilter, REQUEST_INTAKE_HTTP, RequestIntakeController } from '../src/requests/intake/http.js';
 import type { WebAuthHttpConfig } from '../src/auth/web-auth.controller.js';
 
@@ -21,11 +21,12 @@ class IsolatedIntakeModule {}
 
 /** Separate T input graph. No dynamic ENV switches or fixture ports in R. The
  * only way to construct a test pool is an exact completed launch to an attested
- * S3 disposable instance. The caller owns the launcher; T owns its own pools. */
+ * S3 or P07 disposable instance. The caller owns the launcher; T owns its own pools. */
 export async function startIsolatedIntake(options: {
   readonly target: DatabaseConfig; readonly authorization: ProcessAuthorization; readonly form: FormSessionConfig;
   readonly staff: WebAuthHttpConfig; readonly tls: { readonly key: Buffer; readonly cert: Buffer };
-  readonly configure: (audit: GuardedPool) => RequestIntakeConfig;
+  readonly configure: (audit: GuardedPool) => Omit<RequestIntakeConfig, 'syntheticChannel'>;
+  readonly syntheticChannel?: SyntheticChannelPort;
 }): Promise<{ app: INestApplication; service: RequestIntake; filePool: GuardedPool }> {
   const { target, authorization } = options;
   const { expected } = authorization.admission.binding;
@@ -49,19 +50,24 @@ export async function startIsolatedIntake(options: {
   } };
   try {
     requireRequestEffectsPool(business);
+    if (options.syntheticChannel !== undefined && authorization.admission.binding.profile !== 'P07') {
+      throw new Error('Synthetic channel requires an admitted P07 schema');
+    }
     requireRequestEffectsPool(audit);
     const cluster = process.env['FIXLEVELUP_CLUSTER_NAME'] ?? '';
     if (!/^fixlevelup_p05s4_lab_[a-z0-9_]{1,40}$/.test(cluster)) { throw new Error('Missing isolated cluster binding'); }
     const { rows:[identity] } = await business.query<{ valid: boolean }>(`SELECT current_database()=$1
       AND current_user='fixlevelup_runtime' AND session_user=current_user AND current_setting('cluster_name')=$2
       AND current_setting('server_version_num')='180007' AS valid`,[target.database,cluster]);
-    if (identity?.valid !== true || !await readiness.requestEffectsReady()) { throw new Error('Isolated S3 is not ready'); }
+    if (identity?.valid !== true || !await readiness.requestEffectsReady()) { throw new Error('Isolated intake schema is not ready'); }
     const config = options.configure(audit);
     const search = config.search;
     const form = new FormSessionService(business,{ ...options.form,
       ...(search ? { afterProcessingRevoked:(client,sessionId,consentId) => search.removeProcessingConsent(client,sessionId,consentId) } : {}),
     });
-    const service = new RequestIntake(business,form,new AuthorizationService(business),config);
+    const service = new RequestIntake(business,form,new AuthorizationService(business),{
+      ...config, ...(options.syntheticChannel === undefined ? {} : { syntheticChannel: options.syntheticChannel }),
+    });
     const module = {module:IsolatedIntakeModule,controllers:[FormSessionController,RequestIntakeController],providers:[
       {provide:'P05_TEST_RESOURCES',useValue:resources},
       {provide:FORM_SESSION_HTTP_DEPS,useValue:{service:form,database:readiness,config:{origin:options.form.origin}}},

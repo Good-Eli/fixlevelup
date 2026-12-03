@@ -1,5 +1,7 @@
 # P05-03 — Callback, repair, manual intake, attachments and staff bridge
 
+Переход P05 → P07 для callback, входящего звонка с кодом и первичной заявки из бота определён в [P07-OPERATIONS](P07-OPERATIONS.md). При проектировании клиентских интерфейсов применять правила [А1–А3](P07-SCENARIOS.md).
+
 ## Status
 
 **IMPLEMENTED / OWNER ACCEPTED — 27.11.2026.** P05-03 is implemented in the current P05 candidate as the S3 request-effects profile (migration 024), integrated with the F foundation from P05-02. The owner accepted all four P05 slices and explicitly equated ChatGPT `PASS — FULL P05` with the required Astra full-stage verdict. Exact technical evidence: run `45953489126`, SHA `0d7f60dbee1bddca63e9f1868a03ebf1230ec69f`, 8/8 success and frozen candidate. Acceptance is synthetic-scope only.

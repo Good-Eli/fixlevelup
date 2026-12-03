@@ -33,20 +33,23 @@ export function dashboardClockSql(instant: string, timezone: string) {
     FROM (SELECT ${instant} AS observed,date_trunc('day',${instant} AT TIME ZONE ${timezone}) AS midnight) AS wall`;
 }
 
-const activeCallback = `request.status='${QUEUE_STATUSES.callbackRequired[0]}' AND ${livePhonePermission} AND ${registryVisibilitySql(true)}`;
+function activeCallback(hasChannelRequests: boolean) {
+  return `request.status='${QUEUE_STATUSES.callbackRequired[0]}' AND ${livePhonePermission} AND ${registryVisibilitySql(true, hasChannelRequests)}`;
+}
 const queueStatuses = [...QUEUE_STATUSES.newRequests,...QUEUE_STATUSES.awaitingChannel,...QUEUE_STATUSES.readyForAssignment];
 
 const timestamp = (sql: string) => `to_char(${sql} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
-export async function captureDashboard(client: PoolClient, city: SingleCityContext, isCurrent: EvidenceCheck | undefined): Promise<DashboardMaterial> {
+export async function captureDashboard(client: PoolClient, city: SingleCityContext, isCurrent: EvidenceCheck | undefined,
+  hasChannelRequests = false): Promise<DashboardMaterial> {
   const { rows } = await client.query<RegistryRow & { asOf:string; dayStart:string; dayEnd:string; today:boolean; callback:boolean }>(`
     WITH clock AS (${dashboardClockSql('statement_timestamp()','$2::text')}), matched AS (
       SELECT ${registryVisibleFields}, day.today, call.callback
       FROM foundation.requests AS request CROSS JOIN clock
       ${registryBasisJoins}
       CROSS JOIN LATERAL (SELECT (request.created_at AT TIME ZONE $2::text)::date = clock.city_date AS today) AS day
-      CROSS JOIN LATERAL (SELECT ${activeCallback} AS callback) AS call
-      WHERE request.city_id=$1 AND request.created_at <= clock.observed AND ${registryVisibilitySql(false)}
+      CROSS JOIN LATERAL (SELECT ${activeCallback(hasChannelRequests)} AS callback) AS call
+      WHERE request.city_id=$1 AND request.created_at <= clock.observed AND ${registryVisibilitySql(false, hasChannelRequests)}
         AND (day.today OR call.callback OR request.status=ANY($3::text[]))
       ORDER BY request.created_at DESC,request.public_number DESC LIMIT ${String(DASHBOARD_CAPACITY + 1)}
     )
@@ -74,15 +77,16 @@ export async function captureDashboard(client: PoolClient, city: SingleCityConte
 }
 
 /** Verify the whole retrieved queue before serving a page. New rows belong to a later snapshot. */
-export async function dashboardRowsCurrent(client: PoolClient, cityId: string, material: DashboardMaterial) {
+export async function dashboardRowsCurrent(client: PoolClient, cityId: string, material: DashboardMaterial,
+  hasChannelRequests = false) {
   const unique = new Map(Object.values(material.queues).flatMap(queue => queue.map(item => [item.id,item.version] as const)));
   if (!unique.size) { return true; }
   const { rows:[proof] } = await client.query<{ total:number }>(`
     SELECT count(*)::integer AS total FROM unnest($2::uuid[],$3::integer[]) AS wanted(id,version)
     JOIN foundation.requests AS request ON request.id=wanted.id AND request.row_version=wanted.version
     ${registryBasisJoins}
-    WHERE request.city_id=$1 AND ${registryVisibilitySql(false)}
-      AND (request.id <> ALL($4::uuid[]) OR (${activeCallback}))`,
+    WHERE request.city_id=$1 AND ${registryVisibilitySql(false, hasChannelRequests)}
+      AND (request.id <> ALL($4::uuid[]) OR (${activeCallback(hasChannelRequests)}))`,
   [cityId,[...unique.keys()],[...unique.values()],material.queues.callbackRequired.map(item => item.id)]);
   return proof?.total === unique.size;
 }

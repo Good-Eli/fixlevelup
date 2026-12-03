@@ -16,11 +16,12 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { ConfigurationError } from '../../runtime/config.js';
+import { P07_HISTORY_MANIFEST_DIGEST, P07_PHYSICAL_CONTRACT_DIGEST } from '../database/p07-profile-catalog.js';
 import type { DatabaseConfig } from '../database/runtime-database.js';
 import { AdmissionGate } from './admission.js';
 import type { AdmissionBinding, AdmissionExpectedFacts } from './admission.js';
 import type { ConsumerKind, LaunchProofPayload, ProofProfile } from './proof.js';
-import { proofDigestOf } from './proof.js';
+import { PROOF_PROFILES, proofDigestOf } from './proof.js';
 import { WITNESS_KEY } from './witness.js';
 
 export interface RuntimeAdmission {
@@ -52,7 +53,10 @@ export function matchesRuntimeTarget(admission: RuntimeAdmission,
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const digestPattern = /^[0-9a-f]{64}$/;
 const consumerKinds: readonly ConsumerKind[] = ['API', 'WORKER', 'TEST'];
-const profiles: readonly ProofProfile[] = ['S0', 'S1', 'S2', 'S3'];
+// Read from the single shared list in `proof.ts`: a hand-kept copy here silently
+// made a new profile unreachable — the proof decoded `P07` while the operator
+// loader rejected `LAUNCH_PROFILE=P07` before any verification ran.
+const profiles: readonly ProofProfile[] = PROOF_PROFILES;
 
 /** Deterministic per-instance witness objectId inside the 557001 namespace
  * (positive 31-bit, collision-safe for the isolated contour). */
@@ -129,8 +133,12 @@ export function loadRuntimeAdmission(env: NodeJS.ProcessEnv, deps: { database: D
   if (!uuidPattern.test(instanceId)) { fields.push('LAUNCH_INSTANCE_ID'); }
   if (!uuidPattern.test(channelId)) { fields.push('LAUNCH_CHANNEL_ID'); }
   if (!digestPattern.test(artifactDigest)) { fields.push('LAUNCH_ARTIFACT_DIGEST'); }
-  if (!digestPattern.test(historyManifestDigest)) { fields.push('LAUNCH_HISTORY_MANIFEST_DIGEST'); }
-  if (!digestPattern.test(physicalContractDigest)) { fields.push('LAUNCH_PHYSICAL_CONTRACT_DIGEST'); }
+  if (!digestPattern.test(historyManifestDigest) || (profile === 'P07' && historyManifestDigest !== P07_HISTORY_MANIFEST_DIGEST)) {
+    fields.push('LAUNCH_HISTORY_MANIFEST_DIGEST');
+  }
+  if (!digestPattern.test(physicalContractDigest) || (profile === 'P07' && physicalContractDigest !== P07_PHYSICAL_CONTRACT_DIGEST)) {
+    fields.push('LAUNCH_PHYSICAL_CONTRACT_DIGEST');
+  }
   if (token.length === 0 || token.includes('\n')) { fields.push('LAUNCH_PROOF_TOKEN'); }
   if (!/^\d+$/.test(witnessPidText) || !Number.isInteger(witnessPid) || witnessPid <= 0) { fields.push('LAUNCHER_WITNESS_PID'); }
 

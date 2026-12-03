@@ -8,6 +8,7 @@ import type { GuardedPool } from '../admission/pool-guard.js';
 import type { ProcessAuthorization } from '../admission/process-admission.js';
 import { LegacyReadinessProbes } from './legacy-readiness.js';
 import { probeP05Layer } from './p05-profile-catalog.js';
+import { probeP07Family } from './p07-profile-catalog.js';
 import { requestEffectsHistoryComplete } from './request-phone-history.js';
 import type { PoolClient } from 'pg';
 import type { ConsumerKind } from '../admission/proof.js';
@@ -101,20 +102,58 @@ export class RuntimeDatabase implements OnModuleDestroy {
     return this.authEnabled ? this.run(layer, (client) => probeP05Layer(client, layer)) : Promise.resolve(false);
   }
 
+  /**
+   * The P07 family answers "may this P07 database serve?" for every P05 capability
+   * question. It is NOT a superset of S3 — the P05 objects the P07 migrations
+   * extended have a different reviewed shape, so the S3 pins legitimately fail
+   * there. What it does guarantee is that the measured SET is the S3 set: the
+   * relations and guard functions are imported from the P05 profile
+   * (`P05_CHAIN_TABLES`/`P05_CHAIN_FUNCTIONS`, which include the S3 boundary
+   * dependencies), every trigger and index of the extended tables is measured rather
+   * than a name list, the runtime's table AND column ACLs on them are measured, the
+   * public-number sequence and the row-security policies are measured, the permission
+   * codes are the S3 list by reference, and every object's ACL surface is pinned.
+   * A drift that S3 rejects is therefore rejected here too — that parity is asserted
+   * case by case in `p07-profile-db.test.ts`, not assumed.
+   *
+   * `probeP07Family` — never `probeP07Catalog` alone: the latter measures the P07
+   * delta only, so using it as a readiness answer would stop noticing a drift in a
+   * P05 object the P07 migrations never touched.
+   *
+   * It runs on the caller's already-pinned client and is NOT wrapped in its own
+   * `run()`: `run` holds a connection for the whole probe, so nesting would need a
+   * second one, and on a two-connection pool that is how a readiness round turns
+   * into a false `NOT_READY` (connection timeout) instead of an answer. Each method
+   * therefore pays for one connection, exactly as it did before P07.
+   */
+  private p07Family(client: PoolClient): Promise<boolean> {
+    const config = this.config;
+    return config ? probeP07Family(client, config.database) : Promise.resolve(false);
+  }
+
   requestIntakeReady(): Promise<boolean> {
     return this.authEnabled ? this.run('intake', async (client) =>
-      await probeP05Layer(client, 'S1') || await probeP05Layer(client, 'S3')) : Promise.resolve(false);
+      await probeP05Layer(client, 'S1') || await probeP05Layer(client, 'S3') || await this.p07Family(client))
+      : Promise.resolve(false);
   }
-  formSessionReady(): Promise<boolean> { return this.layer('S2'); }
+  formSessionReady(): Promise<boolean> {
+    return this.authEnabled ? this.run('form-session', async (client) =>
+      await probeP05Layer(client, 'S2') || await this.p07Family(client)) : Promise.resolve(false);
+  }
   requestEffectsReady(): Promise<boolean> {
     if (!this.authEnabled) { return Promise.resolve(false); }
     // Closed test feature: a physically reviewed schema is necessary but is
     // not enough. Partial durable effects never make an anchor/key reusable.
-    return this.run('request-effects', async (client) =>
-      await probeP05Layer(client, 'S3') && await requestEffectsHistoryComplete(client));
+    return this.run('request-effects', async (client) => {
+      if (await probeP05Layer(client, 'S3')) { return await requestEffectsHistoryComplete(client); }
+      return await this.p07Family(client) && await requestEffectsHistoryComplete(client, true);
+    });
   }
   preIntakeProfileAbsent(): Promise<boolean> { return this.layer('NO_S1'); }
   formSessionProfileAbsent(): Promise<boolean> { return this.layer('NO_S2'); }
+  p07Ready(): Promise<boolean> {
+    return this.authEnabled ? this.run('p07', (client) => this.p07Family(client)) : Promise.resolve(false);
+  }
 
   async onModuleDestroy(): Promise<void> {
     this.closing = true;

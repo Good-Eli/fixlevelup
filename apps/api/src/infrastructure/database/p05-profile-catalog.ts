@@ -360,9 +360,9 @@ export const S2_TABLES = Object.freeze(['form_browser_groups', 'form_session_gro
 const FENCES = Object.freeze(['business_settings_versions', 'service_cities', 'service_city_versions',
   'administrative_districts', 'service_areas', 'service_area_versions', 'service_area_district_coverage',
   'reference_entries', 'reference_entry_versions']);
-const S1_FUNCTIONS = Object.freeze(['geo_cfg_fence_guard', 'requests_guard', 'request_faults_category_guard',
+export const S1_FUNCTIONS = Object.freeze(['geo_cfg_fence_guard', 'requests_guard', 'request_faults_category_guard',
   'request_appliance_revisions_guard_basis', 'request_address_revisions_guard_city', 'request_history_payload_guard']);
-const S2_FUNCTIONS = Object.freeze(['form_browser_groups_guard', 'form_session_group_memberships_guard',
+export const S2_FUNCTIONS = Object.freeze(['form_browser_groups_guard', 'form_session_group_memberships_guard',
   'form_throttle_buckets_guard', 'form_history_reject_truncate']);
 
 // Internal RI trigger names embed OIDs; sequence last_value is application data.
@@ -425,15 +425,24 @@ const ENFORCEMENT_PINS: Readonly<Record<Layer, string>> = Object.freeze({
 export const S3_TABLES = Object.freeze(['request_staff_evidence', 'request_command_receipts', 'request_session_submits',
   'phone_permission_events', 'request_files', 'request_appliance_brands', 'request_channel_choices', 'request_address_review_attempts',
   'request_coverage_assessments', 'request_intake_provenance']);
-const S3_FUNCTIONS = Object.freeze(['request_role_grant_guard', 'request_effect_guard', 'request_aggregate_guard',
+export const S3_FUNCTIONS = Object.freeze(['request_role_grant_guard', 'request_effect_guard', 'request_aggregate_guard',
   'request_phone_permission_guard']);
-const S3_DEPENDENCIES = Object.freeze(['role_permissions', 'permissions', 'file_privacy_controls', 'file_publications',
+export const S3_DEPENDENCIES = Object.freeze(['role_permissions', 'permissions', 'file_privacy_controls', 'file_publications',
   'file_upload_intents', 'request_sessions', 'consent_records']);
-const S3_INDEXES = Object.freeze(['request_sessions_intake_tuple_key', 'consent_records_request_given_tuple_key',
+export const S3_INDEXES = Object.freeze(['request_sessions_intake_tuple_key', 'consent_records_request_given_tuple_key',
   'request_events_receipt_tuple_key', 'request_events_request_version_key', 'request_events_form_submit_key',
   'file_publications_intent_file_key', 'file_privacy_controls_intent_open_key', 'requests_id_city_key']);
-const S3_CODES = Object.freeze(['requests.read', 'requests.create', 'requests.review', 'requests.coverage.assess',
+export const S3_CODES = Object.freeze(['requests.read', 'requests.create', 'requests.review', 'requests.coverage.assess',
   'requests.contact.manage', 'requests.ready', 'requests.cancel']);
+
+/**
+ * S1 + S3 together: every relation and guard function the P05 profiles measure on
+ * the request chain. Exported so the P07 profile measures the same set instead of
+ * a hand-kept subset — a second list is how a gap appears silently.
+ */
+export const P05_CHAIN_TABLES = Object.freeze([...S1_TABLES, ...S3_TABLES, ...FENCES, ...S3_DEPENDENCIES,
+  ...S2_TABLES]);
+export const P05_CHAIN_FUNCTIONS = Object.freeze([...S1_FUNCTIONS, ...S3_FUNCTIONS, ...S2_FUNCTIONS]);
 
 // Positive S3 represents the whole reviewed delta, including objects on legacy
 // parents and the closed permission catalogue. No business rows enter the hash.

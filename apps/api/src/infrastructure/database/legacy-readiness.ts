@@ -4,6 +4,16 @@ import { P04_CAPABILITIES } from '../../authz/capability.js';
 const S3_SETTINGS_PIN = '5d51e88aaf1d3b95476e6576d1fad431554816446dc5799445b03819e0599574';
 // Includes the migration-024 request_role_grant_guard trigger/function measured in the isolated S3 lab.
 const S3_CATALOG_PIN = 'a1400f3e7e922fedeee48fac1cc409937869bd6311d4f451cf9fb78f7da6a9d0';
+/**
+ * The SAME measurement on a P07 schema.
+ *
+ * Migration 035 adds the derived-only storage ban as a `BEFORE INSERT OR UPDATE`
+ * trigger on `role_permissions` (§3, O4), and this fingerprint covers exactly that
+ * trigger. A third accepted value is the honest shape: an S3 database still matches
+ * the S3 pin, a P07 database matches only a schema where the ban is present, and
+ * neither can be admitted by the other's value.
+ */
+const P07_CATALOG_PIN = '2422a61db8856ae0bbe2c2471a752267fb7e090f1f62e70abb8dfd27f945d2fc';
 
 export interface ReadinessRow {
   database: string;
@@ -177,6 +187,42 @@ const settingsChecks: readonly (readonly [table: string, name: string, needles: 
   ['consent_records', 'consent_records_given_supersedes_check', ['GIVEN', 'REVOKED', 'supersedes_id']],
   ['consent_records', 'consent_records_legal_basis_check', ['legal_basis ~']],
 ];
+// The 026/029 delta of the same 013 objects, expected only by the P07 family.
+// S3 keeps its historical expectations byte-for-byte: a P07 schema that reverted
+// one of these fails the P07 profile instead of being admitted as S3.
+const p07SettingsChecks: readonly (readonly [table: string, name: string, needles: readonly string[]])[] = [
+  // The web consent index is deliberately NOT recreated, so its definition above is
+  // still the S3 one; the channel branch gets its own CHECKs.
+  ['consent_records', 'consent_records_owner_exactly_one_check', ['FORM', 'CHANNEL', 'session_id IS NOT NULL', 'channel_endpoint_id IS NOT NULL']],
+  ['reference_entry_versions', 'reference_entry_versions_reviewer_check', ['reviewed_by IS NOT NULL', 'system:%']],
+  // 026 re-created four purpose/source CHECKs. The historical needles above are
+  // deliberately satisfied by the OLD definition too (they only name the values the
+  // old one already had), so the new value has to be named here or a rollback of the
+  // constraint would pass the P07 profile as "ready".
+  ['legal_documents', 'legal_documents_purpose_check', ['CROSS_CHANNEL_IDENTITY']],
+  ['legal_document_versions', 'legal_document_versions_purpose_check', ['CROSS_CHANNEL_IDENTITY']],
+  ['consent_records', 'consent_records_purpose_check', ['CROSS_CHANNEL_IDENTITY']],
+  ['consent_records', 'consent_records_source_check', ['CHANNEL']],
+];
+const p07SettingsForeignKeys: readonly (readonly [table: string, name: string, needles: readonly string[]])[] = [
+  ['consent_records', 'consent_records_channel_endpoint_fkey', ['FOREIGN KEY (channel_endpoint_id)', 'channel_endpoints(id)']],
+];
+const p07SettingsIndexes: readonly (readonly [table: string, name: string, definition: string])[] = [
+  ['consent_records', 'consent_records_channel_evidence_key',
+    'CREATE UNIQUE INDEX consent_records_channel_evidence_key ON foundation.consent_records USING btree (channel_endpoint_id, evidence_ref) WHERE (channel_endpoint_id IS NOT NULL)'],
+];
+const p07SettingsTriggers: readonly (readonly [table: string, trigger: string, fn: string])[] = [
+  ['reference_entry_versions', 'reference_entry_versions_system_guard', 'reference_entry_versions_system_guard'],
+];
+// 026 adds the channel owner column to the exact consent grant surface.
+const p07ConsentGrants = {
+  select: ['id', 'session_id', 'channel_endpoint_id', 'document_id', 'document_version_id', 'purpose', 'action',
+    'legal_basis', 'source', 'evidence_ref', 'occurred_at', 'supersedes_id'],
+  insert: ['id', 'session_id', 'channel_endpoint_id', 'document_id', 'document_version_id', 'purpose', 'action',
+    'legal_basis', 'source', 'evidence_ref', 'supersedes_id'],
+  update: [],
+};
+
 // The composite FKs that make a pointer/target meaningful: dropping one would let a row
 // name a foreign version and still look ready, so the exact definition is pinned here.
 const settingsForeignKeys: readonly (readonly [table: string, name: string, needles: readonly string[]])[] = [
@@ -293,10 +339,25 @@ const expectedConstraints = [
   ['outbox_events', 'outbox_events_last_error_code_check', 'c', "CHECK (((last_error_code)::text = ANY ((ARRAY['HANDLER_FAILED'::character varying, 'ATTEMPTS_EXHAUSTED'::character varying])::text[])))"],
 ];
 
+/**
+ * Physical schema families the P03/P05 readiness probe can be asked about.
+ *
+ * `S3` is the historical P05 snapshot: the web consent branch only, a mandatory
+ * reference reviewer, no channel tables. `P07` continues the same chain with the
+ * P07 migrations applied, so exactly the four objects those migrations changed are
+ * expected in their new shape — a web consent index that was NOT recreated, a
+ * nullable session owner, a channel owner branch and a nullable reviewer for
+ * system-provisioned reference entries. The expectations differ only where a
+ * migration really changed the object, so a P07 schema that silently reverted one
+ * of them fails here instead of passing as "ready".
+ */
+export type LegacySchemaProfile = 'S3' | 'P07';
+
 /** Readiness queries execute on the caller's pinned pg connection. */
 export class LegacyReadinessProbes {
   constructor(private readonly client: Pick<Client, 'query'>, private readonly database: string,
-    private readonly authEnabled: boolean, private readonly inspectorRole: 'fixlevelup_runtime' | 'fixlevelup_migrator' = 'fixlevelup_runtime') {}
+    private readonly authEnabled: boolean, private readonly inspectorRole: 'fixlevelup_runtime' | 'fixlevelup_migrator' = 'fixlevelup_runtime',
+    private readonly schemaProfile: LegacySchemaProfile = 'S3') {}
 
   private async raw<Row extends QueryResultRow>(parts: TemplateStringsArray, ...values: unknown[]): Promise<Row[]> {
     // Only static template fragments become SQL; all interpolations are bindings.
@@ -443,33 +504,43 @@ export class LegacyReadinessProbes {
     `;
     const row = rows[0];
     if (!row) { return false; }
+    const p07 = this.schemaProfile === 'P07';
     // 1. Exact physical columns, nullability and type modifiers.
     for (const [table, columns] of Object.entries(settingsColumns)) {
       for (const [column, [type, modifier, notNull]] of Object.entries(columns)) {
+        // Migration 026 makes the consent owner either a session or a channel
+        // account, and 029 lets a system-provisioned reference version omit the
+        // reviewer. Only the P07 family expects that; S3 keeps the strict shape.
+        const expectedNotNull = p07 && ((table === 'consent_records' && column === 'session_id')
+          || (table === 'reference_entry_versions' && column === 'reviewed_by')) ? false : notNull;
         if (!row.columns.some((entry) => entry.table === table && entry.column === column && entry.type === type
-          && entry.type_modifier === modifier && entry.not_null === notNull)) { return false; }
+          && entry.type_modifier === modifier && entry.not_null === expectedNotNull)) { return false; }
       }
     }
     // 2. Every named guard exists, is validated, and its definition still enforces the rule.
-    for (const [table, name, needles] of settingsChecks) {
+    const checks = p07 ? [...settingsChecks, ...p07SettingsChecks] : settingsChecks;
+    for (const [table, name, needles] of checks) {
       const found = row.checks.find((entry) => entry.table === table && entry.name === name);
       if (!found || found.kind !== 'c' || !found.validated
         || !needles.every((needle) => found.definition.includes(needle))) { return false; }
     }
     // 3. The composite FKs that make a pointer/target meaningful must exist and be validated;
     //    a dropped FK would otherwise leave a row naming a foreign version "ready".
-    for (const [table, name, needles] of settingsForeignKeys) {
+    const foreignKeys = p07 ? [...settingsForeignKeys, ...p07SettingsForeignKeys] : settingsForeignKeys;
+    for (const [table, name, needles] of foreignKeys) {
       const found = row.checks.find((entry) => entry.table === table && entry.name === name);
       if (!found || found.kind !== 'f' || !found.validated
         || !needles.every((needle) => found.definition.includes(needle))) { return false; }
     }
     // 4. Unique/partial-unique indexes and their exact definitions.
-    for (const [table, name, definition] of settingsIndexes) {
+    const indexes = p07 ? [...settingsIndexes, ...p07SettingsIndexes] : settingsIndexes;
+    for (const [table, name, definition] of indexes) {
       const found = row.indexes.find((entry) => entry.table === table && entry.name === name);
       if (!found || !found.valid || normalizeIndex(found.definition) !== normalizeIndex(definition)) { return false; }
     }
     // 5. Every guard trigger is enabled and its function is non-delegating and unreachable.
-    for (const [table, trigger, fn] of settingsTriggers) {
+    const triggers = p07 ? [...settingsTriggers, ...p07SettingsTriggers] : settingsTriggers;
+    for (const [table, trigger, fn] of triggers) {
       const found = row.triggers.find((entry) => entry.table === table && entry.name === trigger);
       if (!found || !found.enabled || found.fn !== fn || found.owner !== 'fixlevelup_migrator'
         || found.secdef || !found.config?.includes('search_path=pg_catalog')
@@ -477,7 +548,8 @@ export class LegacyReadinessProbes {
     }
     // 6. Exact column grants: nothing extra, nothing missing, no table-level privilege,
     //    no REFERENCES/grant option and no DELETE/TRUNCATE on any of these tables.
-    for (const [table, spec] of Object.entries(settingsGrants)) {
+    const grants = p07 ? { ...settingsGrants, consent_records: p07ConsentGrants } : settingsGrants;
+    for (const [table, spec] of Object.entries(grants)) {
       const granted = row.grants.filter((entry) => entry.table === table);
       const pick = (flag: 'readable' | 'insertable' | 'updatable') =>
         granted.filter((entry) => entry[flag]).map((entry) => entry.column).sort();
@@ -587,7 +659,8 @@ export class LegacyReadinessProbes {
   async catalogManagementReady(): Promise<boolean> {
     const m = await this.measureCatalogManagement();
     return m?.compatible === true && (m.metadata === '00a7323a31b502c1bb375aa3ca84cdc570da9bbffd4b87da5e4e0c463964725c'
-      || m.metadata === S3_CATALOG_PIN);
+      || m.metadata === S3_CATALOG_PIN
+      || (this.schemaProfile === 'P07' && m.metadata === P07_CATALOG_PIN));
   }
 
   async measureCatalogManagement() {

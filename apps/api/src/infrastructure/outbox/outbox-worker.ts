@@ -3,11 +3,14 @@ import type { OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import { ConfigurationError } from '../../runtime/config.js';
 import { RuntimeDatabase } from '../database/runtime-database.js';
 import type { DatabaseConfig } from '../database/runtime-database.js';
-import { requireRuntimeAuthorization } from '../admission/pool-guard.js';
+import { admittedPool, requireRuntimeAuthorization } from '../admission/pool-guard.js';
+import type { GuardedPool } from '../admission/pool-guard.js';
 import type { ProcessAuthorization } from '../admission/process-admission.js';
 import { SafeLogger } from '../../runtime/safe-logger.js';
 import { OutboxStore } from './outbox-store.js';
 import type { OutboxLease } from './outbox-store.js';
+import { runPreliminaryMaintenance } from '../database/preliminary-maintenance.js';
+import type { PreliminaryKeyAvailability } from '../database/preliminary-maintenance.js';
 
 export type OutboxHandler = (lease: OutboxLease, signal: AbortSignal) => Promise<void>;
 
@@ -16,6 +19,8 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly owner = randomUUID();
   private readonly database: RuntimeDatabase | undefined;
   private readonly store: OutboxStore | undefined;
+  private readonly maintenancePool: GuardedPool | undefined;
+  private nextMaintenanceAt = 0;
   private readonly handlers: ReadonlyMap<string, OutboxHandler>;
   private readonly abort = new AbortController();
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -24,7 +29,8 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
   private shutdown: Promise<void> | undefined;
 
   constructor(config: DatabaseConfig | undefined, private readonly logger: SafeLogger,
-    handlers: ReadonlyMap<string, OutboxHandler> = new Map(), authorization?: ProcessAuthorization) {
+    handlers: ReadonlyMap<string, OutboxHandler> = new Map(), authorization?: ProcessAuthorization,
+    private readonly preliminaryKeys?: PreliminaryKeyAvailability) {
     this.handlers = new Map(handlers);
     if (config) {
       // P05-01 §7: the worker's DB consumers exist only behind a COMPLETED
@@ -34,6 +40,13 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
       requireRuntimeAuthorization(authorization, 'WORKER', config);
       this.database = new RuntimeDatabase(config, false, authorization, 'WORKER');
       this.store = new OutboxStore(config, authorization);
+      if (authorization.admission.binding.profile === 'P07') {
+        this.maintenancePool = admittedPool({ authorization, kind: 'WORKER' }, config, {
+          max: 1, connectionTimeoutMillis: 1000, query_timeout: 2000, statement_timeout: 1000,
+          idleTimeoutMillis: 1000, options: '-c lock_timeout=1000', application_name: 'fixlevelup-intake-maintenance',
+        });
+        this.maintenancePool.on('error', () => { this.logger.event('intake_maintenance_unavailable'); });
+      }
     }
   }
 
@@ -59,6 +72,12 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
     if (!this.database || !this.store) { return; }
     if (!await this.database.ready()) { this.logger.event('outbox_unavailable'); return; }
     if (this.closing) { return; }
+    if (this.maintenancePool && Date.now() >= this.nextMaintenanceAt) {
+      this.nextMaintenanceAt = Date.now() + 60_000;
+      try { await runPreliminaryMaintenance(this.maintenancePool, 50, this.preliminaryKeys); }
+      catch { this.logger.event('intake_maintenance_unavailable'); }
+    }
+    if (this.isClosing()) { return; }
     const lease = await this.store.claim(this.owner, [...this.handlers.keys()]);
     if (!lease) { return; }
     // Shutdown can race the claim commit. Leave that lease to expire; never
@@ -89,7 +108,10 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
     // The process lifecycle supplies the final force-exit deadline for a handler
     // that ignores cancellation. Do not detach a still-running handler/SQL call.
     await this.pending;
-    try { await this.store?.close(); }
-    finally { await this.database?.onModuleDestroy(); }
+    try { await this.maintenancePool?.end(); }
+    finally {
+      try { await this.store?.close(); }
+      finally { await this.database?.onModuleDestroy(); }
+    }
   }
 }

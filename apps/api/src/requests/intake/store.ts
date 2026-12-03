@@ -141,10 +141,29 @@ export async function writeAppliance(client: PoolClient, cfg: Snapshots, request
 }
 
 export async function writePreference(client: PoolClient, requestId: string, id: string, version: number, mode: DispatchBranch,
-  timezone: string, urgency?: P05Urgency, visit?: P05PreferredVisit): Promise<void> {
-  const windows = visit === undefined ? [] : [{ from: visit.from, to: visit.to, timezone }];
+  timezone: string, urgency?: P05Urgency, visit?: P05PreferredVisit,
+  inheritedWindows: readonly P05PreferredVisit[] = []): Promise<void> {
+  const windows = (visit === undefined ? inheritedWindows : [visit]).map(({ from, to }) => ({ from, to, timezone }));
   await client.query(`INSERT INTO foundation.request_preference_revisions(id,request_id,revision,urgency,preferred_windows,contact_mode)
     VALUES ($1,$2,$3,$4,$5::jsonb,$6)`, [id,requestId,version,urgency ?? null,JSON.stringify(windows),mode]);
+}
+
+/**
+ * Preference writer for a channel request (P07-01 §3.3, §4.1 step 19).
+ *
+ * The channel form carries up to seven visit windows, and ALL of them are stored: a
+ * window the customer typed is part of what they asked for, so silently keeping only
+ * the first would lose data the fingerprint still hashes. Each window is stamped with
+ * the request's timezone, so a stored window is unambiguous without a second lookup.
+ *
+ * A wish is not a booking: nothing here creates a visit, a slot or an appointment.
+ */
+export async function writeChannelPreference(client: PoolClient, requestId: string, id: string, version: number,
+  mode: DispatchBranch, timezone: string, windows: readonly { readonly from: string; readonly to: string }[]): Promise<void> {
+  const stored = windows.map((window) => ({ from: window.from, to: window.to, timezone }));
+  await client.query(`INSERT INTO foundation.request_preference_revisions
+      (id,request_id,revision,urgency,preferred_windows,contact_mode)
+    VALUES ($1,$2,$3,NULL,$4::jsonb,$5)`, [id,requestId,version,JSON.stringify(stored),mode]);
 }
 
 export async function modeOf(client: PoolClient, row: RequestRow): Promise<DispatchBranch> {

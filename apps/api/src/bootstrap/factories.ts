@@ -4,6 +4,7 @@ import type { WebAuthConfig } from '../auth/web-auth.config.js';
 import type { TelegramAuthConfig } from '../auth/telegram-auth.config.js';
 import { AppModule } from '../app.module.js';
 import type { DatabaseConfig } from '../infrastructure/database/runtime-database.js';
+import { loadPreliminaryKeyAvailability } from '../infrastructure/database/preliminary-maintenance.js';
 import { WorkerModule } from '../worker.module.js';
 import { ConfigurationError } from '../runtime/config.js';
 import type { RuntimeConfig } from '../runtime/config.js';
@@ -41,7 +42,9 @@ export async function createApi(config: RuntimeConfig, logger: SafeLogger, datab
 export async function createWorker(logger: SafeLogger, database?: DatabaseConfig, admission?: ProcessAuthorization) {
   // P05-01 §7: the worker's DB consumers exist only behind the launch admission.
   if (database && !admission) { throw new ConfigurationError(['LAUNCH_PROOF_TOKEN']); }
+  const preliminaryKeys = admission?.admission.binding.profile === 'P07'
+    ? loadPreliminaryKeyAvailability(process.env) : undefined;
   // Same structural Nest options contract as create() above.
   // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment
-  return NestFactory.createApplicationContext(WorkerModule.register(database, admission), { logger, abortOnError: false });
+  return NestFactory.createApplicationContext(WorkerModule.register(database, admission, preliminaryKeys), { logger, abortOnError: false });
 }

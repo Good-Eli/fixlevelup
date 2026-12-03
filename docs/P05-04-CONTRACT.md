@@ -7,6 +7,10 @@
 P05 HTTP controllers are present only in isolated test composition T;
 release composition R remains free of P05 controllers and routes.
 
+## P07-03 compatibility
+
+The [P07-03 contract](P07-03-CONTRACT.md) extends the workflow in composition T. CompleteChannelLink requires original F authorization and a verified claimant, and is the only new command that moves waiting requests to MANAGER_REVIEW. ConfirmPhoneCallback and the telephone binding command `BindPhoneRequestEndpoint` (D73; a separate `C` command, not the late `BindAdditionalRequestEndpoint`) advance the version and preserve status. Keep the P05 allowlist, legacy workflow pins and existing receipts. The new registry rows and effect guards have separate acceptance checks.
+
 ## Delivered scope
 
 - Canonical F and staff command allowlists: create callback/repair, read own

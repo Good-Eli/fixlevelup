@@ -8,8 +8,20 @@
  * key material is never logged or included in errors.
  */
 
-/** Key purposes are disjoint: a KEK never verifies an HMAC and vice versa. */
-export type KeyPurpose = 'PAYLOAD_KEK' | 'IDEMPOTENCY_HMAC';
+/**
+ * Key purposes are disjoint: a KEK never verifies an HMAC and vice versa.
+ *
+ * `NUMBER_DIGEST` (P07-01) is a third, separate purpose: the phone-number digest
+ * is a lookup key, not an idempotency fingerprint, and it must never share
+ * material with either of the other two — a number digest leaked through one
+ * domain would make every stored number guessable in the other.
+ *
+ * `PRELIMINARY_CODE_HMAC` (P07-03b) is a fourth: the short self-call code is
+ * guessable by construction (it is read aloud on the phone), so its digest must not
+ * share material with the idempotency fingerprint of a command. A leaked code digest
+ * then reveals nothing about any other HMAC domain.
+ */
+export type KeyPurpose = 'PAYLOAD_KEK' | 'IDEMPOTENCY_HMAC' | 'NUMBER_DIGEST' | 'PRELIMINARY_CODE_HMAC';
 
 export interface VersionedKey {
   readonly keyId: string;
@@ -32,6 +44,20 @@ export interface KeyringConfig {
   readonly activeKeyId: string;
   /** Active key of the IDEMPOTENCY_HMAC purpose; new digests use this key. */
   readonly activeHmacKeyId: string;
+  /**
+   * Active key of the NUMBER_DIGEST purpose. Absent until a P07 composition
+   * supplies it, so every existing keyring keeps working unchanged; a number
+   * digest is then simply unavailable rather than silently derived from an
+   * unrelated purpose.
+   */
+  readonly activeNumberDigestKeyId?: string;
+  /**
+   * Active key of the PRELIMINARY_CODE_HMAC purpose. Absent until a P07-03b
+   * composition supplies it, so every existing keyring keeps working unchanged; the
+   * self-call code is then unavailable rather than silently derived from another
+   * purpose.
+   */
+  readonly activePreliminaryCodeKeyId?: string;
 }
 
 const KEY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$/;
@@ -64,12 +90,18 @@ function parseKeys(purpose: KeyPurpose, inputs: readonly KeyInput[]): VersionedK
 export function loadKeyring(input: {
   kek: readonly KeyInput[];
   hmac: readonly KeyInput[];
+  numberDigest?: readonly KeyInput[];
+  preliminaryCode?: readonly KeyInput[];
   activeKekId: string;
   activeHmacKeyId: string;
+  activeNumberDigestKeyId?: string;
+  activePreliminaryCodeKeyId?: string;
 }): KeyringConfig {
   const keys = [
     ...parseKeys('PAYLOAD_KEK', input.kek),
     ...parseKeys('IDEMPOTENCY_HMAC', input.hmac),
+    ...parseKeys('NUMBER_DIGEST', input.numberDigest ?? []),
+    ...parseKeys('PRELIMINARY_CODE_HMAC', input.preliminaryCode ?? []),
   ];
   // Cross-purpose material reuse is forbidden: the same bytes must never
   // appear as a KEK and as an HMAC key (or twice anywhere in the ring).
@@ -82,13 +114,32 @@ export function loadKeyring(input: {
   const activeKek = keys.find((key) => key.purpose === 'PAYLOAD_KEK' && key.keyId === input.activeKekId);
   const activeHmac = keys.find((key) => key.purpose === 'IDEMPOTENCY_HMAC' && key.keyId === input.activeHmacKeyId);
   if (activeKek === undefined || activeHmac === undefined) { throw new KeyringError('MISSING_KEY'); }
-  return Object.freeze({ keys, activeKeyId: activeKek.keyId, activeHmacKeyId: activeHmac.keyId });
+  if (input.activeNumberDigestKeyId !== undefined
+    && !keys.some((key) => key.purpose === 'NUMBER_DIGEST' && key.keyId === input.activeNumberDigestKeyId)) {
+    throw new KeyringError('MISSING_KEY');
+  }
+  if (input.activePreliminaryCodeKeyId !== undefined
+    && !keys.some((key) => key.purpose === 'PRELIMINARY_CODE_HMAC'
+      && key.keyId === input.activePreliminaryCodeKeyId)) {
+    throw new KeyringError('MISSING_KEY');
+  }
+  return Object.freeze({
+    keys,
+    activeKeyId: activeKek.keyId,
+    activeHmacKeyId: activeHmac.keyId,
+    ...(input.activeNumberDigestKeyId === undefined ? {} : { activeNumberDigestKeyId: input.activeNumberDigestKeyId }),
+    ...(input.activePreliminaryCodeKeyId === undefined
+      ? {} : { activePreliminaryCodeKeyId: input.activePreliminaryCodeKeyId }),
+  });
 }
 
 /** The key new writes of `purpose` must use. */
 export function activeKey(ring: KeyringConfig, purpose: KeyPurpose): VersionedKey {
-  const target = purpose === 'PAYLOAD_KEK' ? ring.activeKeyId : ring.activeHmacKeyId;
-  const active = ring.keys.find((key) => key.purpose === purpose && key.keyId === target);
+  const target = purpose === 'PAYLOAD_KEK' ? ring.activeKeyId
+    : purpose === 'IDEMPOTENCY_HMAC' ? ring.activeHmacKeyId
+      : purpose === 'NUMBER_DIGEST' ? ring.activeNumberDigestKeyId
+        : ring.activePreliminaryCodeKeyId;
+  const active = target === undefined ? undefined : ring.keys.find((key) => key.purpose === purpose && key.keyId === target);
   if (active === undefined) { throw new KeyringError('MISSING_KEY'); }
   return active;
 }
@@ -101,4 +152,22 @@ export function keyById(ring: KeyringConfig, purpose: KeyPurpose, keyId: string)
   const key = ring.keys.find((entry) => entry.purpose === purpose && entry.keyId === keyId);
   if (key === undefined) { throw new KeyringError('UNKNOWN_KEY'); }
   return key;
+}
+
+/**
+ * Every key the ring still ACCEPTS for a purpose, active one first.
+ *
+ * A value sealed or digested by an older key must keep verifying for as long as its
+ * row may live, so the readers of a rotating domain ask for the whole accepted set
+ * instead of the active key alone. The order is stable (active first, then by key id)
+ * so a decision never depends on the array order of a configuration file.
+ */
+export function ringKeys(ring: KeyringConfig, purpose: KeyPurpose): readonly VersionedKey[] {
+  const accepted = ring.keys.filter((entry) => entry.purpose === purpose)
+    .sort((left, right) => (left.keyId < right.keyId ? -1 : left.keyId > right.keyId ? 1 : 0));
+  let activeId: string | undefined;
+  try { activeId = activeKey(ring, purpose).keyId; } catch { activeId = undefined; }
+  if (activeId === undefined) { return Object.freeze(accepted); }
+  const active = accepted.filter((entry) => entry.keyId === activeId);
+  return Object.freeze([...active, ...accepted.filter((entry) => entry.keyId !== activeId)]);
 }

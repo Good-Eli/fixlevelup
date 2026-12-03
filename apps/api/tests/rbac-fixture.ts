@@ -10,7 +10,7 @@ import type { PoolClient } from 'pg';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, vi } from 'vitest';
 import { createApi } from '../src/bootstrap/factories.js';
-import { authFixtureMigrations, installPinnedMigrationHistory } from './auth-db-fixture.js';
+import { authFixtureMigrations, installPinnedMigrationHistory, p07FixtureMigrations } from './auth-db-fixture.js';
 import { admitFixture, admitVerifiedTestInstance } from './admission-fixture.js';
 import type { AdmittedHandle } from './admission-fixture.js';
 import { OwnedTestDatabase, fixtureCredentials } from './owned-test-database.js';
@@ -42,7 +42,7 @@ export const grant = (code: string) => ({ code, scope: code.startsWith('staff.se
 
 export class RbacFixture {
   readonly database: string;
-  constructor(private readonly options: { readonly p04?: true } = {}) {
+  constructor(private readonly options: { readonly p04?: true; readonly p07?: boolean } = {}) {
     const prefix = options.p04 === true ? 'fixlevelup_configuration_test' : 'fixlevelup_rbac_test';
     this.database = `${prefix}_${randomBytes(12).toString('hex')}`;
   }
@@ -70,6 +70,9 @@ export class RbacFixture {
   async start(): Promise<void> {
     const name = this.options.p04 === true ? /^fixlevelup_configuration_test_[a-f0-9]{24}$/ : /^fixlevelup_rbac_test_[a-f0-9]{24}$/;
     if (process.env['FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS'] !== '1' || !name.test(this.database)) { throw new Error('Refusing non-isolated DB'); }
+    if (this.options.p07 && (this.options.p04 !== true || process.env['FIXLEVELUP_SYNTHETIC_ORCHESTRATOR'] !== '1')) {
+      throw new Error('P07 composition requires its isolated lab');
+    }
     // Credentials come from the shared fixture policy: lab mode reads only the lab
     // process env, dev mode reads the local tooling env — never the dev `.env`
     // in lab mode, and never a partially-populated lab env fallback.
@@ -92,11 +95,12 @@ export class RbacFixture {
       const actual = await this.db.query<{ db: string }>('SELECT current_database() AS db');
       if (actual.rows[0]?.db !== this.database) { throw new Error('Fixture DB mismatch'); }
       await this.db.query('CREATE SCHEMA foundation AUTHORIZATION fixlevelup_migrator');
-      for (const migration of authFixtureMigrations) { await this.db.query(readFileSync(resolve(root, 'prisma/migrations', migration, 'migration.sql'), 'utf8')); }
+      const migrations = this.options.p07 ? p07FixtureMigrations : authFixtureMigrations;
+      for (const migration of migrations) { await this.db.query(readFileSync(resolve(root, 'prisma/migrations', migration, 'migration.sql'), 'utf8')); }
       // The REAL Prisma history (exact structure + checksums), installed by the
       // migration owner: the runtime role still gets no grant on it, so the
       // legacy readiness predicate keeps proving that runtime cannot read it.
-      await installPinnedMigrationHistory(this.db, authFixtureMigrations);
+      await installPinnedMigrationHistory(this.db, migrations);
       const login = random(); const password = random();
       const { staffId } = await bootstrapFirstAdmin(this.db, { login, password });
       await this.openAdmittedApp(runtimePassword);
@@ -112,7 +116,9 @@ export class RbacFixture {
   private readonly webConfig = { origin, csrfSecret: random(), throttleSecret: random() };
   private async openAdmittedApp(runtimePassword: string): Promise<void> {
     this.admission = process.env['FIXLEVELUP_SYNTHETIC_ORCHESTRATOR'] === '1'
-      ? await admitVerifiedTestInstance(this.db, this.database, { consumerKind: 'API' })
+      ? await admitVerifiedTestInstance(this.db, this.database, this.options.p07
+        ? { consumerKind: 'API', profile: 'P07', expectedMigrations: p07FixtureMigrations }
+        : { consumerKind: 'API' })
       : await admitFixture(this.db, this.database, 'API');
     this.app = await createApi(loadConfig({ NODE_ENV: 'test', APP_HOST: '127.0.0.1', APP_PORT: '0' }), new SafeLogger('api'),
       { ...connection, database: this.database, user: 'fixlevelup_runtime', password: runtimePassword },

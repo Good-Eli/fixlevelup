@@ -7,16 +7,17 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { Client } from 'pg';
 import supertest from 'supertest';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { decodeP05ManualRequest } from '@fixlevelup/p03-contracts/p05';
-import { P05_CAPABILITIES } from '../src/authz/capability.js';
+import type { P07ChannelSubmit, P07Environment } from '@fixlevelup/p03-contracts/p07';
+import { HISTORICAL_P05_CAPABILITIES } from '../src/authz/capability.js';
 import { lockAccessPolicy } from '../src/authz/rbac-lock.js';
 import { hashPassword } from '../src/staff/password.js';
 import { acquireCompanySettingsLock } from '../src/settings/configuration/company-lock.js';
 import { canonicalJson } from '../src/infrastructure/admission/proof.js';
 import { loadKeyring } from '../src/requests/crypto/keyring.js';
 import type { KeyringConfig } from '../src/requests/crypto/keyring.js';
-import { checkedReceipt, writeEffect } from '../src/requests/intake/effects.js';
+import { checkedReceipt, requestRepresentation, writeEffect } from '../src/requests/intake/effects.js';
 import { clonePhonePreference, requestRow, updateRequestRow, writeContact, writePhone, writePreference } from '../src/requests/intake/store.js';
 import { requestEffectsHistoryComplete } from '../src/infrastructure/database/request-phone-history.js';
 import type { RequestOffers, StaffEvidence, StaffEvidencePort } from '../src/requests/intake/basis.js';
@@ -44,6 +45,9 @@ import { ContactSearchIndex } from '../src/requests/search/index.js';
 import { installSearchFixture, rebuildSearchFixture } from './p06-search-fixture.js';
 import { DashboardSnapshots } from '../src/requests/dashboard/snapshots.js';
 import { captureDashboard, dashboardClockSql, dashboardRowsCurrent } from '../src/requests/dashboard/store.js';
+import { createConnection, seedWaitingRequest } from './p07-fixture.js';
+import type { ChannelLinkPorts } from '../src/requests/intake/channel-link.js';
+import { confirmedOriginOwnership } from '../src/requests/identity/continuation.js';
 
 const origin = 'https://crm.example.test';
 const enabled = process.env['FIXLEVELUP_SYNTHETIC_ORCHESTRATOR'] === '1'
@@ -54,6 +58,66 @@ const pub = '/public';
 const commentProof = process.env['FIXLEVELUP_P06_COMMENT_PROOF'] === '1';
 const searchProof = process.env['FIXLEVELUP_P06_SEARCH_PROOF'] === '1';
 const dashboardProof = process.env['FIXLEVELUP_P06_DASHBOARD_PROOF'] === '1';
+const channelProof = process.env['FIXLEVELUP_P07_SUBMIT_PROOF'] === '1';
+const channelCrmProof = channelProof && process.env['FIXLEVELUP_P07_HISTORY_PROOF'] === '1'
+  && process.env['FIXLEVELUP_P07_CRM_PROOF'] === '1' && searchProof && dashboardProof;
+
+/**
+ * The two namespaces of this composition, which are deliberately DIFFERENT values.
+ *
+ * `environment` (see `settings` below) is the ENVELOPE namespace: it namespaces the
+ * payload key slots and is the AAD of every sealed envelope. `channelEnvironment` is
+ * the VERIFIED platform namespace: it must equal `foundation.channel_connections
+ * .environment`, which `createConnection` writes as `SYNTHETIC` by default, and it is
+ * the value `P07ChannelContext['environment']` carries. A composition that fed the
+ * envelope label into a channel context made every number digest and every connection
+ * fence disagree with the database.
+ */
+const T_CHANNEL_ENVIRONMENT: P07Environment = 'SYNTHETIC';
+
+function syntheticTgAdmission(connectionId: string, number: string): Pick<P07ChannelSubmit, 'channel' | 'proof'> {
+  const subject = randomUUID();
+  const now = Date.now();
+  return {
+    channel: { provider: 'TG', connectionId, subject, environment: T_CHANNEL_ENVIRONMENT },
+    proof: { provider: 'TG', connectionId, subject, method: 'SYNTHETIC_TEST', number,
+      payloadSha256: randomBytes(32).toString('hex'), issuedAt: new Date(now - 1000).toISOString(),
+      admission: { receivedAt: new Date(now).toISOString(), validUntil: new Date(now + 60000).toISOString(), fresh: true },
+      senderLink: { kind: 'SYNTHETIC', synthetic: true } },
+  };
+}
+
+/**
+ * The §2.1 readiness port of the T composition.
+ *
+ * P07-06 owns the reviewed readiness-basis read path; until it exists, T records the
+ * basis of record in the SAVED `request_channel_choices` row. The port therefore
+ * resolves a connection only when EVERY input matches that row exactly — provider,
+ * catalog version, option version and the recorded basis id.
+ *
+ * The connection is the one T ITSELF provisioned for this environment, never "the single
+ * ACTIVE connection of this provider". That guess is exactly what the contract forbids:
+ * if the original connection is suspended and a newer one becomes the only ACTIVE row,
+ * the guess silently rebinds the customer to a connection the saved basis never named.
+ * The pinned row must still be ACTIVE and still agree on provider and environment, so a
+ * suspended or replaced connection answers `undefined` instead of falling through to a
+ * substitute.
+ */
+const readinessOfSavedBasis = (pinned: () => string | undefined): ChannelLinkPorts['readiness'] =>
+  async (client, input) => {
+    const { rows: [basis] } = await client.query<{ present: boolean }>(
+      `SELECT true AS present FROM foundation.request_channel_choices
+        WHERE readiness_basis_id=$1 AND provider=$2 AND catalog_version_id=$3 AND option_version_id=$4`,
+      [input.readinessBasisId, input.provider, input.catalogVersionId, input.optionVersionId]);
+    if (basis === undefined) { return undefined; }
+    const connectionId = pinned();
+    if (connectionId === undefined) { return undefined; }
+    const { rows: [row] } = await client.query<{ id: string }>(
+      `SELECT id FROM foundation.channel_connections
+        WHERE id=$1 AND provider=$2 AND environment=$3 AND state='ACTIVE'`,
+      [connectionId, input.provider, T_CHANNEL_ENVIRONMENT]);
+    return row === undefined ? undefined : { connectionId: row.id };
+  };
 
 interface Reply {
   readonly status: number;
@@ -63,7 +127,7 @@ interface Reply {
 }
 interface BrowserForm { readonly sid: string; readonly csrf: string; readonly cookie: string }
 
-describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
+describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProof ? 'P07' : 'S3'}`, () => {
   let base: RbacFixture | undefined;
   let fixture: RequestFixtures;
   let testApp: Awaited<ReturnType<typeof startIsolatedIntake>> | undefined;
@@ -76,6 +140,8 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
   let managed: Awaited<ReturnType<typeof createSyntheticKeySlots>> | undefined;
   let managedComments: Awaited<ReturnType<typeof createSyntheticKeySlots>> | undefined;
   let activeSearch: ContactSearchIndex | undefined;
+  let connectionId: string | undefined;
+  let renewAdminAfter = 0;
   const firstSearchKey = { generation:randomUUID(),key:randomBytes(32) };
   let dashboardClockOffset = 0;
   let launchWithPolicy: (id: string, pins?: ReadonlyMap<string,string>, anchorTtlMs?: number,
@@ -112,16 +178,18 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
   function db() { if (!base) { throw new Error('Missing fixture'); } return base; }
 
   beforeAll(async () => {
-    const lab = new RbacFixture({p04:true});
+    const lab = new RbacFixture({p04:true,p07:channelProof});
     base = lab;
     await lab.start();
+    renewAdminAfter = Date.now() + 10 * 60_000;
+    if (channelProof) { connectionId = (await createConnection(lab.db)).id; }
     fixture = await seedRequestFixtures(lab,{ reviewerId:lab.admin.id });
     historical = await seedPolicyPackage(lab,{ workflowVersion:fixture.workflowVersion });
     expect(fixture.policyMetadataSha256).toBe(REQUEST_POLICY_METADATA_SHA256);
     expect(historical.metadataSha256).toBe(historicalDigest);
     offers = await RequestOfferFixture.attach(lab,{provider:'TG'});
     await lab.db.query(`INSERT INTO foundation.role_permissions(role_id,permission_code,scope_type)
-      SELECT r.id,c,'GLOBAL' FROM foundation.roles r CROSS JOIN unnest($1::text[]) c WHERE r.role_type='SYSTEM' AND r.code='ADMIN'`, [P05_CAPABILITIES]);
+      SELECT r.id,c,'GLOBAL' FROM foundation.roles r CROSS JOIN unnest($1::text[]) c WHERE r.role_type='SYSTEM' AND r.code='ADMIN'`, [HISTORICAL_P05_CAPABILITIES]);
     const dir = mkdtempSync(resolve(tmpdir(),'p05-intake-tls-'));
     try {
       const pem = resolve(dir,'server.pem');
@@ -134,7 +202,11 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
     } finally { rmSync(dir,{recursive:true,force:true}); }
     keyring = loadKeyring({ activeKekId:'test-kek-1',activeHmacKeyId:'test-hmac-1',
       kek:[{keyId:'test-kek-1',secretHex:randomBytes(32).toString('hex')}],
-      hmac:[{keyId:'test-hmac-1',secretHex:randomBytes(32).toString('hex')}] });
+      hmac:[{keyId:'test-hmac-1',secretHex:randomBytes(32).toString('hex')}],
+      ...(channelProof ? { activeNumberDigestKeyId:'test-number-1',
+        numberDigest:[{keyId:'test-number-1',secretHex:randomBytes(32).toString('hex')}],
+        activePreliminaryCodeKeyId:'test-preliminary-1',
+        preliminaryCode:[{keyId:'test-preliminary-1',secretHex:randomBytes(32).toString('hex')}] } : {}) });
     const keys=await createSyntheticKeySlots('p05-isolated');
     managed=keys;
     if (commentProof || searchProof) {
@@ -148,17 +220,37 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
     // Every T instance uses the same exact admitted database and staff proof;
     // package and short-TTL settings are explicit synthetic inputs.
     launchWithPolicy = async (id, pins = supportedPolicies, anchorTtlMs = 600000, matrixOffers, searchKey = firstSearchKey) => {
-      const settings = { ring:keyring,keySlots:keys.slots,environment:'p05-isolated',currentPolicyId:id,
+      const settings = { ring:keyring,keySlots:keys.slots,environment:'p05-isolated',
+        channelEnvironment:T_CHANNEL_ENVIRONMENT,currentPolicyId:id,
         supportedPolicies:pins,formSourceEntryId:fixture.formSourceEntryId };
       const matrix = matrixOffers !== undefined;
       return await startIsolatedIntake({ target:{ host:'127.0.0.1',port:55432,database:lab.database,user:'fixlevelup_runtime',password:fixtureCredentials().runtime },
         authorization:lab.admitted.authorization,tls:{key:staffTlsKey,cert},staff:{origin,csrfSecret:csrf},
+        ...(connectionId === undefined ? {} : { syntheticChannel:context => context.connectionId === connectionId }),
         form:{ origin,csrfKeyring:{current:{keyId:'csrf-t1',secret:randomBytes(32)}},throttleSecret:randomBytes(32),
           groupTtlMs:matrix ? 1800000 : 900000,anchorTtlMs,csrfTtlMs:matrix ? anchorTtlMs : Math.min(300000,anchorTtlMs),
           throttles:{ source:{windowSeconds:600,maxHits:matrix ? 3000 : 300},global:{windowSeconds:600,maxHits:matrix ? 3000 : 300},
             anchor:{windowSeconds:600,maxHits:60} } },
         configure:audit=>({
           ...settings,offers:matrixOffers ?? offers,staffEvidence:evidencePort,
+          ...(channelProof ? { preliminary: {
+            codeTtlMs: 300000, invitationTtlMs: 300000, draftTtlMs: 604800000,
+            limits: { issueSource: 5, issueGlobal: 5, matchStaff: 10, matchCity: 20,
+              invitationIssue: 5, invitationRedeem: 10 },
+            serviceNumber: () => Promise.resolve('+15550100930'),
+            verifyCall: (_client, input) => Promise.resolve(input.callRef === 'synthetic-completed-call'),
+          },
+          channelLink: {
+            linkTtlMs: 600000, claimAttempts: 5,
+            // The synthetic E port of §2.5: T supplies it until P07-06 provisions the
+            // evidence read path. An absent permit leaves the request waiting.
+            permits: () => Promise.resolve({ platform: true, optIn: true }),
+            readiness: readinessOfSavedBasis(() => connectionId),
+          },
+          // §2.4: А1 hands the P07-02 resolver a basis built only from already confirmed
+          // origin/binding evidence, so a claim cannot vouch for itself. T supplies the
+          // production implementation rather than leaving the port unprovisioned.
+          ownership: confirmedOriginOwnership() } : {}),
           ...(searchProof && searchKey ? { search:activeSearch = new ContactSearchIndex(audit,'p05-isolated',searchKey.generation,searchKey.key) } : {}),
           ...(dashboardProof ? { dashboard:new DashboardSnapshots(() => performance.now()+dashboardClockOffset) } : {}),
           ...(managedComments ? {comments:{ring:keyring,keySlots:managedComments.slots},contactAudit:createContactAudit(audit)} : {}),
@@ -175,6 +267,16 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
     port = portOf(testApp);
     staffCsrf = csrf;
   },90000);
+
+  beforeEach(async () => {
+    // A full matrix can outlive the 30-minute CRM idle window. Reauthenticate
+    // between cases through the real login flow, leaving per-case expiry intact.
+    if (Date.now() < renewAdminAfter) { return; }
+    const lab = db();
+    const { id,login,password } = lab.admin;
+    lab.admin = await lab.login(id,login,password);
+    renewAdminAfter = Date.now() + 10 * 60_000;
+  });
 
   let staffCsrf: string;
   afterAll(async () => {
@@ -754,7 +856,7 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
       const latestVersion = Number(latest.data()['version']);
       const changed = accepted(await https('POST',`/requests/${requestId}/commands/change-details`,
         {section:'PREFERENCE',urgency:'WITHIN_DAY'},staffMutation(undefined,tag(latest))),200);
-      // The staff receipt carries the new version, not the effect pplied flag.
+      // The staff receipt carries the new version, not the effect applied flag.
       expect(changed.data()).toMatchObject({ id:requestId, version:latestVersion + 1 });
     };
     const revokeContact = async () => {
@@ -783,7 +885,8 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
     const timelinePath = `${path}/events`;
     failure(await https('GET',cardPath),401,'UNAUTHORIZED');
     const card = closed(await https('GET',cardPath,undefined,staff()),200,
-      ['id','publicNumber','type','status','version','createdAt','contactMode','provider','facts','unavailable','canStartReview']);
+      ['id','publicNumber','type','status','version','createdAt','contactMode','provider','facts','unavailable','canStartReview',
+        ...(channelProof ? ['channel'] : [])]);
     expect(card.data()).toMatchObject({ ...created,type:'REPAIR',contactMode:'PHONE',provider:null,canStartReview:true });
     expect(card.data()['facts']).toEqual({source:'Synthetic REQUEST_SOURCE',category:'Synthetic category',district:'Synthetic district',
       urgency:null,coverage:null});
@@ -1742,12 +1845,12 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
         // Reprovision only this fixture's ADMIN rows under RBAC X. The grant guard
         // correctly disallows changing an existing request grant's identity.
         const old=await client.query('DELETE FROM foundation.role_permissions WHERE role_id=$1 AND permission_code=ANY($2::text[])',
-          [adminRole,P05_CAPABILITIES]);
-        expect(old.rowCount).toBe(P05_CAPABILITIES.length);
+          [adminRole,HISTORICAL_P05_CAPABILITIES]);
+        expect(old.rowCount).toBe(HISTORICAL_P05_CAPABILITIES.length);
         const seeded=await client.query(`INSERT INTO foundation.role_permissions(role_id,permission_code,scope_type)
           SELECT $1,c,CASE WHEN $2='MIXED' THEN CASE WHEN c='requests.read' THEN 'GLOBAL' ELSE 'CITY' END ELSE $2 END
-          FROM unnest($3::text[]) c`,[adminRole,mode,P05_CAPABILITIES]);
-        expect(seeded.rowCount).toBe(P05_CAPABILITIES.length);
+          FROM unnest($3::text[]) c`,[adminRole,mode,HISTORICAL_P05_CAPABILITIES]);
+        expect(seeded.rowCount).toBe(HISTORICAL_P05_CAPABILITIES.length);
       });
     };
     const assignCity=async (staffId:string,cityId:string) => {
@@ -1771,9 +1874,9 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
       await acquireCompanySettingsLock(client);
       await client.query('INSERT INTO foundation.service_cities(id,code) VALUES ($1,$2)',[otherCity,`p05-other-${otherCity.slice(0,8)}`]);
       await client.query(`INSERT INTO foundation.role_permissions (role_id,permission_code,scope_type)
-        SELECT $1,c,'CITY' FROM unnest($2::text[]) c ON CONFLICT (role_id,permission_code) DO NOTHING`,[managerRole,P05_CAPABILITIES]);
-      for (const [roleId,codes] of [[full,P05_CAPABILITIES],[readOnly,['requests.read']],
-        [actionOnly,P05_CAPABILITIES.filter(code=>code !== 'requests.read')]] as const) {
+        SELECT $1,c,'CITY' FROM unnest($2::text[]) c ON CONFLICT (role_id,permission_code) DO NOTHING`,[managerRole,HISTORICAL_P05_CAPABILITIES]);
+      for (const [roleId,codes] of [[full,HISTORICAL_P05_CAPABILITIES],[readOnly,['requests.read']],
+        [actionOnly,HISTORICAL_P05_CAPABILITIES.filter(code=>code !== 'requests.read')]] as const) {
         await client.query('INSERT INTO foundation.roles (id,code,name) VALUES ($1,$2,$3)',[roleId,`CUSTOM_F_${roleId.slice(0,8).toUpperCase()}`,'Synthetic P05 HTTP role']);
         await client.query(`INSERT INTO foundation.role_permissions (role_id,permission_code,scope_type)
           SELECT $1,c,'CITY' FROM unnest($2::text[]) c`,[roleId,codes]);
@@ -1888,15 +1991,22 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
     } finally { await updateAdmin('GLOBAL'); }
   },90000);
 
-  // One normative inventory, five bounded HTTPS cases: Vitest's per-case cap
-  // would truncate a single walk. Each witness slice asserts its own oracle-derived
-  // count inside the proof; the expected totals below must sum to the whole matrix.
-  const sliceCells=(index:number) => witnesses.slice(index*6,index*6+6).reduce((sum,w)=>sum+8+(w.origin==='F' ? 3 : 0),0);
+  // One normative inventory, split into bounded HTTPS cases. Vitest's per-case cap
+  // would truncate a single walk. Each witness and role slice asserts its own oracle-
+  // derived count; the expected totals below must sum to the whole matrix.
+  const sliceCells=(index:number) => witnesses.slice(index*3,index*3+3).reduce((sum,w)=>sum+8+(w.origin==='F' ? 3 : 0),0);
   const phases=[
-    ['witnesses-0','F normative HTTPS matrix: lawful states 1/3',sliceCells(0),300000],
-    ['witnesses-1','F normative HTTPS matrix: lawful states 2/3',sliceCells(1),300000],
-    ['witnesses-2','F normative HTTPS matrix: lawful states 3/3',sliceCells(2),300000],
-    ['roles','F normative HTTPS matrix: exact roles and create shapes',5+13+13+13+4,300000],
+    ['witnesses-0','F normative HTTPS matrix: lawful states 1/6',sliceCells(0),300000],
+    ['witnesses-1','F normative HTTPS matrix: lawful states 2/6',sliceCells(1),300000],
+    ['witnesses-2','F normative HTTPS matrix: lawful states 3/6',sliceCells(2),300000],
+    ['witnesses-3','F normative HTTPS matrix: lawful states 4/6',sliceCells(3),300000],
+    ['witnesses-4','F normative HTTPS matrix: lawful states 5/6',sliceCells(4),300000],
+    ['witnesses-5','F normative HTTPS matrix: lawful states 6/6',sliceCells(5),300000],
+    ['roles-admin-global','F normative HTTPS matrix: SYSTEM ADMIN GLOBAL role',5,300000],
+    ['roles-admin-city','F normative HTTPS matrix: SYSTEM ADMIN CITY role',13,300000],
+    ['roles-manager-city','F normative HTTPS matrix: SYSTEM MANAGER CITY role',13,300000],
+    ['roles-custom-city','F normative HTTPS matrix: CUSTOM CITY role',13,300000],
+    ['forms-f','F normative HTTPS matrix: original F creation forms',4,300000],
     ['denials','F normative HTTPS matrix: scope, proof and unmapped-route denials',3*19+8+19+4*10+8+noP05CommandRoutes.length+2,300000],
     ['city-admin-0','CITY-RBAC × state × command: SYSTEM ADMIN CITY states 1/3',6*8,900000],
     ['city-admin-1','CITY-RBAC × state × command: SYSTEM ADMIN CITY states 2/3',6*8,900000],
@@ -1910,6 +2020,19 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
   ] as const;
   it('F normative HTTPS matrix inventory: phases cover every oracle cell exactly once', () => {
     expect(witnesses).toHaveLength(18);
+    const witnessPhases=phases.filter(([phase])=>phase.startsWith('witnesses-'));
+    expect(witnessPhases.map(([phase])=>phase)).toEqual([
+      'witnesses-0','witnesses-1','witnesses-2','witnesses-3','witnesses-4','witnesses-5',
+    ]);
+    expect(witnessPhases.reduce((sum,[, ,cells])=>sum+cells,0)).toBe(18*8+9*3);
+    const rolePhases=phases.filter(([phase])=>phase.startsWith('roles-'));
+    expect(rolePhases.map(([phase])=>phase)).toEqual([
+      'roles-admin-global','roles-admin-city','roles-manager-city','roles-custom-city',
+    ]);
+    expect(rolePhases.reduce((sum,[, ,cells])=>sum+cells,0)).toBe(5+13*3);
+    const fFormsPhase=phases.find(([phase])=>phase==='forms-f');
+    expect(fFormsPhase?.[2]).toBe(4);
+    expect(rolePhases.reduce((sum,[, ,cells])=>sum+cells,0)+(fFormsPhase?.[2] ?? 0)).toBe(48);
     const cityPhases=phases.filter(([phase])=>phase.startsWith('city-'));
     expect(cityPhases.map(([phase])=>phase)).toEqual([
       'city-admin-0','city-admin-1','city-admin-2',
@@ -1918,7 +2041,7 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
     ]);
     expect(cityPhases.reduce((sum,[, ,cells])=>sum+cells,0)).toBe(432);
     expect(new Set(cityPhases.map(([phase])=>phase)).size).toBe(9);
-    expect(sliceCells(0)+sliceCells(1)+sliceCells(2)).toBe(18*8+9*3);
+    expect([0,1,2,3,4,5].reduce((sum,index)=>sum+sliceCells(index),0)).toBe(18*8+9*3);
   });
   for (const [phase,name,expected,budget] of phases) {
     it(name, async () => {
@@ -1936,7 +2059,7 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
       // Reusing the fixed mxtg/mxvk/mxmax names made the second phase collide
       // with the first even though each RequestOfferFixture instance is new.
       const phaseTag=phase.replace(/[^a-z0-9]/gi,'').toLowerCase();
-      if (!/^[a-z0-9]{1,12}$/.test(phaseTag)) { throw new Error('Invalid P05 matrix phase schema tag'); }
+      if (!/^[a-z0-9]{1,32}$/.test(phaseTag)) { throw new Error('Invalid P05 matrix phase schema tag'); }
       const tg=await RequestOfferFixture.attach(db(),{provider:'TG',schema:`p05_offer_fixture_${phaseTag}tg`});
       const vk=await RequestOfferFixture.attach(db(),{provider:'VK',schema:`p05_offer_fixture_${phaseTag}vk`});
       const max=await RequestOfferFixture.attach(db(),{provider:'MAX',schema:`p05_offer_fixture_${phaseTag}max`});
@@ -2184,7 +2307,7 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
 
   it('F lifecycle: post-submit authority, PHONE duplicate and real anchor TTL', async () => {
     // Keep enough live budget for the guarded HTTPS requests before deliberately waiting for expiry.
-    const instance=await launchWithPolicy(fixture.policyId,undefined,25000);
+    const instance=await launchWithPolicy(fixture.policyId,undefined,60000);
     try {
       const targetPort=portOf(instance);
       const call=(method:'GET'|'POST',path:string,body:unknown,headers:Record<string,string>) => https(method,`${pub}${path}`,body,headers,targetPort);
@@ -2256,7 +2379,7 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
       }
       expect(await captureRequest(edge.request_id)).toEqual(afterCancel);
     } finally { await instance.app.close(); }
-  },55000);
+  },120000);
 
   it('F partial: unreadable receipt fails closed over HTTPS without schema drift', async () => {
     const seed=await prepareCallback();
@@ -2418,4 +2541,301 @@ describe.runIf(enabled)('P05 isolated T, real HTTPS and PostgreSQL S3', () => {
       expect(exclusive.nextCursor).toBeNull();
     } finally { client.release(); }
   },180000);
+
+  if (!channelProof) { return; }
+  it('P07 readiness resolves the SAVED basis in the channel namespace, not the envelope one', async () => {
+    if (!connectionId) { throw new Error('Missing synthetic channel connection'); }
+    // A submitted web request whose SAVED channel choice is the basis of record. The
+    // composition digests numbers and fences connections in `channelEnvironment`
+    // (`SYNTHETIC`, the value `createConnection` writes) while its envelopes stay in
+    // `p05-isolated`, so readiness must resolve the very connection the issue path
+    // later compares against — an envelope-namespaced lookup finds nothing.
+    //
+    // The aggregate is written in the CALLER's transaction and rolled back: this case
+    // proves a port, and a committed extra request would perturb the counts the later
+    // composition cases assert on.
+    const holder = await db().db.connect();
+    try {
+      await holder.query('BEGIN');
+      // The unified GEO/CFG writer fence every request/basis write holds (022).
+      await holder.query('SELECT pg_catalog.pg_advisory_xact_lock(734305,1)');
+      const seed = await seedWaitingRequest({
+        basis: (run) => run(holder), cityId: fixture.cityId, cityVersionId: fixture.cityVersionId,
+        policyId: fixture.policyId, staffId: db().admin.id,
+        consentDocumentId: fixture.consentDocumentId,
+        consentDocumentVersionId: fixture.consentDocumentVersionId,
+      }, { provider: 'TG' });
+      const { rows: [choice] } = await holder.query<{ readiness_basis_id: string }>(`SELECT readiness_basis_id
+        FROM foundation.request_channel_choices WHERE request_id=$1`, [seed.requestId]);
+      if (!choice) { throw new Error('Missing saved channel choice'); }
+      const saved = { provider: 'TG' as const, catalogVersionId: seed.catalogVersionId,
+        optionVersionId: seed.optionVersionId, readinessBasisId: choice.readiness_basis_id };
+      // The exact saved basis resolves the connection T provisioned for this namespace.
+      const readiness = readinessOfSavedBasis(() => connectionId);
+      expect(await readiness(holder, saved)).toEqual({ connectionId });
+      // A foreign basis id, catalog version or option version is NOT this saved choice.
+      expect(await readiness(holder, { ...saved, readinessBasisId: randomUUID() })).toBeUndefined();
+      expect(await readiness(holder, { ...saved, catalogVersionId: randomUUID() })).toBeUndefined();
+      expect(await readiness(holder, { ...saved, optionVersionId: randomUUID() })).toBeUndefined();
+      // A SUSPENDED pinned connection is not a basis: the port answers nothing instead of
+      // falling through to whichever other connection happens to be ACTIVE.
+      expect(await readinessOfSavedBasis(() => randomUUID())(holder, saved)).toBeUndefined();
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      holder.release();
+    }
+    // The connection really is provisioned in the CHANNEL namespace, and nothing was
+    // provisioned under the envelope label the defect used to search for.
+    const { rows: [stored] } = await db().db.query<{ environment: string }>(
+      'SELECT environment FROM foundation.channel_connections WHERE id=$1', [connectionId]);
+    expect(stored?.environment).toBe(T_CHANNEL_ENVIRONMENT);
+    expect(await db().count(`SELECT count(*)::int n FROM foundation.channel_connections WHERE environment=$1`,
+      ['p05-isolated'])).toBe(0);
+  }, 60000);
+
+  if (!channelCrmProof) { return; }
+  it('P07 03a composes A1 invitation issue, read, claim and confirmation', async () => {
+    if (!connectionId) { throw new Error('Missing synthetic channel connection'); }
+    // The other offer cases change readiness and availability on the shared offer.
+    const a1Offers = await RequestOfferFixture.attach(db(), { provider: 'TG', schema: 'p05_offer_fixture_a1' });
+    const app = await launchWithPolicy(fixture.policyId, undefined, undefined, a1Offers, null);
+    try {
+      const { service } = app;
+      const a1Port = portOf(app);
+      const form = await issue(a1Port);
+      const fProof = { cookieHeader: form.cookie, selector: form.sid, csrf: form.csrf, source: '127.0.0.1' };
+      const documentVersionId = fixture.consentDocumentVersionId;
+      const created = accepted(await https('POST', `${pub}/repair-requests`, {
+        contact, address, appliance: { categoryId: fixture.categoryId }, fault: { faultIds: [fixture.faultId] },
+        channelSelection: a1Offers.ids,
+        consent: { documentVersionId, evidenceId: await given(form, a1Port), accepted: true },
+      }, mutate(form), a1Port), 201).data();
+      const publicNumber = text(created, 'publicNumber');
+      expect(created).toMatchObject({ status: 'WAITING_TELEGRAM_LINK', version: 1 });
+      const { rows: [request] } = await db().db.query<{ id: string }>(
+        'SELECT id FROM foundation.requests WHERE public_number=$1', [publicNumber]);
+      if (!request) { throw new Error('Missing A1 request'); }
+      const readForm = async () => accepted(await https('GET', `${pub}/request-session`, undefined, proof(form), a1Port), 200);
+      const issueInput = { requestId: request.id, key: randomUUID(), ifMatch: tag(await readForm()) };
+      const link = await service.issueChannelLink(fProof, issueInput);
+      expect(link).toMatchObject({ state: 'PENDING', replayed: false });
+      expect(link.token).toBeTruthy();
+      const target = { requestId: request.id, linkId: link.linkId };
+      expect(await service.readChannelLink(fProof, target)).toMatchObject({ state: 'PENDING', nextAction: 'AWAIT_CLAIM' });
+
+      const admission = syntheticTgAdmission(connectionId, '+15550100938');
+      expect(await service.claimChannelLink({
+        linkId: link.linkId, token: link.token, ...admission, key: randomUUID(), acceptedTerms: true,
+        consentEvidenceRef: randomUUID(), consentDocumentVersionId: documentVersionId,
+      })).toEqual({ accepted: true });
+      const candidate = await service.readChannelLink(fProof, target);
+      expect(candidate).toMatchObject({ state: 'CLAIMED', nextAction: 'CONFIRM', candidateVersion: 1,
+        candidateMask: '+1******0938' });
+      if (candidate.candidateVersion === null || candidate.pairing === null) { throw new Error('Missing A1 pairing'); }
+      const confirmation = { linkId: link.linkId, key: randomUUID(), ifMatch: tag(await readForm()), confirmed: true,
+        candidateVersion: candidate.candidateVersion, pairing: candidate.pairing };
+      const confirmed = await service.confirmChannelLink(fProof, confirmation);
+      expect(confirmed).toEqual({ ...target, publicNumber, state: 'CONFIRMED', status: 'MANAGER_REVIEW', version: 2,
+        replayed: false });
+      expect(await service.confirmChannelLink(fProof, confirmation)).toEqual({ ...confirmed, replayed: true });
+      expect(await service.issueChannelLink(fProof, issueInput)).toEqual({ ...link, token: '', replayed: true });
+      expect(await service.readChannelLink(fProof, target)).toMatchObject({ state: 'CONFIRMED', nextAction: 'NONE' });
+      expect((await readForm()).data()).toEqual({ publicNumber, status: 'MANAGER_REVIEW', version: 2 });
+      expect(await service.readChannelHistory(admission.channel, { cursor: null, limit: 20 })).toEqual({
+        items: [{ publicNumber, clientStatus: 'UNDER_REVIEW' }], nextCursor: null,
+      });
+      expect(await db().count(`SELECT count(*)::int n FROM foundation.request_events
+        WHERE request_id=$1 AND command='CompleteChannelLink'`, [request.id])).toBe(1);
+    } finally { await app.app.close(); }
+  }, 60000);
+
+  it('P07 03b composes the F draft, city queue, conversion and STAFF phone commands', async () => {
+    if (!testApp || !connectionId) { throw new Error('Missing isolated P07 composition'); }
+    const { service } = testApp;
+    const managerId = randomUUID();
+    const role = await db().systemRole('MANAGER');
+    const client = await db().db.connect();
+    try {
+      await client.query('BEGIN');
+      await lockAccessPolicy(client, 'write');
+      await client.query(`INSERT INTO foundation.staff(id,role,employment_state,auth_version)
+        VALUES ($1,'MANAGER','ACTIVE',0)`, [managerId]);
+      await client.query('INSERT INTO foundation.staff_role_assignments(id,staff_id,role_id) VALUES ($1,$2,$3)',
+        [randomUUID(), managerId, role]);
+      await client.query(`INSERT INTO foundation.role_permissions(role_id,permission_code,scope_type)
+        VALUES ($1,'requests.create','CITY') ON CONFLICT (role_id,permission_code) DO NOTHING`, [role]);
+      await client.query('COMMIT');
+    } finally { try { await client.query('ROLLBACK'); } finally { client.release(); } }
+    const credentials = await db().credentials(managerId);
+    await db().db.query(`INSERT INTO foundation.staff_admin_city_assignments(id,staff_id,city_id,granted_by)
+      VALUES ($1,$2,$3,$4)`, [randomUUID(), managerId, fixture.cityId, db().admin.id]);
+    const manager = await db().login(managerId, credentials.login, credentials.password);
+    const managerProof = { kind: 'staff-web' as const, token: manager.token };
+    const adminProof = { kind: 'staff-web' as const, token: db().admin.token };
+    const form = await issue();
+    const fProof = { cookieHeader: form.cookie, selector: form.sid, csrf: form.csrf, source: '127.0.0.1' };
+    const manual = await manualPrepared();
+    const { contact: manualContact, evidenceId, address: draftAddress, appliance, fault } = manual.body;
+    if (manualContact.mode !== 'PHONE') { throw new Error('Missing phone evidence'); }
+    const preferredWindows = [
+      { from: '2031-02-03T08:00:00.000Z', to: '2031-02-03T10:00:00.000Z' },
+      { from: '2031-02-04T08:00:00.000Z', to: '2031-02-04T10:00:00.000Z' },
+    ];
+    const draft = await service.createPreliminary(fProof, { key: randomUUID(), draft: {
+      address: draftAddress, appliance, fault, noCall: true, preferredWindows,
+      consent: { documentVersionId: fixture.consentDocumentVersionId, evidenceId: await given(form) },
+    } });
+    const city = { cityId: fixture.cityId };
+    const queue = await service.listPreliminary(managerProof, { ...city, limit: 10 });
+    expect(queue.items.find((item) => item.preliminaryId === draft.preliminaryId)?.version).toBe(1);
+    await expect(service.matchPreliminary(managerProof, { ...city, code: 'invalid' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await service.matchPreliminary(managerProof, { ...city, code: draft.code })).toMatchObject({ preliminaryId: draft.preliminaryId });
+    expect(await db().count(`SELECT count(*)::int n FROM foundation.intake_preliminary_match_attempts
+      WHERE staff_id=$1 AND outcome='NOT_FOUND'`, [managerId])).toBe(1);
+    const source = (await db().db.query<{ version: string }>(
+      'SELECT current_version_id AS version FROM foundation.reference_entries WHERE id=$1', [fixture.formSourceEntryId])).rows[0];
+    if (!source) { throw new Error('Missing synthetic source'); }
+    const evidenceTarget = canonicalJson({ ...city, cityVersionId: fixture.cityVersionId, sourceVersionId: source.version,
+      operation: 'CreateRepair', key: manual.key });
+    for (const [id, purpose] of [[evidenceId, 'MANUAL_INTAKE'], [manualContact.phoneEvidenceId, 'PHONE_GIVE']] as const) {
+      evidence.set(id, { id, purpose, staffId: managerId, target: evidenceTarget, canonicalIntent: canonicalJson(manual.body),
+        procedureRevision: 'fixture-v1', validUntil: new Date(Date.now() + 300000) });
+    }
+    const redeem = { ...city, key: manual.key, preliminaryId: draft.preliminaryId, code: draft.code,
+      ifMatch: draft.version, evidenceId, contact: manualContact };
+    const converted = await service.redeemPreliminary(managerProof, redeem);
+    expect(await service.redeemPreliminary(managerProof, redeem)).toEqual({ ...converted, replayed: true });
+    expect(await db().count(`SELECT count(*)::int n FROM foundation.request_call_policies
+      WHERE request_id=$1 AND mode='DO_NOT_CALL'`, [converted.requestId])).toBe(1);
+    expect(await db().count(`SELECT jsonb_array_length(p.preferred_windows) AS n
+      FROM foundation.requests r JOIN foundation.request_preference_revisions p
+      ON p.id=r.current_preference_revision_id WHERE r.id=$1`, [converted.requestId])).toBe(2);
+
+    const phoneNumber = '+15550100937';
+    const phone = await manualPrepared(undefined, { ...contact, phone: phoneNumber });
+    phone.authorize();
+    const created = await service.createPhoneIntake(adminProof, { ...city, key: phone.key, body: phone.body });
+    const row = (await db().db.query<{ revision: string }>(`SELECT current_contact_revision_id AS revision
+      FROM foundation.requests WHERE id=$1`, [created.requestId])).rows[0];
+    if (!row) { throw new Error('Missing phone request'); }
+    const path = `/requests/${created.requestId}`;
+    const callback = { requestId: created.requestId, contactRevisionId: row.revision, callRef: 'synthetic-completed-call',
+      ifMatch: tag(accepted(await https('GET', path, undefined, staff()), 200)), key: randomUUID() };
+    expect(await service.confirmPhoneCallback(adminProof, callback)).toMatchObject({ version: 2, replayed: false });
+    await expect(service.issuePhoneLink(adminProof, { ...callback, key: randomUUID() })).rejects
+      .toMatchObject({ code: 'PRECONDITION_FAILED' });
+    const invite = { ...callback, ifMatch: tag(accepted(await https('GET', path, undefined, staff()), 200)), key: randomUUID() };
+    const first = await service.issuePhoneLink(adminProof, invite);
+    const second = await service.issuePhoneLink(adminProof, { ...invite, key: randomUUID() });
+    expect(second.invitationId).not.toBe(first.invitationId);
+    expect(await service.issuePhoneLink(adminProof, invite)).toEqual({ ...first, token: '' });
+
+    const bindingReader = await testApp.filePool.connect();
+    let current;
+    try { current = await requestRow(bindingReader, created.requestId, false); }
+    finally { bindingReader.release(); }
+    if (!current) { throw new Error('Missing phone request for binding'); }
+    const admission = syntheticTgAdmission(connectionId, phoneNumber);
+    const clientHistory = { cursor: null, limit: 20 };
+    await expect(service.readChannelHistory(admission.channel, clientHistory)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    const binding = { invitationId: second.invitationId, token: second.token, ...admission, key: randomUUID(),
+      acceptedTerms: true, consentEvidenceRef: randomUUID(), consentDocumentVersionId: fixture.consentDocumentVersionId,
+      ifMatch: requestRepresentation('C', current, true).etag };
+    const bound = await service.bindPhoneRequestEndpoint(binding);
+    expect(bound).toMatchObject({ requestId: created.requestId, publicNumber: created.publicNumber, status: current.status,
+      version: 3, replayed: false });
+    expect(await service.bindPhoneRequestEndpoint(binding)).toEqual({ ...bound, replayed: true });
+    expect(await service.readChannelHistory(admission.channel, clientHistory)).toEqual({
+      items: [{ publicNumber: bound.publicNumber, clientStatus: 'ACCEPTED' }], nextCursor: null,
+    });
+    expect(await db().count(`SELECT count(*)::int n FROM foundation.request_events
+      WHERE request_id=$1 AND command='BindPhoneRequestEndpoint'`, [created.requestId])).toBe(1);
+  }, 75000);
+
+  it('P07 A2 reaches own history, CRM and a persisted staff review', async () => {
+    if (!testApp || !connectionId) { throw new Error('Missing isolated P07 composition'); }
+    const app = testApp;
+    const now = Date.now();
+    const subject = randomUUID();
+    const name = 'Synthetic channel acceptance';
+    const input: P07ChannelSubmit = {
+      channel: { provider:'TG', connectionId, subject, displayName:name, environment:'SYNTHETIC' },
+      proof: { provider:'TG', connectionId, subject, method:'SYNTHETIC_TEST', number:'+15550100939',
+        payloadSha256:randomBytes(32).toString('hex'), issuedAt:new Date(now - 1000).toISOString(),
+        admission:{ receivedAt:new Date(now).toISOString(), validUntil:new Date(now + 60000).toISOString(), fresh:true },
+        senderLink:{ kind:'SYNTHETIC', synthetic:true } },
+      idempotencyKey:randomUUID(),
+      form: { appliance:{ categoryId:fixture.categoryId }, fault:{ faultIds:[fixture.faultId] },
+        address:{ street:'Synthetic channel address', building:'1' }, noCall:true,
+        consent:{ documentVersionId:fixture.consentDocumentVersionId, evidenceRef:randomUUID() } },
+    };
+    const query = { cursor:null, limit:20 };
+    const submissions = await Promise.all([app.service.submitChannel(input), app.service.submitChannel(input)]);
+    const created = submissions.find(result => !result.replayed);
+    if (!created) { throw new Error('Missing first channel result'); }
+    expect(submissions.find(result => result.replayed)).toEqual({ ...created,replayed:true });
+    expect(created).toMatchObject({ clientStatus:'ACCEPTED', version:1 });
+    expect(await app.service.readChannelHistory(input.channel,query)).toEqual({
+      items:[{publicNumber:created.publicNumber,clientStatus:'ACCEPTED'}], nextCursor:null,
+    });
+    await expect(app.service.readChannelHistory({ ...input.channel,subject:randomUUID() },query))
+      .rejects.toMatchObject({ code:'NOT_FOUND' });
+
+    const resultItems = (data: Record<string,unknown>) => {
+      const value = data['items'];
+      if (!Array.isArray(value)) { throw new Error('Missing CRM items'); }
+      return value.map(record);
+    };
+    const registry = accepted(await https('GET','/requests?provider=TG',undefined,staff()),200).data();
+    const item = resultItems(registry).find(row => row['publicNumber'] === created.publicNumber);
+    if (!item) { throw new Error('Missing channel request in the registry'); }
+    const id = text(item,'id');
+    const path = `/requests/${id}`;
+    await grantContactFixture(db(),db().admin.id,fixture.cityId);
+    const search = async (kind: 'name' | 'number' | 'phone', value: string) => resultItems(accepted(
+      await https('POST','/requests/search',{kind,query:value},{ ...staff(),'X-Auth-Request':'1' }),200).data());
+    expect(await search('number',created.publicNumber)).toEqual([expect.objectContaining({id})]);
+    expect(await search('name',name)).toEqual([expect.objectContaining({id})]);
+    expect(await search('phone',input.proof.number)).toEqual([]);
+    const dashboard = accepted(await https('GET','/crm/dashboard',undefined,staff()),200).data();
+    const metric = record(record(dashboard['metrics'])['newRequests']);
+    const queue = accepted(await https('GET',text(metric,'href').slice(4),undefined,staff()),200).data();
+    expect(queue['refreshed']).toBe(false);
+    expect(queue['snapshot']).toEqual(dashboard);
+    expect(resultItems(queue)).toContainEqual(expect.objectContaining({id}));
+    const card = accepted(await https('GET',`${path}/card`,undefined,staff()),200);
+    expect(card.data()).toMatchObject({ id, provider:'TG', channel:{ provider:'TG' }, status:'NEW', canStartReview:true });
+    expect(resultItems(accepted(await https('GET',`${path}/events`,undefined,staff()),200).data())).toEqual([
+      expect.objectContaining({actorKind:'C',actorChannel:'TG',command:'CreateRepair',version:1}),
+    ]);
+    const commandTag = card.headers['x-command-etag'];
+    if (typeof commandTag !== 'string') { throw new Error('Missing staff command validator'); }
+    await withHttpMatrixActors(db(),fixture.cityId,async actors => {
+      const wrong = {Cookie:actors.wrong.cookie};
+      failure(await https('GET',`${path}/card`,undefined,wrong),404,'NOT_FOUND');
+      const csrf = createHmac('sha256',staffCsrf).update('web-auth-csrf\0').update(actors.wrong.token).digest('base64url');
+      failure(await https('POST',`${path}/commands/start-review`,{}, {
+        ...wrong, 'X-CSRF-Token':csrf, 'Idempotency-Key':randomUUID(), 'If-Match':commandTag,
+      }),404,'NOT_FOUND');
+    });
+    const started = accepted(await https('POST',`${path}/commands/start-review`,{},staffMutation(undefined,commandTag)),200);
+    expect(started.data()).toMatchObject({ status:'MANAGER_REVIEW', version:2 });
+    expect((await app.service.readChannelHistory(input.channel,query)).items).toEqual([
+      { publicNumber:created.publicNumber, clientStatus:'UNDER_REVIEW' },
+    ]);
+    expect(await app.service.submitChannel(input)).toEqual({ ...created,replayed:true });
+
+    const holder = await db().db.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT pg_advisory_xact_lock(foundation.p07_connection_lock_key($1))',[connectionId]);
+      await holder.query("UPDATE foundation.channel_connections SET state='SUSPENDED' WHERE id=$1",[connectionId]);
+      const { rows:[backend] } = await holder.query<{ pid:number }>('SELECT pg_backend_pid() AS pid');
+      if (!backend) { throw new Error('Missing suspension backend'); }
+      const read = app.service.readChannelHistory(input.channel,query).catch((error: unknown) => error);
+      await waitForRequestLock(backend.pid,1);
+      await holder.query('COMMIT');
+      expect(await read).toMatchObject({ code:'NOT_FOUND' });
+    } finally { try { await holder.query('ROLLBACK'); } finally { holder.release(); } }
+  },60000);
 });

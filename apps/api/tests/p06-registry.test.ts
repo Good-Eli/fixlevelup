@@ -59,6 +59,14 @@ describe('P06 registry candidate read', () => {
     expect(query).toHaveBeenCalledTimes(2);
   });
 
+  it('uses the historical provider field and avoids P07 relations on S3', async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [] });
+    const client = { query } as unknown as PoolClient;
+    await readVisibleRegistry(client, city, parse('provider=TG'), undefined);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('channel.provider = $2'), [city.cityId, 'TG', 31]);
+    expect(query).not.toHaveBeenCalledWith(expect.stringContaining('foundation.request_channel_origins'), expect.any(Array));
+  });
+
   it('scans past a full batch of hidden rows and derives the cursor only from visible rows', async () => {
     const createdAt = '2026-11-17T00:00:00.123456Z';
     const validUntil = new Date('2026-11-18T00:00:00.000Z');

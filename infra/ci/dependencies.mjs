@@ -312,6 +312,36 @@ export function normalizeAudit(value, exitStatus = 0) {
     counts[level] = vulnerabilities[level];
   }
   const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+  const advisoryEntries = Object.entries(value.advisories).map(([key, advisory]) => {
+    const moduleName = typeof advisory?.module_name === 'string'
+      && /^(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+$/u.test(advisory.module_name)
+      ? advisory.module_name : null;
+    const severity = levels.includes(advisory?.severity) ? advisory.severity : null;
+    const url = typeof advisory?.url === 'string' ? advisory.url : '';
+    const identifier = /\b(?:GHSA-[0-9A-Za-z-]+|CVE-\d{4}-\d{4,})\b/u.exec(url)?.[0]
+      ?? (Number.isSafeInteger(advisory?.id) ? String(advisory.id)
+        : (/^\d+$/u.test(key) ? key : null));
+    const vulnerableRange = [advisory?.vulnerable_versions, advisory?.range]
+      .find((item) => typeof item === 'string' && item.length <= 256
+        && /^[0-9A-Za-z.*<>=~^|+ -]+$/u.test(item)) ?? null;
+    const patchedRange = typeof advisory?.patched_versions === 'string'
+      && advisory.patched_versions.length <= 256
+      && /^[0-9A-Za-z.*<>=~^|+ -]+$/u.test(advisory.patched_versions)
+      ? advisory.patched_versions : null;
+    const affectedVersions = [...new Set((Array.isArray(advisory?.findings) ? advisory.findings : [])
+      .map((finding) => finding?.version)
+      .filter((version) => typeof version === 'string'
+        && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.test(version)))].sort();
+    return {
+      id: identifier,
+      package: moduleName,
+      severity,
+      vulnerableRange,
+      patchedRange,
+      affectedVersions,
+      fixAvailable: typeof advisory?.fixAvailable === 'boolean' ? advisory.fixAvailable : null,
+    };
+  }).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b), 'en'));
   const advisoryCount = Object.keys(value.advisories).length;
   const dependencyCounts = {};
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'totalDependencies']) {
@@ -320,7 +350,7 @@ export function normalizeAudit(value, exitStatus = 0) {
   }
   // Nonzero + no findings is a tool/registry failure, never a clean audit.
   if (exitStatus !== 0 && total === 0 && advisoryCount === 0) {fail('pnpm audit failed without a complete result', 'tooling');}
-  return { counts, advisoryCount, ...dependencyCounts, clean: total === 0 && advisoryCount === 0 && exitStatus === 0 };
+  return { counts, advisoryCount, advisories: advisoryEntries, ...dependencyCounts, clean: total === 0 && advisoryCount === 0 && exitStatus === 0 };
 }
 
 function audit(root) {

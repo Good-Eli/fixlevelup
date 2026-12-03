@@ -17,16 +17,18 @@ describe('server permission contracts are not grants', () => {
     expect(GEO_CAPABILITIES).toEqual(['geography.read', 'geography.manage', 'geography.publish',
       'staff.geography.read', 'staff.geography.manage']);
     expect(P03_CAPABILITIES).toHaveLength(18);
-    expect(new Set(PERMISSION_CODES).size).toBe(52);
+    expect(new Set(PERMISSION_CODES).size).toBe(53);
     expect(P04_CAPABILITIES).toEqual(['catalog.read', 'catalog.manage', 'pricing.rules.read', 'pricing.rules.manage',
       'pricing.read', 'pricing.manage', 'content.externalreviews.read', 'content.externalreviews.manage', 'content.externalreviews.publish']);
     expect(P04_CAPABILITIES.every((code) => isPermissionCode(code) && isP04Capability(code)
       && !isCapability(code) && !isGeoCapability(code) && !(P03_CAPABILITIES as readonly string[]).includes(code))).toBe(true);
     expect(P03_CAPABILITIES.every((code) => !isCapability(code) && !isGeoCapability(code))).toBe(true);
-    // P05 request processing is a closed, disjoint domain contract: seven ordinary codes,
-    // never part of the staff dictionary, geography, P03 or P04, and never protected.
+    // P05 request processing is a closed, disjoint domain contract: the seven ordinary
+    // codes plus the derived-only queue code of P07-03b, never part of the staff
+    // dictionary, geography, P03 or P04, and never protected.
     expect(P05_CAPABILITIES).toEqual(['requests.read', 'requests.create', 'requests.review',
-      'requests.coverage.assess', 'requests.contact.manage', 'requests.ready', 'requests.cancel']);
+      'requests.coverage.assess', 'requests.contact.manage', 'requests.ready', 'requests.cancel',
+      'requests.preliminary.read']);
     expect(P05_CAPABILITIES.every((code) => isPermissionCode(code) && isP05Capability(code)
       && !isCapability(code) && !isGeoCapability(code) && !isP04Capability(code)
       && !(P03_CAPABILITIES as readonly string[]).includes(code))).toBe(true);

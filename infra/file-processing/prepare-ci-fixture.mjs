@@ -7,6 +7,7 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirS
 import { resolve, join } from 'node:path';
 import { DECODER_CONFIG_SHA, DECODER_INDEX_SHA, DECODER_PLATFORM_SHA, SCANNER_CONFIG_SHA,
   SCANNER_INDEX_SHA, SCANNER_PLATFORM_SHA, syntheticSnapshotDigest } from './docker-test-launcher.mjs';
+import { parseClamAvDefinitionsEpoch } from './definitions-epoch.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const cacheRoot = resolve(root, 'node_modules/.cache/p0304cde');
@@ -238,10 +239,7 @@ try {
     if (!/Verification OK\./u.test(info)) { throw new Error('ClamAV signature verification failed for ' + file); }
   }
   const version = clamscan(['--version']).trim();
-  const match = /^ClamAV 1\.4\.7\/(\d+)\/([A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \d{4})$/mu.exec(version);
-  if (!match?.[1] || !match[2]) { throw new Error('Pinned scanner returned an unknown definitions epoch'); }
-  const builtAtMs = Date.parse(match[2] + ' UTC');
-  if (!Number.isFinite(builtAtMs)) { throw new Error('ClamAV definitions build timestamp is invalid'); }
+  const definitionsEpoch = parseClamAvDefinitionsEpoch(version);
   const defsSha256 = await syntheticSnapshotDigest(snapshotDir);
   const descriptor = {
     snapshotDir,
@@ -249,7 +247,7 @@ try {
       engineVersion: '1.4.7',
       engineImageSha256: SCANNER_PLATFORM_SHA.slice(7),
       defsSha256,
-      defsBuiltAt: new Date(builtAtMs).toISOString(),
+      defsBuiltAt: definitionsEpoch.builtAt,
     },
     imageIdentity: {
       scannerConfigSha256: SCANNER_CONFIG_SHA.slice(7),
@@ -262,7 +260,7 @@ try {
     scanner: {
       cpuMilli: 1000, memoryMiB: 1200, pids: 32, tmpfsMiB: 32, wallMs: 45000,
       maxFileBytes: 1048576, maxScanBytes: 8388608, maxFiles: 64, maxRecursion: 8,
-      dailyRevision: Number(match[1]),
+      dailyRevision: definitionsEpoch.revision,
     },
     decoder: { cpuMilli: 1000, memoryMiB: 512, pids: 32, tmpfsMiB: 32, wallMs: 10000 },
   };

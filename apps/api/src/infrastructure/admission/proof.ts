@@ -10,7 +10,20 @@
 import { createHash, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 
 export type ConsumerKind = 'API' | 'WORKER' | 'TEST';
-export type ProofProfile = 'S0' | 'S1' | 'S2' | 'S3';
+/**
+ * Physical schema families a launch proof may name. `S0`–`S3` are the historical
+ * P05 snapshots and keep their pins; `P07` continues the same chain with the P07
+ * migrations and is verified by its own profile probe.
+ */
+export type ProofProfile = 'S0' | 'S1' | 'S2' | 'S3' | 'P07';
+
+/**
+ * The ONE list of admissible profiles. Both the proof decoder and the operator
+ * admission loader read it from here: a second, hand-maintained copy is how a new
+ * profile becomes unreachable — the proof validates it, but `LAUNCH_PROFILE` is
+ * rejected before the profile is ever verified.
+ */
+export const PROOF_PROFILES: readonly ProofProfile[] = Object.freeze(['S0', 'S1', 'S2', 'S3', 'P07']);
 
 /** Exact identity the proof binds to the configured connection endpoint. */
 export interface LaunchProofTargetIdentity {
@@ -137,7 +150,7 @@ export function proofDigestOf(payload: LaunchProofPayload): string {
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const digestPattern = /^[0-9a-f]{64}$/;
 const consumerKinds: readonly ConsumerKind[] = ['API', 'WORKER', 'TEST'];
-const profiles: readonly ProofProfile[] = ['S0', 'S1', 'S2', 'S3'];
+const profiles: readonly ProofProfile[] = PROOF_PROFILES;
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) { return undefined; }
