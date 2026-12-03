@@ -28,6 +28,8 @@
 
 **Gitleaks finding классифицирована:** repo/history report указывали на один и тот же источник — `apps/api/tests/p07-channel-link-unit.test.ts:72`, history commit `d087ebc1bdd9cc75bd38d777187500b4e2aa7a53`. Строка содержала синтетический UUID `ffffffff-6a1b-4c56-9f8e-3c2d1a4b5c6d`, не credential. В текущем tree он заменён на другой валидный UUID без длинной повторяющейся hex-последовательности. Для исторического blob добавлено отдельное history-only исключение, строго привязанное к commit/path/line/rule и SHA-256 `23f865f5467ec9b79aeb6feef75f1e79b149a21733c7f46b3c2c7c7befd6c38a`; оно не распространяется на working tree, другие commits или копии файла.
 
+**Owner approval:** третье history-only исключение — предложение по точному историческому synthetic test UUID, а не уже полученное одобрение владельца. Оно не применяется к текущему дереву и другим commits. Требуется явное подтверждение владельца перед приёмкой security gate.
+
 **Открытый блокер:** Gitleaks должен повторно пройти на новом exact SHA. Исключение уже классифицировано по содержимому как test-only false positive, но чистый результат сканера пока не доказан.
 
 **Последующий run `47037201020` на предшествующем SHA `0aa57f7` подтвердил два дополнительных инфраструктурных дефекта: offer fixture schema suffix 16 символов и два старых deep-equality ожидания без `locations`. Оба исправлены на текущем candidate вместе с классификацией Gitleaks false positive.** Новый exact-SHA run для текущей вершины ещё не завершён; P07-03a/03b не приняты до полного Gate, чистого secret scan, миграций/restore, P07 DB, HTTPS matrix, lint/typecheck/build и browser proof.

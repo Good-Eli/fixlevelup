@@ -7,9 +7,9 @@ import { pathToFileURL } from 'node:url';
 
 // Gitleaks' default rules are pinned by the checksummed 8.30.1 binary. Never use
 // a repository baseline, custom allowlist or ambient GITLEAKS_* override.
-// Three owner-approved false positives are declared in .gitleaksignore. The first two
-// are migration-name lists; the third is a synthetic UUID in an old unit-test blob.
-// Each approval is bound to one
+// Two existing owner-approved false positives and one proposed historical test-fixture
+// exception are declared in .gitleaksignore. The third is a synthetic UUID in one old blob;
+// it remains subject to explicit owner acceptance. Each record is bound to one
 // immutable commit/path/line/rule and to the SHA-256 of that exact blob, so any
 // edited, relocated, duplicated or differently-committed content stays an
 // unexpected finding. The first applies to the tracked tree and history; the

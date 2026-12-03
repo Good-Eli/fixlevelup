@@ -18,7 +18,7 @@ test('secret scan evidence never retains values, paths or personal Git metadata'
   assert.throws(() => summarizeFindings({}));
   assert.throws(() => summarizeFindings([{ RuleID: 'unsafe\nvalue' }]));
 });
-test('approved exceptions are exactly three immutable fingerprints with blob hashes', () => {
+test('documented scanner exceptions are three immutable fingerprints with blob hashes', () => {
   assert.deepEqual(validateIgnoreDeclaration(`${DECLARATION}\n`), DECLARATION);
   assert.deepEqual(validateIgnoreDeclaration(`${DECLARATION.replace('\n', '\r\n')}\r\n`), DECLARATION);
   assert.deepEqual(APPROVED_EXCEPTIONS.map(exception => exception.fingerprint), [APPROVED_EXCEPTION.fingerprint, HISTORY_EXCEPTION.fingerprint, LINK_UUID_HISTORY_EXCEPTION.fingerprint]);
