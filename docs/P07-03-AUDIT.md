@@ -1,5 +1,34 @@
 # P07-03 — аудит готовности к написанию кода
 
+## Восьмой проход · разбор реального CI run и исправление ошибок sharding · 03.12.2026
+
+**Проверенный запуск:** [46941223801](https://github.com/Good-Eli/fixlevelup/actions/runs/46941223801), checkout SHA `5ac676e9d412ca759f08a00d090fc75499afc0fc`. На момент повторной проверки вершина ветки — `27f7c8b481fd7d3073fdd00d970029c62d4949f5`; между проверенным SHA и этой вершиной были только документационные коммиты. `main` не изменялся.
+
+**Фактические причины FAIL:**
+
+| Область | Наблюдение в run | Причина |
+|---|---|---|
+| P05 matrix — шесть state/CITY shards | Vitest собрал **49** assertions; state shard показывал 2 passed / 47 filtered, CITY shard — 3 passed / 46 filtered. Все эти shards затем отвергнуты checker | В проходе 7 inventory был ошибочно закреплён на 53. Это моя ошибка статического пересчёта: checker не соответствовал реальному collection |
+| P05 normative-staff | Упали четыре role-phase теста: ADMIN GLOBAL, ADMIN CITY, MANAGER CITY, CUSTOM CITY | До RBAC assertions тест завершался на schema-tag guard: `roles-admin-global` и другие нормализованные phase IDs длиннее разрешённых 12 символов. Это регрессия fixture после sharding, а не доказанный дефект RBAC |
+| Linux proof, Linux integration, P06 quality gate | ESLint: `p05-http-matrix-proof.ts:398:9`, `no-unnecessary-condition` | После cast к `keyof typeof roleMatrix` проверка `role !== undefined` типами считается невозможной. Из-за общего lint шага остальные команды этих jobs не дошли до полноценного запуска |
+| P05 migration/API wire | `exact runtime/OpenAPI problem code and status parity` | Runtime уже содержал пять публичных P07 `LINK_*` кодов, а OpenAPI `PROBLEM_STATUS` не был обновлён |
+| Security scan | Repository: 1 неразрешённый `generic-api-key`; history: 3 находки, 2 из них одобрены закреплёнными исключениями, 1 остаётся неразрешённой | Предыдущий отчёт намеренно скрывал даже путь/строку; источник текущей находки по этому артефакту определить нельзя. Исключения не расширялись |
+| P05 acceptance и candidate freeze | Jobs завершились отказом после matrix failure | Это downstream-защиты; не самостоятельные assertions |
+
+**Что прошло:** отдельные P05 full opt-in integration и Browser proof jobs завершились success. Это не компенсирует перечисленные FAIL и не является приёмкой P07-03.
+
+**Исправления в этой редакции ветки:**
+
+1. Matrix checker и его unit fixtures синхронизированы с фактическим inventory **49**, exact selected titles и прежними правилами отказа при пропусках/лишних passing tests сохранены.
+2. Допуск phase tag увеличен до 32 символов. Полные PostgreSQL schema names остаются короче лимита идентификатора PostgreSQL в 63 байта.
+3. Для role map используется runtime guard `Object.hasOwn`, без невозможной для TypeScript проверки после type assertion.
+4. В OpenAPI добавлены те же пять `LINK_*` кодов и HTTP statuses, что уже есть в runtime.
+5. Secret scanner сохраняет только диагностические поля `file/line/rule` и commit для history scan. Добавлены unit tests, что `Secret` и `Match` не попадают в отчёт. Это нужно, чтобы найти источник, а не чтобы разрешить находку.
+
+**Открытый блокер:** secret scan должен быть повторён на новом exact SHA. Если fingerprint останется, надо проверить конкретный путь/строку и устранить ложное срабатывание либо удалить реальный секрет; добавлять новое ignore без доказательства нельзя.
+
+**Статус:** этот проход — remediation к CI, не PASS. Исправленные исходники, checker, contract parity и redacted diagnostics ещё не исполнены на новом SHA в GitHub Actions. P07-03a/03b остаются не приняты до полного exact-SHA Gate, чистого secret scan, миграций/restore, P07 DB, HTTPS matrix, lint/typecheck/build и browser proof.
+
 ## Седьмой проход · CI cancellation, stale matrix checker и safe sharding · 02.12.2026
 
 **Срез:** CI implementation bf73fc2815260b389ff41d581f363a0201714003; прикладные A1/A3 token-order remediation остаются на a4a2f8e3. Ветка всё ещё требует exact-SHA Gate.

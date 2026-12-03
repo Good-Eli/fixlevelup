@@ -2,6 +2,8 @@
 
 Основа проектирования P07 — [сценарии](P07-SCENARIOS.md) и [аудит](P07-AUDIT.md). [Карта спецификаций](P07-capability-map.md) и [план реализации](P07-PLAN.md) описывают состав и приёмку срезов. Подготовка спецификаций не начисляет баллы реализации. TG/VK/MAX используют общий контракт. Регистрация и live-проверки учитываются отдельно по каждой платформе.
 
+**P07-03 CI на 03.12.2026:** проверен run [46941223801](https://github.com/Good-Eli/fixlevelup/actions/runs/46941223801). Найденные CI/contract дефекты устранены: фактический HTTPS inventory закреплён на 49 assertions, role fixture принимает полные phase IDs, lint guard и P05 OpenAPI/runtime parity исправлены. Security scan выявил одну неразрешённую находку; locations будут доступны только в редактированном виде (path/line/rule), без значений. Новый exact-SHA Gate ещё не пройден, поэтому 03a/03b не приняты и общий прогресс остаётся 5/16.
+
 **Статус на 28.11.2026. Исторический exact candidate `ef290da` прошёл полный technical Gate: [run 46122855702](https://github.com/Good-Eli/fixlevelup/actions/runs/46122855702), 13/13 jobs и freeze. Новый commit `58d4782` добавляет точную проверку состава P05 HTTPS matrix и требует собственного PR Gate.** P00–P04 сохраняют ранее
 зафиксированные статусы. **P05 принят владельцем полностью (4/4)** в synthetic
 scope: P05-01 исторически (`f2caab05`), P05-02…P05-04 — 27.11.2026. Владелец
@@ -78,7 +80,7 @@ P15 ░░░░░░░░░░   0%   (production и передача; 1,0 �
 | **P04** | Каталог, цены, CRM | 4 | 4 | 1,4 балла | 4% | ✅ FULL ASTRA P04 — PASS 22.11.2026 |
 | **P05** | Клиенты и заявки | 4 | 4 | 2,4 балла | 7% | ✅ принято владельцем 4/4; ChatGPT PASS — FULL P05 признан эквивалентом Astra |
 | **P06** | CRM: реестр и карточка | 4 | 4 | 1,5 балла | 5% | ✅ owner acceptance 4/4; historical ASTRA PASS; follow-up technical Gate PASS на ef290da; R/restore остаются release gates |
-| **P07** | Каналы TG/VK/MAX | 6 | 0 | 5,5 балла | **17%** | 🟡 P07-01a/b/c и P07-02a/b приняты в T; документы 03 приняты; implementation candidate 03a/03b на ветке `p07/channel-identity-2026-12-01` проверен статически и исправлен до `bf73fc2`: 53-case checker синхронизирован, normative HTTPS разделён на 4 isolated PostgreSQL shards (7 matrix jobs всего); run 46935453619 был cancelled, exact-SHA CI не запущен, owner acceptance отсутствует; принято по-прежнему 5/16; live и адаптеры не начаты |
+| **P07** | Каналы TG/VK/MAX | 6 | 0 | 5,5 балла | **17%** | 🟡 P07-01a/b/c и P07-02a/b приняты в T; документы 03 приняты; implementation candidate 03a/03b на ветке `p07/channel-identity-2026-12-01`; run 46941223801 выявил CI inventory 49 (не 53), role fixture schema-tag guard, lint и OpenAPI/runtime parity ошибки; четыре причины исправлены в текущем remediation, но новый exact-SHA Gate и чистый Gitleaks ещё не подтверждены; принято по-прежнему 5/16; live и адаптеры не начаты |
 | **P08** | Сайт и формы | 2 | 0 | 2,3 балла | 7% | ⬜ не начат |
 | **P09** | Расписание и визиты | 3 | 0 | 4,9 балла | **15%** | ⬜ не начат |
 | **P10** | Mini App мастера | 1 | 0 | 1,5 балла | 5% | ⬜ не начат |

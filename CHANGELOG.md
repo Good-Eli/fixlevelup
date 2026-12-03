@@ -1,5 +1,12 @@
 # История изменений
 
+## 03.12.2026 — P07-03: исправление CI после exact Actions run
+
+- Проверен [run 46941223801](https://github.com/Good-Eli/fixlevelup/actions/runs/46941223801) на SHA `5ac676e9` (ancestor текущей вершины ветки). Причины: фактический Vitest inventory 49 вместо ошибочно закреплённых 53; role phase IDs не проходили schema-tag limit 12; lint error `no-unnecessary-condition`; пять P07 `LINK_*` codes отсутствовали в OpenAPI parity map.
+- Исправлены checker и его unit fixture (49), schema-tag bound (32 при сохранении лимита PostgreSQL identifier), role-map runtime guard и OpenAPI/runtime parity.
+- Secret scan сообщил об одной неразрешённой `generic-api-key` находке в repository scan и одной неразрешённой находке в history scan. Scanner теперь сохраняет только file/line/rule и history commit, без Secret/Match; добавлены regression tests на отсутствие секретного содержимого. Ignore не расширялся; до выяснения source location и чистого повторного скана этот gate открыт.
+- **Статус:** remediation закоммичена в P07 branch; новый exact-SHA Actions run не выполнен, все исправления остаются непроверенными динамически. P07-03a/03b не приняты; P07 остаётся 5/16.
+
 ## 02.12.2026 — P07-03: аудит candidate и исправления до CI Gate
 
 - **Область:** ветка `p07/channel-identity-2026-12-01`; implementation candidate 03a/03b. Код изменён только в этой ветке; `main` не затронут.

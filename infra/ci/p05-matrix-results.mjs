@@ -5,7 +5,7 @@
  */
 import { readFileSync } from 'node:fs';
 
-const INVENTORY = 53;
+const INVENTORY = 49;
 const suites = {
   'normative-state-a': [
     'F normative HTTPS matrix: lawful states 1/6',

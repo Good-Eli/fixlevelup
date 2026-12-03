@@ -2059,7 +2059,7 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
       // Reusing the fixed mxtg/mxvk/mxmax names made the second phase collide
       // with the first even though each RequestOfferFixture instance is new.
       const phaseTag=phase.replace(/[^a-z0-9]/gi,'').toLowerCase();
-      if (!/^[a-z0-9]{1,12}$/.test(phaseTag)) { throw new Error('Invalid P05 matrix phase schema tag'); }
+      if (!/^[a-z0-9]{1,32}$/.test(phaseTag)) { throw new Error('Invalid P05 matrix phase schema tag'); }
       const tg=await RequestOfferFixture.attach(db(),{provider:'TG',schema:`p05_offer_fixture_${phaseTag}tg`});
       const vk=await RequestOfferFixture.attach(db(),{provider:'VK',schema:`p05_offer_fixture_${phaseTag}vk`});
       const max=await RequestOfferFixture.attach(db(),{provider:'MAX',schema:`p05_offer_fixture_${phaseTag}max`});

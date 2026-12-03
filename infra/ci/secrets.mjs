@@ -90,6 +90,7 @@ export function classifyScan(findings, { scope, root = null, exceptions = APPROV
   }
   if (scope === 'repository' && typeof root !== 'string') { throw new Error('Invalid scanner root'); }
   const unexpected = [];
+  const unexpectedLocations = [];
   const approved = new Set();
   for (const finding of findings) {
     assertFinding(finding, scope);
@@ -98,10 +99,21 @@ export function classifyScan(findings, { scope, root = null, exceptions = APPROV
       && item.line === finding.StartLine && item.rule === finding.RuleID
       && (scope !== 'history' || item.commit === finding.Commit));
     const evidenced = exception !== undefined && (perException ? contentMatches[exception.fingerprint] === true : contentMatches);
-    if (exception !== undefined && evidenced && !approved.has(exception.fingerprint)) { approved.add(exception.fingerprint); } else { unexpected.push(finding); }
+    if (exception !== undefined && evidenced && !approved.has(exception.fingerprint)) {
+      approved.add(exception.fingerprint);
+    } else {
+      unexpected.push(finding);
+      unexpectedLocations.push({
+        file: path ?? '<outside-repository>',
+        line: finding.StartLine,
+        rule: finding.RuleID,
+        ...(scope === 'history' ? { commit: finding.Commit } : {}),
+      });
+    }
   }
   const summary = summarizeFindings(unexpected);
-  return { findings: summary.findings, rules: summary.rules, approved: approved.size, raw: findings.length };
+  return { findings: summary.findings, rules: summary.rules, approved: approved.size, raw: findings.length,
+    locations: unexpectedLocations };
 }
 // Only the single validated root declaration may exist. A nested declaration
 // (any case) could hide findings in the directory scan, so it is rejected.

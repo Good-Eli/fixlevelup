@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('./p05-matrix-results.mjs', import.meta.url));
-const inventory = 53;
+const inventory = 49;
 const suites = {
   'normative-state-a': [
     'F normative HTTPS matrix: lawful states 1/6',
@@ -114,14 +114,14 @@ test('fails if a selected title is duplicated or inventory changes', () => {
     assertions.push({ ...first });
   }), 'city-custom');
   assert.equal(duplicate.status, 1);
-  assert.match(duplicate.stderr, /inventory is 53/u);
+  assert.match(duplicate.stderr, /inventory is 49/u);
   assert.match(duplicate.stderr, /required title occurs 2 times/u);
 
   const shrunk = run(makeReport('city-custom', assertions => {
     assertions.pop();
   }), 'city-custom');
   assert.equal(shrunk.status, 1);
-  assert.match(shrunk.stderr, /inventory is 53/u);
+  assert.match(shrunk.stderr, /inventory is 49/u);
 });
 
 test('rejects unknown suites and unexpected test files', () => {

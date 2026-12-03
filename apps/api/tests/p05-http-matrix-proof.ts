@@ -395,7 +395,7 @@ export async function proveHttpMatrix(p:Ports): Promise<number> {
       'roles-custom-city': { scope: 'CUSTOM CITY', actor: actors.custom, builder: actors.custom, adminScope: 'GLOBAL' },
     } as const;
     const role = roleMatrix[p.phase as keyof typeof roleMatrix];
-    if (role !== undefined) {
+    if (Object.hasOwn(roleMatrix, p.phase)) {
       // One authorized grant shape per case: the same cells are covered, but no
       // serial role walk can consume the whole per-case HTTP deadline.
       await actors.setAdminScope(role.adminScope);
