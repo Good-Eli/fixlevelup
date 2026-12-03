@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { classifyScan } from './secrets.mjs';
+import { classifyScan, LINK_UUID_ROTATION_HISTORY_EXCEPTION } from './secrets.mjs';
 
 test('unexpected repository findings expose only path, line and rule metadata', () => {
   const report = classifyScan([{
@@ -41,4 +41,50 @@ test('unexpected history findings include their commit but never secret material
     commit: 'a'.repeat(40),
   }]);
   assert.equal(JSON.stringify(report).includes('synthetic-sentinel'), false);
+});
+
+test('historical UUID fixture exception is limited to its exact commit and fingerprint', () => {
+  const exception = LINK_UUID_ROTATION_HISTORY_EXCEPTION;
+  const exactFinding = {
+    File: exception.path,
+    StartLine: exception.line,
+    RuleID: exception.rule,
+    Commit: exception.commit,
+    Secret: 'synthetic-sentinel',
+    Match: 'synthetic test fixture',
+  };
+  const copiedFinding = { ...exactFinding, Commit: 'a'.repeat(40) };
+  const report = classifyScan([exactFinding, copiedFinding], {
+    scope: 'history',
+    exceptions: [exception],
+    contentMatches: { [exception.fingerprint]: true },
+  });
+  assert.equal(report.raw, 2);
+  assert.equal(report.approved, 1);
+  assert.equal(report.findings, 1);
+  assert.deepEqual(report.locations, [{
+    file: exception.path,
+    line: exception.line,
+    rule: exception.rule,
+    commit: 'a'.repeat(40),
+  }]);
+  assert.equal(JSON.stringify(report).includes('synthetic-sentinel'), false);
+});
+
+test('historical UUID fixture exception requires verified blob evidence', () => {
+  const exception = LINK_UUID_ROTATION_HISTORY_EXCEPTION;
+  const report = classifyScan([{
+    File: exception.path,
+    StartLine: exception.line,
+    RuleID: exception.rule,
+    Commit: exception.commit,
+    Secret: 'synthetic-sentinel',
+    Match: 'synthetic test fixture',
+  }], {
+    scope: 'history',
+    exceptions: [exception],
+    contentMatches: { [exception.fingerprint]: false },
+  });
+  assert.equal(report.approved, 0);
+  assert.equal(report.findings, 1);
 });
