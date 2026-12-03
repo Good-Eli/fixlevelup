@@ -7,8 +7,9 @@ import { pathToFileURL } from 'node:url';
 
 // Gitleaks' default rules are pinned by the checksummed 8.30.1 binary. Never use
 // a repository baseline, custom allowlist or ambient GITLEAKS_* override.
-// Two owner-approved false positives are declared in .gitleaksignore: both lines
-// are migration-name lists, not credentials. Each approval is bound to one
+// Three owner-approved false positives are declared in .gitleaksignore. The first two
+// are migration-name lists; the third is a synthetic UUID in an old unit-test blob.
+// Each approval is bound to one
 // immutable commit/path/line/rule and to the SHA-256 of that exact blob, so any
 // edited, relocated, duplicated or differently-committed content stays an
 // unexpected finding. The first applies to the tracked tree and history; the
@@ -32,7 +33,16 @@ export const HISTORY_EXCEPTION = Object.freeze({
   blobSha256: 'e590d0786b6ad455cdc2a3475a05ecfe9361769ca24facd096b6774cb5d123fa',
   scopes: Object.freeze(['history']),
 });
-export const APPROVED_EXCEPTIONS = Object.freeze([APPROVED_EXCEPTION, HISTORY_EXCEPTION]);
+export const LINK_UUID_HISTORY_EXCEPTION = Object.freeze({
+  fingerprint: 'd087ebc1bdd9cc75bd38d777187500b4e2aa7a53:apps/api/tests/p07-channel-link-unit.test.ts:generic-api-key:72',
+  commit: 'd087ebc1bdd9cc75bd38d777187500b4e2aa7a53',
+  path: 'apps/api/tests/p07-channel-link-unit.test.ts',
+  line: 72,
+  rule: 'generic-api-key',
+  blobSha256: '23f865f5467ec9b79aeb6feef75f1e79b149a21733c7f46b3c2c7c7befd6c38a',
+  scopes: Object.freeze(['history']),
+});
+export const APPROVED_EXCEPTIONS = Object.freeze([APPROVED_EXCEPTION, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION]);
 const DECLARATION = APPROVED_EXCEPTIONS.map(exception => exception.fingerprint).join('\n');
 const RULE = /^[a-z0-9-]{1,100}$/;
 const IGNORE_NAME = '.gitleaksignore';

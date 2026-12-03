@@ -4,19 +4,24 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { collectEvidence, redactJson, summarizeJob } from './evidence.mjs';
-import { APPROVED_EXCEPTION, APPROVED_EXCEPTIONS, HISTORY_EXCEPTION, classifyScan, summarizeFindings, validateIgnoreDeclaration, validateSourcePath } from './secrets.mjs';
+import { APPROVED_EXCEPTION, APPROVED_EXCEPTIONS, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION, classifyScan, summarizeFindings, validateIgnoreDeclaration, validateSourcePath } from './secrets.mjs';
 
 const DECLARATION = APPROVED_EXCEPTIONS.map(exception => exception.fingerprint).join('\n');
+const withoutLocations = (result) => {
+  const summary = { ...result };
+  delete summary.locations;
+  return summary;
+};
 test('secret scan evidence never retains values, paths or personal Git metadata', () => {
   const summary = summarizeFindings([{ RuleID: 'generic-api-key', Secret: 'not-for-artifacts', Match: 'raw', File: '.env', Author: 'private', Email: 'private', Commit: 'raw', Message: 'raw' }]);
   assert.deepEqual(summary, { findings: 1, rules: { 'generic-api-key': 1 } });
   assert.throws(() => summarizeFindings({}));
   assert.throws(() => summarizeFindings([{ RuleID: 'unsafe\nvalue' }]));
 });
-test('approved exceptions are exactly two immutable fingerprints with blob hashes', () => {
+test('approved exceptions are exactly three immutable fingerprints with blob hashes', () => {
   assert.deepEqual(validateIgnoreDeclaration(`${DECLARATION}\n`), DECLARATION);
   assert.deepEqual(validateIgnoreDeclaration(`${DECLARATION.replace('\n', '\r\n')}\r\n`), DECLARATION);
-  assert.deepEqual(APPROVED_EXCEPTIONS.map(exception => exception.fingerprint), [APPROVED_EXCEPTION.fingerprint, HISTORY_EXCEPTION.fingerprint]);
+  assert.deepEqual(APPROVED_EXCEPTIONS.map(exception => exception.fingerprint), [APPROVED_EXCEPTION.fingerprint, HISTORY_EXCEPTION.fingerprint, LINK_UUID_HISTORY_EXCEPTION.fingerprint]);
   for (const exception of APPROVED_EXCEPTIONS) {
     assert.equal(`${exception.commit}:${exception.path}:${exception.rule}:${exception.line}`, exception.fingerprint);
     assert.match(exception.commit, /^[a-f0-9]{40}$/);
@@ -31,6 +36,12 @@ test('approved exceptions are exactly two immutable fingerprints with blob hashe
   assert.equal(HISTORY_EXCEPTION.rule, 'generic-api-key');
   assert.equal(HISTORY_EXCEPTION.blobSha256, 'e590d0786b6ad455cdc2a3475a05ecfe9361769ca24facd096b6774cb5d123fa');
   assert.deepEqual([...HISTORY_EXCEPTION.scopes], ['history']);
+  assert.equal(LINK_UUID_HISTORY_EXCEPTION.commit, 'd087ebc1bdd9cc75bd38d777187500b4e2aa7a53');
+  assert.equal(LINK_UUID_HISTORY_EXCEPTION.path, 'apps/api/tests/p07-channel-link-unit.test.ts');
+  assert.equal(LINK_UUID_HISTORY_EXCEPTION.line, 72);
+  assert.equal(LINK_UUID_HISTORY_EXCEPTION.rule, 'generic-api-key');
+  assert.equal(LINK_UUID_HISTORY_EXCEPTION.blobSha256, '23f865f5467ec9b79aeb6feef75f1e79b149a21733c7f46b3c2c7c7befd6c38a');
+  assert.deepEqual([...LINK_UUID_HISTORY_EXCEPTION.scopes], ['history']);
   for (const text of ['', '\n', `${APPROVED_EXCEPTION.fingerprint}\n`, `${HISTORY_EXCEPTION.fingerprint}\n`,
     `${DECLARATION}\n${APPROVED_EXCEPTION.fingerprint}\n`, `${DECLARATION}\n${HISTORY_EXCEPTION.fingerprint}\n`,
     `${APPROVED_EXCEPTION.fingerprint}\n${HISTORY_EXCEPTION.fingerprint}\n${APPROVED_EXCEPTION.fingerprint}\n`,
@@ -43,7 +54,7 @@ test('approved exceptions are exactly two immutable fingerprints with blob hashe
   assert.throws(() => validateIgnoreDeclaration(null));
   assert.throws(() => validateIgnoreDeclaration(DECLARATION, null));
 });
-test('the repository declares exactly the two approved exceptions', () => {
+test('the repository declares exactly the three approved exceptions', () => {
   assert.equal(validateIgnoreDeclaration(readFileSync(join(import.meta.dirname, '..', '..', '.gitleaksignore'), 'utf8')), DECLARATION);
 });
 test('only the root declaration is accepted, nested ones fail closed', () => {
@@ -64,8 +75,8 @@ test('only evidenced fingerprints are approved, never a file or rule', () => {
   const root = join(tmpdir(), 'fixlevelup-scan-root');
   const dirFinding = { RuleID: 'generic-api-key', StartLine: 203, File: join(root, APPROVED_EXCEPTION.path) };
   const historyFinding = { RuleID: 'generic-api-key', StartLine: 203, File: APPROVED_EXCEPTION.path, Commit: APPROVED_EXCEPTION.commit };
-  const dir = (findings, contentMatches) => classifyScan(findings, { scope: 'repository', root, contentMatches });
-  const history = (findings, contentMatches) => classifyScan(findings, { scope: 'history', contentMatches });
+  const dir = (findings, contentMatches) => withoutLocations(classifyScan(findings, { scope: 'repository', root, contentMatches }));
+  const history = (findings, contentMatches) => withoutLocations(classifyScan(findings, { scope: 'history', contentMatches }));
   assert.deepEqual(dir([dirFinding], true), { findings: 0, rules: {}, approved: 1, raw: 1 });
   assert.deepEqual(history([historyFinding], { [APPROVED_EXCEPTION.fingerprint]: true }), { findings: 0, rules: {}, approved: 1, raw: 1 });
   // No content evidence means no approval, even for a matching fingerprint.
@@ -93,8 +104,8 @@ test('only evidenced fingerprints are approved, never a file or rule', () => {
 test('the historical fixture exception is history only and requires its exact commit', () => {
   const root = join(tmpdir(), 'fixlevelup-history-scan-root');
   const historyFinding = { RuleID: 'generic-api-key', StartLine: 11, File: HISTORY_EXCEPTION.path, Commit: HISTORY_EXCEPTION.commit };
-  const history = (findings, contentMatches) => classifyScan(findings, { scope: 'history', contentMatches });
-  const dir = (findings, contentMatches) => classifyScan(findings, { scope: 'repository', root, contentMatches });
+  const history = (findings, contentMatches) => withoutLocations(classifyScan(findings, { scope: 'history', contentMatches }));
+  const dir = (findings, contentMatches) => withoutLocations(classifyScan(findings, { scope: 'repository', root, contentMatches }));
   assert.deepEqual(history([historyFinding], { [HISTORY_EXCEPTION.fingerprint]: true }), { findings: 0, rules: {}, approved: 1, raw: 1 });
   // A copy in the working tree stays unexpected even with the exact blob hash,
   // because the exception is declared for history only.
