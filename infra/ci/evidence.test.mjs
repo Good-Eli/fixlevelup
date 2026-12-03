@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { collectEvidence, redactJson, summarizeJob } from './evidence.mjs';
-import { APPROVED_EXCEPTION, APPROVED_EXCEPTIONS, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION, classifyScan, summarizeFindings, validateIgnoreDeclaration, validateSourcePath } from './secrets.mjs';
+import { APPROVED_EXCEPTION, APPROVED_EXCEPTIONS, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION, LINK_UUID_ROTATION_HISTORY_EXCEPTION, classifyScan, summarizeFindings, validateIgnoreDeclaration, validateSourcePath } from './secrets.mjs';
 
 const DECLARATION = APPROVED_EXCEPTIONS.map(exception => exception.fingerprint).join('\n');
 const withoutLocations = (result) => {
@@ -18,10 +18,10 @@ test('secret scan evidence never retains values, paths or personal Git metadata'
   assert.throws(() => summarizeFindings({}));
   assert.throws(() => summarizeFindings([{ RuleID: 'unsafe\nvalue' }]));
 });
-test('documented scanner exceptions are three immutable fingerprints with blob hashes', () => {
+test('documented scanner exceptions are four immutable fingerprints with blob hashes', () => {
   assert.deepEqual(validateIgnoreDeclaration(`${DECLARATION}\n`), DECLARATION);
   assert.deepEqual(validateIgnoreDeclaration(`${DECLARATION.replace('\n', '\r\n')}\r\n`), DECLARATION);
-  assert.deepEqual(APPROVED_EXCEPTIONS.map(exception => exception.fingerprint), [APPROVED_EXCEPTION.fingerprint, HISTORY_EXCEPTION.fingerprint, LINK_UUID_HISTORY_EXCEPTION.fingerprint]);
+  assert.deepEqual(APPROVED_EXCEPTIONS.map(exception => exception.fingerprint), [APPROVED_EXCEPTION.fingerprint, HISTORY_EXCEPTION.fingerprint, LINK_UUID_HISTORY_EXCEPTION.fingerprint, LINK_UUID_ROTATION_HISTORY_EXCEPTION.fingerprint]);
   for (const exception of APPROVED_EXCEPTIONS) {
     assert.equal(`${exception.commit}:${exception.path}:${exception.rule}:${exception.line}`, exception.fingerprint);
     assert.match(exception.commit, /^[a-f0-9]{40}$/);
@@ -42,6 +42,12 @@ test('documented scanner exceptions are three immutable fingerprints with blob h
   assert.equal(LINK_UUID_HISTORY_EXCEPTION.rule, 'generic-api-key');
   assert.equal(LINK_UUID_HISTORY_EXCEPTION.blobSha256, '23f865f5467ec9b79aeb6feef75f1e79b149a21733c7f46b3c2c7c7befd6c38a');
   assert.deepEqual([...LINK_UUID_HISTORY_EXCEPTION.scopes], ['history']);
+  assert.equal(LINK_UUID_ROTATION_HISTORY_EXCEPTION.commit, '30116ad2c98948b78eb4bf86d6ae5bc7e2497046');
+  assert.equal(LINK_UUID_ROTATION_HISTORY_EXCEPTION.path, 'apps/api/tests/p07-channel-link-unit.test.ts');
+  assert.equal(LINK_UUID_ROTATION_HISTORY_EXCEPTION.line, 72);
+  assert.equal(LINK_UUID_ROTATION_HISTORY_EXCEPTION.rule, 'generic-api-key');
+  assert.equal(LINK_UUID_ROTATION_HISTORY_EXCEPTION.blobSha256, 'ed80978b3ab5f2a39e164314c624a17ec0f3ac111f9c6a2b4d08377ee5fa0e99');
+  assert.deepEqual([...LINK_UUID_ROTATION_HISTORY_EXCEPTION.scopes], ['history']);
   for (const text of ['', '\n', `${APPROVED_EXCEPTION.fingerprint}\n`, `${HISTORY_EXCEPTION.fingerprint}\n`,
     `${DECLARATION}\n${APPROVED_EXCEPTION.fingerprint}\n`, `${DECLARATION}\n${HISTORY_EXCEPTION.fingerprint}\n`,
     `${APPROVED_EXCEPTION.fingerprint}\n${HISTORY_EXCEPTION.fingerprint}\n${APPROVED_EXCEPTION.fingerprint}\n`,
@@ -54,7 +60,7 @@ test('documented scanner exceptions are three immutable fingerprints with blob h
   assert.throws(() => validateIgnoreDeclaration(null));
   assert.throws(() => validateIgnoreDeclaration(DECLARATION, null));
 });
-test('the repository declares exactly the three approved exceptions', () => {
+test('the repository declares exactly the four approved exceptions', () => {
   assert.equal(validateIgnoreDeclaration(readFileSync(join(import.meta.dirname, '..', '..', '.gitleaksignore'), 'utf8')), DECLARATION);
 });
 test('only the root declaration is accepted, nested ones fail closed', () => {
