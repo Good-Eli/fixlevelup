@@ -9,10 +9,10 @@
 | Область | Наблюдение в run | Причина |
 |---|---|---|
 | P05 matrix — шесть state/CITY shards | Vitest собрал **49** assertions; state shard показывал 2 passed / 47 filtered, CITY shard — 3 passed / 46 filtered. Все эти shards затем отвергнуты checker | В проходе 7 inventory был ошибочно закреплён на 53. Это моя ошибка статического пересчёта: checker не соответствовал реальному collection |
-| P05 normative-staff | Упали четыре role-phase теста: ADMIN GLOBAL, ADMIN CITY, MANAGER CITY, CUSTOM CITY | До RBAC assertions тест завершался на schema-tag guard: `roles-admin-global` и другие нормализованные phase IDs длиннее разрешённых 12 символов. Это регрессия fixture после sharding, а не доказанный дефект RBAC |
+| P05 normative-staff | Упали четыре role-phase теста: ADMIN GLOBAL, ADMIN CITY, MANAGER CITY, CUSTOM CITY | На первом run SHA `5ac676e` `phaseTag` был ограничен 12 символами; после расширения до 32 следующий run `47037201020` дошёл до `RequestOfferFixture.attach`, где `SCHEMA_NAME` всё ещё разрешал только 1–16 символов суффикса. `Invalid offer fixture schema name` возникал до RBAC assertions. Исправлен второй validator до 40 символов; максимальное полное имя остаётся 58 байт, ниже лимита PostgreSQL 63 |
 | Linux proof, Linux integration, P06 quality gate | ESLint: `p05-http-matrix-proof.ts:398:9`, `no-unnecessary-condition` | После cast к `keyof typeof roleMatrix` проверка `role !== undefined` типами считается невозможной. Из-за общего lint шага остальные команды этих jobs не дошли до полноценного запуска |
 | P05 migration/API wire | `exact runtime/OpenAPI problem code and status parity` | Runtime уже содержал пять публичных P07 `LINK_*` кодов, а OpenAPI `PROBLEM_STATUS` не был обновлён |
-| Security scan | Repository: 1 неразрешённый `generic-api-key`; history: 3 находки, 2 из них одобрены закреплёнными исключениями, 1 остаётся неразрешённой | Предыдущий отчёт намеренно скрывал даже путь/строку; источник текущей находки по этому артефакту определить нельзя. Исключения не расширялись |
+| Security scan | Run `47037124532` локализовал один `generic-api-key` в tree и history | Оба совпадения указывали на один и тот же синтетический UUID в `apps/api/tests/p07-channel-link-unit.test.ts:72`, исторический commit `d087ebc1`. Это тестовый UUID, не credential; текущий UUID заменён, старый blob закрыт точным history-only exception с SHA-256. Чистый scan ещё должен быть подтверждён на новом SHA |
 | P05 acceptance и candidate freeze | Jobs завершились отказом после matrix failure | Это downstream-защиты; не самостоятельные assertions |
 
 **Что прошло:** отдельные P05 full opt-in integration и Browser proof jobs завершились success. Это не компенсирует перечисленные FAIL и не является приёмкой P07-03.
@@ -20,16 +20,17 @@
 **Исправления в этой редакции ветки:**
 
 1. Matrix checker и его unit fixtures синхронизированы с фактическим inventory **49**, exact selected titles и прежними правилами отказа при пропусках/лишних passing tests сохранены.
-2. Допуск phase tag увеличен до 32 символов. Полные PostgreSQL schema names остаются короче лимита идентификатора PostgreSQL в 63 байта.
+2. Допуск `phaseTag` увеличен с 12 до 32 символов; после следующего run обнаружено и исправлено второе ограничение `SCHEMA_NAME` в `p05-offer-fixture.ts` (16 → 40 символов). Максимальное полное имя — 58 байт, ниже лимита PostgreSQL в 63 байта.
 3. Для role map используется runtime guard `Object.hasOwn`, без невозможной для TypeScript проверки после type assertion.
 4. В OpenAPI добавлены те же пять `LINK_*` кодов и HTTP statuses, что уже есть в runtime.
-5. Secret scanner сохраняет только диагностические поля `file/line/rule` и commit для history scan. Добавлены unit tests, что `Secret` и `Match` не попадают в отчёт. Это нужно, чтобы найти источник, а не чтобы разрешить находку.
+5. Secret scanner сохраняет только диагностические поля `file/line/rule` и commit для history scan. Найденный UUID — синтетический test input, заменён в текущем tree; добавлено строгое history-only исключение по точному commit/path/line/rule/blob SHA-256. Regression tests подтверждают, что `Secret` и `Match` не попадают в отчёт.
+6. Два старых deep-equality теста `classifyScan` адаптированы к новому диагностическому полю `locations`; отдельно проверяется его безопасная форма.
 
 **Gitleaks finding классифицирована:** repo/history report указывали на один и тот же источник — `apps/api/tests/p07-channel-link-unit.test.ts:72`, history commit `d087ebc1bdd9cc75bd38d777187500b4e2aa7a53`. Строка содержала синтетический UUID `ffffffff-6a1b-4c56-9f8e-3c2d1a4b5c6d`, не credential. В текущем tree он заменён на другой валидный UUID без длинной повторяющейся hex-последовательности. Для исторического blob добавлено отдельное history-only исключение, строго привязанное к commit/path/line/rule и SHA-256 `23f865f5467ec9b79aeb6feef75f1e79b149a21733c7f46b3c2c7c7befd6c38a`; оно не распространяется на working tree, другие commits или копии файла.
 
 **Открытый блокер:** Gitleaks должен повторно пройти на новом exact SHA. Исключение уже классифицировано по содержимому как test-only false positive, но чистый результат сканера пока не доказан.
 
-**Статус:** этот проход — remediation к CI, не PASS. Исправленные исходники, checker, contract parity и redacted diagnostics ещё не исполнены на новом SHA в GitHub Actions. P07-03a/03b остаются не приняты до полного exact-SHA Gate, чистого secret scan, миграций/restore, P07 DB, HTTPS matrix, lint/typecheck/build и browser proof.
+**Последующий run `47037201020` на предшествующем SHA `0aa57f7` подтвердил два дополнительных инфраструктурных дефекта: offer fixture schema suffix 16 символов и два старых deep-equality ожидания без `locations`. Оба исправлены на текущем candidate вместе с классификацией Gitleaks false positive.** Новый exact-SHA run для текущей вершины ещё не завершён; P07-03a/03b не приняты до полного Gate, чистого secret scan, миграций/restore, P07 DB, HTTPS matrix, lint/typecheck/build и browser proof.
 
 ## Седьмой проход · CI cancellation, stale matrix checker и safe sharding · 02.12.2026
 

@@ -52,7 +52,9 @@ import type { RequestFixtureBase } from './p05-request-fixtures.js';
 
 const connection = { host: '127.0.0.1' as const, port: 55432 };
 const DATABASE_NAME = /^fixlevelup_configuration_test_[a-f0-9]{24}$/;
-const SCHEMA_NAME = /^p05_offer_fixture(?:_[a-z0-9]{1,16})?$/;
+// A matrix schema adds a 32-character phase tag and a 2-3 character provider suffix.
+// Prefix (18) + maximum suffix (40) remains below PostgreSQL's 63-byte identifier limit.
+const SCHEMA_NAME = /^p05_offer_fixture(?:_[a-z0-9]{1,40})?$/;
 const PROVIDERS: readonly P05ChannelProvider[] = Object.freeze(['TG', 'VK', 'MAX']);
 const REQUIRED_CHECKS = Object.freeze(['CONFIG', 'CREDENTIAL', 'WEBHOOK', 'TLS', 'ADAPTER'] as const);
 const REQUIRED_CAPABILITIES = Object.freeze(['SERVICE', 'INTERACTIVE', 'BINDING'] as const);

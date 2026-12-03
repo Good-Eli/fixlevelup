@@ -3,9 +3,9 @@
 ## 03.12.2026 — P07-03: исправление CI после exact Actions run
 
 - Проверен [run 46941223801](https://github.com/Good-Eli/fixlevelup/actions/runs/46941223801) на SHA `5ac676e9` (ancestor текущей вершины ветки). Причины: фактический Vitest inventory 49 вместо ошибочно закреплённых 53; role phase IDs не проходили schema-tag limit 12; lint error `no-unnecessary-condition`; пять P07 `LINK_*` codes отсутствовали в OpenAPI parity map.
-- Исправлены checker и его unit fixture (49), schema-tag bound (32 при сохранении лимита PostgreSQL identifier), role-map runtime guard и OpenAPI/runtime parity.
+- Исправлены checker/inventory (49), phaseTag bound (32), отдельный `RequestOfferFixture` schema suffix bound (16 → 40, итоговая длина не более 58 байт), role-map runtime guard, OpenAPI/runtime parity и evidence tests для `locations`.
 - Secret scan показал один и тот же синтетический UUID в `apps/api/tests/p07-channel-link-unit.test.ts:72` в current tree и истории. UUID заменён; старый файл защищён точным history-only исключением, закреплённым за commit/path/line/rule/blob SHA-256. Это не credential. Чистый Gitleaks rerun ещё не подтверждён; broad ignore не добавлялся.
-- **Статус:** remediation закоммичена в P07 branch; новый exact-SHA Actions run не выполнен, все исправления остаются непроверенными динамически. P07-03a/03b не приняты; P07 остаётся 5/16.
+- **Статус:** follow-up run `47037201020` на предшествующем SHA подтвердил проблему offer-fixture schema suffix и два устаревших evidence assertions; они исправлены на текущей вершине candidate. Новый exact-SHA run для этой версии ещё не завершён. P07-03a/03b не приняты; P07 остаётся 5/16.
 
 ## 02.12.2026 — P07-03: аудит candidate и исправления до CI Gate
 
