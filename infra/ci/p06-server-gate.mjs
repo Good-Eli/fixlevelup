@@ -123,10 +123,11 @@ try {
   // shows what actually ran.
   summary.reports.accepted = count(accepted);
   summary.reports.gap = count(gap);
-  // The name filter must keep exactly 11 P06 scenarios out of 42 collected tests:
-  // 31 non-P06 tests and the browser proof (which runs in its own Gate stage) are
-  // skipped. A changed filter or a lost opt-in flag cannot shrink the set quietly.
-  check(accepted, 11, 42, 31, ACCEPTED_REQUIRED);
+  // The name filter must keep exactly 11 P06 scenarios out of 49 collected tests:
+  // 38 non-P06 tests (including the seven added P05 HTTPS-matrix inventory/phase
+  // cases) and the browser proof, which runs in its own Gate stage, are filtered out.
+  // Pin both counts so a changed filter or a lost opt-in flag cannot shrink the set quietly.
+  check(accepted, 11, 49, 38, ACCEPTED_REQUIRED);
   check(gap, 134, 134, 0, GAP_REQUIRED);
   summary.status = 'passed';
   writeFileSync(resolve(results, 'server-summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
