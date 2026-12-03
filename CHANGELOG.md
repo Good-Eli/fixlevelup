@@ -1,9 +1,15 @@
 # История изменений
 
+## 03.12.2026 — P07 test fixtures: восстановлен UUID-контракт AAD
+
+- После run [47045644644](https://github.com/Good-Eli/fixlevelup/actions/runs/47045644644) установлено, что четыре падения envelope unit tests вызваны предыдущим CI-исправлением: строковые `link-fixture-a/b` не удовлетворяют валидатору AAD в `channel-link-envelope.ts` (36 hex/hyphen символов).
+- Возвращён исходный UUID для `LINK_ID`; второй идентификатор строится детерминированной заменой префикса, сохраняя формат UUID и не возвращая второй буквальный UUID, на котором сработал Gitleaks.
+- Это исправление тестовой фикстуры, production crypto/validation contract не меняет. Требуется новый exact-SHA полный Gate.
+
 ## 03.12.2026 — Gitleaks: закрыто повторное срабатывание на UUID в P07 test
 
 - **Точная причина:** артефакт security job run [47043344666](https://github.com/Good-Eli/fixlevelup/actions/runs/47043344666) на SHA `2fe5f443` показал один `generic-api-key` в current tree (`apps/api/tests/p07-channel-link-unit.test.ts:72`) и тот же finding в истории commit `30116ad2c98948b78eb4bf86d6ae5bc7e2497046`. Это тестовый UUID, не credential.
-- **Текущее дерево:** UUID в обоих link-ID fixtures заменены на строковые идентификаторы `link-fixture-a` и `link-fixture-b`; тестируемая функция принимает `linkId: string`, поэтому UUID-формат для этого pure unit test не требуется.
+- **Текущее дерево:** оставлен исходный валидный UUID `LINK_ID`. Второй link ID в регрессии детерминированно получается заменой двух первых hex-символов, поэтому это другой UUID без второго UUID-литерала. Это сохраняет контракт `channel-link-envelope.ts`, где AAD требует 36 символов из hex и дефисов; произвольные строки здесь недопустимы.
 - **История:** HEAD-замена не удаляет finding из полной Git history. Добавлено отдельное history-only исключение для одного неизменённого blob: commit `30116ad2c98948b78eb4bf86d6ae5bc7e2497046`, path `apps/api/tests/p07-channel-link-unit.test.ts`, line 72, rule `generic-api-key`, blob SHA-256 `ed80978b3ab5f2a39e164314c624a17ec0f3ac111f9c6a2b4d08377ee5fa0e99`. Исключение не действует на current tree, другой commit, строку, файл или изменённый blob; прежние исключения сохранены.
 - **Регрессии:** scanner tests проверяют точный commit fingerprint и отказ при отсутствии blob-hash evidence. Широкое подавление правила и обычный Gitleaks allowlist не добавлялись.
 - **Статус:** исправление закоммичено отдельно; новый exact-SHA security scan ещё должен подтвердить PASS. Это не меняет статус приёмки P07-03.

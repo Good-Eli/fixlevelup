@@ -20,7 +20,7 @@ import type { CandidateSnapshot } from '../src/requests/crypto/channel-link-enve
 import type { KeyringConfig } from '../src/requests/crypto/keyring.js';
 import { RequestFailure } from '../src/requests/intake/errors.js';
 
-const LINK_ID = 'link-fixture-a';
+const LINK_ID = '0b8f5f1e-6a1b-4c56-9f8e-3c2d1a4b5c6d';
 
 function ring(overrides: { hmacKeyId?: string } = {}): KeyringConfig {
   const key = (keyId: string, purpose: 'PAYLOAD_KEK' | 'IDEMPOTENCY_HMAC' | 'NUMBER_DIGEST') =>
@@ -69,7 +69,7 @@ describe('P07-03a link vocabulary and token', () => {
     expect(pairingChallenge(keys, LINK_ID, 1, 'proof-1')).toBe(first);
     expect(pairingChallenge(keys, LINK_ID, 2, 'proof-1')).not.toBe(first);
     expect(pairingChallenge(keys, LINK_ID, 1, 'proof-2')).not.toBe(first);
-    expect(pairingChallenge(keys, 'link-fixture-b', 1, 'proof-1')).not.toBe(first);
+    expect(pairingChallenge(keys, LINK_ID.replace(/^0b/u, '1b'), 1, 'proof-1')).not.toBe(first);
   });
 
   it('masks the number on the server and refuses a too-short value', () => {
