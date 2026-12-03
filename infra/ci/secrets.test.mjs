@@ -7,8 +7,8 @@ test('unexpected repository findings expose only path, line and rule metadata', 
     File: '/workspace/infra/new-fixture.ts',
     StartLine: 19,
     RuleID: 'generic-api-key',
-    Secret: 'DO-NOT-EMIT',
-    Match: 'api_key = DO-NOT-EMIT',
+    Secret: 'synthetic-sentinel',
+    Match: 'synthetic match data',
   }], {
     scope: 'repository',
     root: '/workspace',
@@ -19,7 +19,7 @@ test('unexpected repository findings expose only path, line and rule metadata', 
     line: 19,
     rule: 'generic-api-key',
   }]);
-  assert.equal(JSON.stringify(report).includes('DO-NOT-EMIT'), false);
+  assert.equal(JSON.stringify(report).includes('synthetic-sentinel'), false);
 });
 
 test('unexpected history findings include their commit but never secret material', () => {
@@ -28,8 +28,8 @@ test('unexpected history findings include their commit but never secret material
     StartLine: 7,
     RuleID: 'generic-api-key',
     Commit: 'a'.repeat(40),
-    Secret: 'DO-NOT-EMIT',
-    Match: 'token = DO-NOT-EMIT',
+    Secret: 'synthetic-sentinel',
+    Match: 'token = synthetic-sentinel',
   }], {
     scope: 'history',
     contentMatches: {},
@@ -40,5 +40,5 @@ test('unexpected history findings include their commit but never secret material
     rule: 'generic-api-key',
     commit: 'a'.repeat(40),
   }]);
-  assert.equal(JSON.stringify(report).includes('DO-NOT-EMIT'), false);
+  assert.equal(JSON.stringify(report).includes('synthetic-sentinel'), false);
 });
