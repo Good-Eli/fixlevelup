@@ -88,7 +88,11 @@ export function requireRetentionInterlock(mode: AttachmentInterlock): 'S3' | 'PR
 }
 
 const ATTACHMENT_EXCLUSION = `NOT EXISTS (SELECT 1 FROM foundation.request_files rf WHERE rf.intent_id=i.id)`;
-const PRELIMINARY_DUE = `EXISTS (SELECT 1 FROM foundation.intake_preliminary_file_cleanup c WHERE c.intent_id=i.id)`;
+const PRELIMINARY_OPEN_REF = `EXISTS (SELECT 1 FROM foundation.intake_preliminary_contexts x
+  JOIN foundation.intake_preliminary_requests d ON d.id=x.preliminary_id
+  JOIN foundation.file_publications p ON p.id=ANY(x.publication_ids)
+  WHERE p.intent_id=i.id AND d.state='OPEN' AND d.purge_after > now.t)`;
+const PRELIMINARY_DUE = `(EXISTS (SELECT 1 FROM foundation.intake_preliminary_file_cleanup c WHERE c.intent_id=i.id) AND NOT ${PRELIMINARY_OPEN_REF})`;
 
 function retentionDue(preliminaryCleanup: boolean): string {
   return preliminaryCleanup ? `(${PRELIMINARY_DUE} OR (${DUE}))` : DUE;

@@ -1,14 +1,12 @@
 # P07-04c — приём, обработка и выдача файлов заявок канала
 
-**Редакция 0.3 · 02.12.2026. Статус: готов к коду после правки 02 (Q04c-7 = вариант A, §4.2).**
+**Редакция 0.5 · 03.12.2026. Статус: к приёмке после второго внешнего и повторного аудитов (решения владельца Q04-15, Q04-16 учтены).**
 
-Черновик контракта среза. Код 04c не начат. Документ фиксирует решения, на которые срез обязан опираться, и явно называет то, что ещё не решено.
+Черновик контракта среза. Код 04c не начат. Документ фиксирует решения, на которые срез обязан опираться.
 
-**Что изменилось против редакции 0.2.** Владелец выбрал вариант A по Q04c-7: привязка деактивируется, и перепривязка разрешается. Это снимает единственный внешний блокер, но вводит **зависимость от 02**: `everBound` должен перестать считать строки, отозванные уборкой черновика (§4.2). Пока эта правка не выкачена, деактивация привязки в 04c не включается — иначе первая же уборка заблокирует человека навсегда.
+**Что изменилось в редакциях 0.4–0.5.** По итогам внешнего и повторного zero-trust аудитов 03.12.2026 и решений владельца **Q04-15** и **Q04-16**: (1) добавлено двухветвевое чтение и открепление ранее загруженных веб-файлов (`F` из `03a`/`03b` через `request_file_client_detachments` без изменения `request_files`); (2) исправлена уборка черновика (§4.1–§4.2) для защиты участника группы `04a`, открытых `Б3.1`, сиротского периода в `decideContinuation` и выделителя версии в `recordReissue`; (3) согласован `ClientProjection.files` (без `name`), 10-шаговый порядок блокировок (§5.1), точный переход `INTAKE_DRAFT → REQUEST_INTAKE` в `channel.ts` и `037` (`§4`), единый 24-часовой срок `intent.created_at + 24h` для догоняющих файлов (`§5.1`, `§8`) и проверка обоих согласий (`origin_consent_id` и `owner_consent_id`/`consent_record_id`) при чтении и между фрагментами потока (`§7`, `§9`); (4) устранён клин `generation`/ACK в `client_file_access_grants` и учтена по-участниковая квота потоков (Q04-16); (5) дополнен DDL `037` (`client_file_quarantine_objects`, `client_file_delete_items`, `request_file_client_detachments`, `client_file_command_results`) и поколоночные `GRANT`.
 
-Остальные решения среза приняты и записаны. Открытых вопросов к владельцу не осталось.
-
-Основание: [контракт 04 §6.5](P07-04-CONTRACT.md#65-файлы-04b-их-не-читает) перечислил девять обязательных пунктов, [спецификация 04](P07-04-SPEC.md) требует приём материалов при оформлении А2, решение владельца **Q04-10** (02.12.2026) закрепило порядок «файлы **до** создания заявки».
+Основание: [контракт 04 §6.5](P07-04-CONTRACT.md#65-файлы-04b-их-не-читает), [спецификация 04](P07-04-SPEC.md), решение **Q04-10** (02.12.2026, «файлы **до** создания заявки») и **Q04-15 / Q04-16** (03.12.2026).
 
 ---
 
@@ -68,9 +66,10 @@ F-цикл построен на **F-сессии**: `owner_request_session_id` 
 | `endpoint_id` | действующий endpoint канала | кто именно загружает: у одной идентичности их несколько |
 | `binding_id` | конкретная привязка, под которой открыт черновик | живая привязка проверяется на каждом шаге |
 | `consent_record_id` | `consent_records` с `purpose='REQUEST_PROCESSING'`, `source='CHANNEL'` | правовое основание обработки |
+| `proof_id` | `channel_proofs.id` (зарезервированный в `channel_proof_consumptions` с `consumer_kind = 'INTAKE_DRAFT'`, без `UPDATE` — таблица остаётся строго append-only) | чтобы посторонний вызов (`AcceptInvitation`/Г3/Б3.1) не угнал доказательство открытого черновика, а `submitChannel` с `draftId` не требовал повторного контакта (проверка `INTAKE_DRAFT` добавляется в `channel_proofs_consumption_guard()` миграцией `037` через `CREATE OR REPLACE FUNCTION`) |
 | `expires_at` | `created_at + 24 hours` | срок из Q04c-1 |
 
-**Черновик не переживает отзыв привязки.** Если привязка отозвана или заменена, черновик закрывается с причиной `BINDING_REVOKED`, а его файлы подчиняются обычному сроку. Это не ужесточение: основание, на котором файлы приняли, исчезло.
+**Черновик не переживает отзыв привязки.** Если привязка отозвана или заменена, черновик закрывается в состоянии `REVOKED` с причиной `BINDING_REVOKED`, а его файлы подчиняются обычному сроку. Это не ужесточение: основание, на котором файлы приняли, исчезло. При ротации `legal_documents.current_version_id` между `OpenDraft` и `submitChannel` `request_effect_guard` отклоняет старую версию документа и `submitChannel` возвращает `CONSENT_REQUIRED`.
 
 **Основание обязательно и проверяется по точной записи, а не «любым действующим согласием».** Правило то же, что в [04 §5.2](P07-04-CONTRACT.md#52-единое-основание-доступа): берётся запись, на которую ссылается черновик, и проверяется, что она `GIVEN` и не перекрыта записью с `supersedes_id` = её `id`. Согласие `CROSS_CHANNEL_IDENTITY` основанием обработки **не является** и не заменяет `REQUEST_PROCESSING`: оно разрешает использовать номер, а не обрабатывать содержимое.
 
@@ -98,12 +97,12 @@ F-цикл построен на **F-сессии**: `owner_request_session_id` 
 
 | Аспект | Требование |
 |---|---|
-| Вход | `submitChannel` получает необязательный `draftId`. Если он передан, сервер обязан проверить, что черновик принадлежит этому же endpoint и привязке и не закрыт |
-| Отпечаток команды | `channelFingerprintBody` **дополняется** `draftId` и отсортированным списком `fileIds` черновика ([channel.ts:447-455](../apps/api/src/requests/intake/channel.ts#L447) сейчас не содержит ни того, ни другого) |
+| Вход | `submitChannel` получает необязательные `draftId` и `attachmentIntentIds: readonly string[]` (не `fileIds`, так как у ещё обрабатывающихся файлов `file_id` в `client_file_publications` может ещё не существовать). Сервер проверяет, что черновик принадлежит этому endpoint и привязке, и сохраняет `selected_intent_ids` при `OPEN → CONSUMED` |
+| Отпечаток команды | `channelFingerprintBody` **дополняется** `draftId` и отсортированным списком `attachmentIntentIds` ([channel.ts:453-462](../apps/api/src/requests/intake/channel.ts#L453) сейчас не содержит ни того, ни другого) |
 | Однократность | **не `UNIQUE`, а однократный переход под блокировкой** (см. ниже) |
-| Точное согласие | привязка файлов проверяет `consent_id` **самого черновика**, а не «действующее согласие endpoint'а»: `recordChannelConsent` ищет согласие по endpoint и версии документа, и при смене версии или перевыдаче нашёл бы **другое** согласие, чем то, под которым файлы приняли |
+| Точное согласие | привязка файлов проверяет `consent_id` **самого черновика** (при ротации `legal_documents.current_version_id` до подачи — `CONSENT_REQUIRED`), а не «действующее согласие endpoint'а» |
 | Повтор с другим черновиком | отклоняется: отпечаток другой, значит это не повтор, а новая команда с тем же ключом → `IDEMPOTENCY_KEY_REUSED` |
-| Повтор с тем же черновиком и другим набором файлов | отклоняется по той же причине: набор файлов входит в отпечаток |
+| Повтор с тем же черновиком и другим набором файлов | отклоняется по той же причине: набор `attachmentIntentIds` входит в отпечаток |
 
 **Жизненный цикл черновика — четыре состояния, а не два.** Это исправление: прежняя редакция задавала только `OPEN → CONSUMED`, но уборка обязана закрыть **истёкший** черновик, а это другой переход.
 
@@ -132,7 +131,7 @@ F-цикл построен на **F-сессии**: `owner_request_session_id` 
 | Срок | у догоняющей публикации **свой** срок: `intent.created_at + 24h`, зафиксированный в строке намерения при его создании |
 | Почему не срок черновика | черновик уже потреблён, и его `expires_at` относится к подаче, а не к обработке конкретного файла |
 | Почему не `publication.created_at` | публикации на момент создания намерения ещё нет: она появляется после обработки. `intent.created_at` существует всегда и не зависит от того, успела ли обработка |
-| Bind до срока | привязывается к `consumed_by_request_id` |
+| Bind до срока | воркер публикации `publishClientFile` (или отдельная bind-операция для готовых) привязывает к `consumed_by_request_id` **только** если `intent_id = ANY(draft.selected_intent_ids)` |
 | Bind после срока | **не привязывается**; публикация стирается планировщиком; клиент видит, что файл не добавлен |
 | Отказ по правам | по §5.1: заявка закрыта, привязка отозвана, согласие отозвано, `manage_allowed` выключен |
 
@@ -140,7 +139,10 @@ F-цикл построен на **F-сессии**: `owner_request_session_id` 
 
 ```sql
 UPDATE foundation.client_intake_draft
-   SET consumed_by_request_id = $request_id, state = 'CONSUMED', consumed_at = clock_timestamp()
+   SET consumed_by_request_id = $request_id,
+       state = 'CONSUMED',
+       consumed_at = clock_timestamp(),
+       selected_intent_ids = $selected_intent_ids::uuid[]
  WHERE id = $draft_id AND state = 'OPEN' AND expires_at > clock_timestamp()
 ```
 
@@ -153,20 +155,109 @@ UPDATE foundation.client_intake_draft
 | `CHECK ((state='CONSUMED') = (consumed_by_request_id IS NOT NULL))` | состояние и ссылка не расходятся |
 | `UNIQUE(consumed_by_request_id)` остаётся | дополнительный инвариант «одна заявка — один черновик», но он **не** заменяет переход |
 
-**Исторические receipt не должны ломаться от нового отпечатка.** Это важное следствие, которого прежняя редакция не учла: если `channelFingerprintBody` дополнить `draftId` и `fileIds`, то отпечаток **прежней** подачи А2 (без черновика) изменится, и законный повтор старой команды превратится в `IDEMPOTENCY_KEY_REUSED`.
+**Стык расхода `proof_id` между `OpenDraft` (`INTAKE_DRAFT`) и `submitChannel` (`REQUEST_INTAKE`) в `channel.ts` и миграции `037`.**
+Без точного порядка и предиката guard `036` (`channel_proofs_consumption_guard`) упал бы с `23505`, потому что `proof_id` уже записан в `channel_proof_consumptions` с `consumer_kind = 'INTAKE_DRAFT'`. Поэтому в `channel.ts` два режима строго разделены:
+
+1. **Подача без `draftId` (штатный `P07-01` / А2):** `channel.ts` проверяет свежесть `cp.state = 'FRESH' AND cp.valid_until > clock_timestamp() AND NOT EXISTS (SELECT 1 FROM foundation.channel_proof_consumptions cpc WHERE cpc.proof_id = cp.id)`; затем `UPDATE foundation.channel_proofs SET state = 'CONSUMED', consumed_by_request_id = row.id WHERE id = proofId AND state = 'FRESH'`, а триггер `037` вставляет `('REQUEST_INTAKE', NEW.consumed_by_request_id)` как и раньше.
+2. **Подача с `draftId` (`04c`):** после проверки replay по расширенному отпечатку и взятия блокировок по единому 10-шаговому порядку (§5.1: `file_runtime_epochs FOR SHARE` → connection advisory → `channel_endpoints`/`endpoint_bindings FOR SHARE` → `p07_identity_lock_key(draft.identity_id)` → `legal_documents[CROSS_CHANNEL_IDENTITY] FOR SHARE`) `submitChannel` блокирует черновик `SELECT ... FROM foundation.client_intake_draft WHERE id = $draft_id FOR UPDATE`, не запрашивает новое контактное доказательство и проверяет:
+   - `draft.state = 'OPEN' AND draft.expires_at > clock_timestamp()`, привязка `draft.binding_id` активна (`state = 'ACTIVE'`) и принадлежит `(draft.endpoint_id, draft.identity_id)`;
+   - `draft.consent_id` (`REQUEST_PROCESSING`, `GIVEN`) не перекрыто `REVOKED`, не `UNRESOLVED` в `restore_unresolved_scopes`, а `legal_documents.current_version_id = consent.document_version_id` (при смене версии — `CONSENT_REQUIRED`);
+   - `draft.proof_id`: строка `channel_proofs` имеет `state = 'FRESH'` и того же `(connection_id, endpoint_id)`, в `channel_proof_consumptions` существует бронь ровно этого черновика (`proof_id = draft.proof_id AND consumer_kind = 'INTAKE_DRAFT' AND consumer_id = draft.id`), **и** у `draft.identity_id` прямо сейчас открыт период `phone_identity_numbers` (`valid_to IS NULL`, не `UNRESOLVED`) с `number_digest = proof.number_digest` (если после `OpenDraft` номер сменили по Г3 или перевыдали по Б4 — чистый отказ `CHANNEL_PROOF_REQUIRED`, не доходящий до `23514` в `request_effect_guard` `031:143-146`);
+   - все элементы `attachmentIntentIds` принадлежат `client_file_intents` с `draft_id = draft.id` и `state <> 'REJECTED'`.
+3. **Строгий порядок записи в транзакции `submitChannel(draftId)`:**
+   - **Шаг А:** создаются строка `requests` (`row.id`), ревизии агрегата, `request_intake_provenance` и `request_channel_origins` (со ссылками на `draft.proof_id`, `draft.consent_id`, `draft.binding_id`).
+   - **Шаг Б (СТРОГО ПЕРВЫМ):** `UPDATE foundation.client_intake_draft SET state = 'CONSUMED', consumed_by_request_id = $request_id, consumed_at = clock_timestamp(), selected_intent_ids = $selected_intent_ids::uuid[] WHERE id = $draft_id AND state = 'OPEN' AND expires_at > clock_timestamp()` (`rowCount = 1`).
+   - **Шаг В (СТРОГО ВТОРЫМ):** `UPDATE foundation.channel_proofs SET state = 'CONSUMED', consumed_by_request_id = $request_id WHERE id = $draft_proof_id AND state = 'FRESH'` (`rowCount = 1`).
+   - **Шаг Г:** привязка готовых `READY`-публикаций из `selected_intent_ids` в `request_client_files`, запись поискового индекса, `writeEffect` (`CreateRepair`) и `request_call_policies`.
+
+Точный PL/pgSQL в миграции `037`:
+
+```sql
+CREATE OR REPLACE FUNCTION foundation.channel_proofs_consumption_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE inserted integer;
+BEGIN
+    IF NEW.state = 'CONSUMED' AND OLD.state = 'FRESH' THEN
+        -- Разрешаем штатный переход INTAKE_DRAFT -> REQUEST_INTAKE для того же черновика
+        -- и той же заявки без повторной вставки в append-only channel_proof_consumptions.
+        IF EXISTS (
+            SELECT 1
+              FROM foundation.channel_proof_consumptions c
+              JOIN foundation.client_intake_draft d ON d.id = c.consumer_id
+             WHERE c.proof_id = NEW.id
+               AND c.consumer_kind = 'INTAKE_DRAFT'
+               AND d.proof_id = NEW.id
+               AND d.endpoint_id = NEW.endpoint_id
+               AND d.state = 'CONSUMED'
+               AND d.consumed_by_request_id = NEW.consumed_by_request_id
+        ) THEN
+            RETURN NEW;
+        END IF;
+
+        INSERT INTO foundation.channel_proof_consumptions(proof_id, consumer_kind, consumer_id)
+        VALUES (NEW.id, 'REQUEST_INTAKE', NEW.consumed_by_request_id)
+        ON CONFLICT (proof_id) DO NOTHING;
+        GET DIAGNOSTICS inserted = ROW_COUNT;
+        IF inserted = 0 THEN
+            RAISE EXCEPTION 'proof already consumed by another operation' USING ERRCODE='23505';
+        END IF;
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE FUNCTION foundation.client_intake_draft_consume_final_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+    IF NEW.state = 'OPEN' THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM foundation.channel_proof_consumptions c
+             WHERE c.proof_id = NEW.proof_id
+               AND c.consumer_kind = 'INTAKE_DRAFT'
+               AND c.consumer_id = NEW.id
+        ) THEN
+            RAISE EXCEPTION 'Open draft requires INTAKE_DRAFT proof reservation' USING ERRCODE='23514';
+        END IF;
+    ELSIF NEW.state = 'CONSUMED' THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM foundation.channel_proofs p
+             WHERE p.id = NEW.proof_id
+               AND p.state = 'CONSUMED'
+               AND p.consumed_by_request_id = NEW.consumed_by_request_id
+        ) OR NOT EXISTS (
+            SELECT 1 FROM foundation.request_channel_origins o
+             WHERE o.request_id = NEW.consumed_by_request_id
+               AND o.proof_id = NEW.proof_id
+               AND o.endpoint_id = NEW.endpoint_id
+               AND o.identity_id = NEW.identity_id
+               AND o.binding_id = NEW.binding_id
+               AND o.consent_id = NEW.consent_id
+        ) THEN
+            RAISE EXCEPTION 'Consumed draft requires matching CONSUMED proof and origin' USING ERRCODE='23514';
+        END IF;
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE CONSTRAINT TRIGGER client_intake_draft_consume_final_guard
+    AFTER INSERT OR UPDATE ON foundation.client_intake_draft
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION foundation.client_intake_draft_consume_final_guard();
+```
+
+**Исторические receipt не должны ломаться от нового отпечатка.** Это важное следствие, которого прежняя редакция не учла: если `channelFingerprintBody` дополнить `draftId` и `attachmentIntentIds`, то отпечаток **прежней** подачи А2 (без черновика) изменится, и законный повтор старой команды превратится в `IDEMPOTENCY_KEY_REUSED`.
 
 Поэтому правило версионируется:
 
 | Случай | Отпечаток |
 |---|---|
-| Подача **без** черновика | прежняя формула, байт в байт; `draftId`/`fileIds` в неё не входят |
-| Подача **с** черновиком | прежняя формула **плюс** `draftId` и `fileIds` |
+| Подача **без** черновика | прежняя формула, байт в байт; `draftId`/`attachmentIntentIds` в неё не входят |
+| Подача **с** черновиком | прежняя формула **плюс** `draftId` и `attachmentIntentIds` |
 
 Так повтор старой команды остаётся повтором, а новая команда получает более строгий отпечаток. Смешивать нельзя: одна формула на оба случая либо ломает историю, либо не защищает файлы.
 
 **Почему набор файлов обязан быть в отпечатке.** Без него повтор с тем же ключом и тем же телом формы, но с другим набором файлов неотличим от законного повтора, и сервер вернул бы прежний receipt, **молча проигнорировав** новые файлы.
 
-**Replay проверяется до обработки файлов — и это правильно, но недостаточно.** `submitChannel` возвращает прежний receipt до работы с файлами ([channel.ts:522-531](../apps/api/src/requests/intake/channel.ts#L522)); при совпадении отпечатка это верно, а при несовпадении отпечаток уже дал отказ. Порядок остаётся, но он **обязан** опираться на отпечаток, включающий черновик и файлы.
+**Replay проверяется до обработки файлов — и это правильно, но недостаточно.** `submitChannel` возвращает прежний receipt до работы с файлами ([channel.ts:522-531](../apps/api/src/requests/intake/channel.ts#L522)); при совпадении отпечатка это верно, а при несовпадении отпечаток уже дал отказ. Порядок остаётся, но он **обязан** опираться на отпечаток, включающий черновик и `attachmentIntentIds`.
 
 **Тест, который это доказывает:** подача с черновиком `D1` и файлами `{f1,f2}`; повтор с тем же ключом и `{f1,f3}` → `IDEMPOTENCY_KEY_REUSED`; повтор с новым ключом и `D1` → отказ по однократности; **подача без черновика → прежний отпечаток и прежнее поведение**; попытка переписать `consumed_by_request_id` → отказ guard'а.
 
@@ -214,6 +305,12 @@ AND NOT EXISTS (SELECT 1 FROM foundation.request_channel_origins o
                  WHERE o.binding_id = B)                      -- заявка уже создана
 AND NOT EXISTS (SELECT 1 FROM foundation.client_intake_draft d
                  WHERE d.binding_id = B AND d.consumed_by_request_id IS NOT NULL)
+AND NOT EXISTS (SELECT 1 FROM foundation.history_group_memberships m
+                 WHERE m.identity_id = B_identity_id)         -- участник группы 04a
+AND NOT EXISTS (SELECT 1 FROM foundation.history_group_invitations i
+                 WHERE i.inviter_identity_id = B_identity_id AND i.state = 'PENDING')
+AND NOT EXISTS (SELECT 1 FROM foundation.channel_link_confirmations c
+                 WHERE (c.old_binding_id = B OR c.new_binding_id = B) AND c.state = 'ISSUED') -- открытое Б3.1
 AND EXISTS (SELECT 1 FROM foundation.client_intake_draft d
              WHERE d.binding_id = B AND d.created_binding = true)  -- её создала подача, а не человек ранее
 ```
@@ -229,33 +326,41 @@ AND EXISTS (SELECT 1 FROM foundation.client_intake_draft d
 
 **Уборка берёт тот же порядок блокировок, что и 02, и перечитывает перед отзывом.** Прежняя редакция описывала только предикаты, но не говорила, под какими блокировками они выполняются, — а без этого проверка `NOT EXISTS` бесполезна: конкурентная подача `D2` или интегрированный вызов A2 может закоммитить `request_channel_origins` **между** проверкой и отзывом.
 
-Уборка выполняется в транзакции с порядком [04 §3.4](P07-04-CONTRACT.md#34-единый-порядок-блокировок), дополненным объектами 04c (§5.1):
+Уборка выполняется в транзакции с единым 10-шаговым порядком [04 §3.4](P07-04-CONTRACT.md#34-единый-порядок-блокировок-для-всех-путей-p07), дополненным объектами 04c (§5.1):
 
 | Шаг | Блокировка | Зачем уборке |
 |---|---|---|
+| 0 | `file_runtime_epochs FOR SHARE` | единый шаг 0 файлового контура |
 | 1 | shared advisory по участвующим подключениям | как у всех путей 02 |
-| 3 | `p07_lock_identity(id)` | сериализует с отзывом согласия и сменой настроек |
-| 4 | endpoint и привязка `FOR UPDATE` | **ключевой шаг**: отзыв привязки идёт под ней же |
-| 6 | заявка `FOR UPDATE`, затем черновик | заявка — до черновика, единый порядок |
+| 2b | `p07_endpoint_lock_key(connectionId, subject)` | сериализует с `allocateBindingVersion` |
+| 3–4 | `channel_endpoints` и `endpoint_bindings FOR UPDATE` | **ключевой шаг**: отзыв привязки идёт под ней же |
+| 5 | `p07_identity_lock_key(id)` | сериализует с 04a, отзывом согласия и настройками |
+| 9 | `client_intake_draft FOR UPDATE`, `client_file_intents FOR UPDATE`, `client_file_privacy_controls FOR UPDATE` | заявок у `OPEN`-черновика ещё нет; шаг 7 пропускается |
 
 **Перечитывание обязательно, и оно идёт после блокировки.** Предикаты `NOT EXISTS` вычисляются **внутри** транзакции уборки, после взятия блокировок шагов 3–4, а не заранее. Причина прямая: подача `D2`, создающая `request_channel_origins`, тоже берёт блокировку endpoint'а и привязки, поэтому она либо завершится **до** проверки уборки (и уборка увидит origin), либо **после** отзыва (и тогда увидит отозванное основание и откажет по `NOT_FOUND`, см. ниже). Промежуточного состояния, в котором обе проходят, не существует.
 
 **Отзыв — один `UPDATE` с предикатом, а не отдельная проверка.** Как и с черновиком (§4), доказательством служит `rowCount`:
 
 ```sql
-UPDATE foundation.endpoint_bindings
+UPDATE foundation.endpoint_bindings b
    SET state='REVOKED', revoked_at=clock_timestamp(), revoke_reason='PRESUBMIT_EXPIRED'
- WHERE id=$binding_id AND state='ACTIVE'
-   AND NOT EXISTS (SELECT 1 FROM foundation.request_channel_origins o WHERE o.binding_id=$binding_id)
+ WHERE b.id=$binding_id AND b.state='ACTIVE'
+   AND NOT EXISTS (SELECT 1 FROM foundation.request_channel_origins o WHERE o.binding_id=b.id)
    AND NOT EXISTS (SELECT 1 FROM foundation.client_intake_draft d
-                    WHERE d.binding_id=$binding_id AND d.state='OPEN' AND d.expires_at > clock_timestamp())
+                    WHERE d.binding_id=b.id AND d.state='OPEN' AND d.expires_at > clock_timestamp())
    AND NOT EXISTS (SELECT 1 FROM foundation.client_intake_draft d
-                    WHERE d.binding_id=$binding_id AND d.consumed_by_request_id IS NOT NULL)
+                    WHERE d.binding_id=b.id AND d.consumed_by_request_id IS NOT NULL)
+   AND NOT EXISTS (SELECT 1 FROM foundation.history_group_memberships m
+                    WHERE m.identity_id=b.identity_id)
+   AND NOT EXISTS (SELECT 1 FROM foundation.history_group_invitations i
+                    WHERE i.inviter_identity_id=b.identity_id AND i.state='PENDING')
+   AND NOT EXISTS (SELECT 1 FROM foundation.channel_link_confirmations c
+                    WHERE (c.old_binding_id = b.id OR c.new_binding_id = b.id) AND c.state='ISSUED')
    AND EXISTS (SELECT 1 FROM foundation.client_intake_draft d
-                WHERE d.binding_id=$binding_id AND d.created_binding = true)
+                WHERE d.binding_id=b.id AND d.created_binding = true)
 ```
 
-**Условие `EXISTS (created_binding = true)` обязано быть и в `UPDATE`.** Это исправление: прежняя редакция держала его только в описании, а в самом операторе пропускала. Без него уборка отозвала бы **любую** активную привязку без черновиков и заявок — включая созданную обычным путём, то есть решение владельца распространилось бы на людей, которые просто привязались и ещё ничего не отправили. Четыре `NOT EXISTS` и один `EXISTS` должны совпадать дословно: расхождение между описанием и оператором — это и есть способ выпустить неоговорённый отзыв.
+**Условие `EXISTS (created_binding = true)` обязано быть и в `UPDATE`.** Это исправление: прежняя редакция держала его только в описании, а в самом операторе пропускала. Без него уборка отозвала бы **любую** активную привязку без черновиков и заявок — включая созданную обычным путём, то есть решение владельца распространилось бы на людей, которые просто привязались и ещё ничего не отправили. Шесть `NOT EXISTS` и один `EXISTS` должны совпадать дословно: расхождение между описанием и оператором — это и есть способ выпустить неоговорённый отзыв.
 
 `rowCount = 0` означает «отзывать нельзя или уже нечего» — уборка не ошибка, а идемпотентный пропуск. Условия продублированы в `UPDATE`, потому что проверка отдельным `SELECT` и запись отдельным `UPDATE` оставляют окно между ними; здесь же решение и запись — один оператор.
 
@@ -359,15 +464,17 @@ binding_version = (SELECT coalesce(max(binding_version), 0) + 1
 
 **Чем это грозило.** После уборки путь Б3/Б4 создал бы изолированную привязку с версией `1` при живом отозванном `1` — ровно то, что запрещает правило «версия уникальна по endpoint'у» выше и проверяет тест. Правка одного `resolveBinding` этот путь не затрагивает вообще.
 
-Поэтому требуется **единый выделитель версии** — функция, которая под блокировкой endpoint'а считает `max+1` и используется **обоими** путями:
+Поэтому требуется **единый выделитель версии** — функция, которая под блокировкой endpoint'а считает `max+1` по `endpoint_id` и используется **всеми тремя** путями вставки `endpoint_bindings`:
 
 | Место | Что должно измениться |
 |---|---|
-| выделитель версии | одна функция (например `allocateBindingVersion(client, endpointId)`), вызывается под `p07_endpoint_lock_key`; `max+1` по `endpoint_id` |
-| `resolveBinding` | использует выделитель; возвращает `version` вместе с `id`, `identityId`, `mode` |
+| выделитель версии | одна функция (`allocateBindingVersion(client, endpointId)`), вызывается под `p07_endpoint_lock_key`; `max+1` по `endpoint_id` |
+| `resolveBinding` | использует выделитель (и возвращает фактическую `binding_version` из БД в том числе в ветке уже активной привязки [channel.ts:300-306](../apps/api/src/requests/intake/channel.ts#L300)) |
 | `createIsolation` | **использует тот же выделитель** вместо литерала `1`; возвращает `bindingVersion` вместе с `identityId`, `bindingId`, `decisionId` |
-| `CONTINUED` | `bindingVersion: binding.version`, а не `1` ([continuation.ts:914-915](../apps/api/src/requests/identity/continuation.ts#L914)) |
-| `CREATED` | то же ([continuation.ts:936-937](../apps/api/src/requests/identity/continuation.ts#L936)) |
+| `recordReissue` (`Б4`) | **использует тот же выделитель** ([continuation.ts:1496-1500](../apps/api/src/requests/identity/continuation.ts#L1496)) вместо `isolated === undefined ? 1 : isolated.version + 1` |
+| `decideContinuation` (пустая идентичность после `PRESUBMIT_EXPIRED`) | если у держателя открытого периода `phone_identity_numbers` все прежние привязки имели только `revoke_reason = 'PRESUBMIT_EXPIRED'`, нет ни заявок (`request_channel_origins`), ни членств в группах, ни перевыдачи номера — возврат этого же номера (даже спустя >= 6 мес.) **продолжает пустую идентичность с нормальным режимом канала** (`ALLOWED` в TG / `CONSENT_REQUIRED` в MAX), а не применяет штрафную изоляцию `Б3 / LOCAL_ONLY` |
+| `CONTINUED` | `bindingVersion: binding.version`, а не `1` ([continuation.ts:1050](../apps/api/src/requests/identity/continuation.ts#L1050)) |
+| `CREATED` | то же ([continuation.ts:1072](../apps/api/src/requests/identity/continuation.ts#L1072)) |
 | Изолированный результат в ответе резолвера | `bindingVersion` из `createIsolation` |
 
 **Требование к реализации названо жёстко:** если выделитель версии останется «в двух экземплярах», правило перестанет держаться при первом же изменении одного из них. Дублирование литерала `1` в двух `INSERT` — это и была исходная причина.
@@ -444,7 +551,9 @@ SELECT pg_advisory_xact_lock(foundation.p07_endpoint_lock_key($1::uuid,$2::text)
 
 Три ветви не конфликтуют, потому что живут в разных relation. Одна заявка может иметь файлы из нескольких ветвей — это нормально и не требует исключительности, в отличие от F-ветвей, которые исключают друг друга внутри одной таблицы.
 
-**Привязка атомарна с созданием заявки.** Публикация, готовая до заявки, присоединяется в транзакции создания заявки; если транзакция откатилась, публикация остаётся непривязанной и попадает под обычный срок хранения. Осиротевшая публикация **никогда** не становится файлом заявки задним числом: привязка — это явная вставка, а не «догоняющий» фон.
+**Привязка атомарна с созданием заявки (и контролируемый догоняющий bind).** Публикация, готовая до заявки, присоединяется в транзакции создания заявки. Для файлов из `draft.selected_intent_ids`, которые на момент `submitChannel` ещё обрабатывались, воркер публикации `publishClientFile` привязывает их к `consumed_by_request_id` (в пределах `intent.created_at + 24h`), если права и статус заявки всё ещё действительны. Не выбранные при подаче или осиротевшие публикации закрытых черновиков **никогда** не привязываются к заявке.
+
+**Команды `04c` в `ClientProjection.allowedCommands`.** Срез `04c` добавляет в клиентский интерфейс карточки две исполнимые команды: `'UploadRequestFile'` (догрузка к существующей заявке) и `'DetachRequestFile'` (снятие файла с заявки — работает как для бот-файлов `C`, так и для веб-файлов `F` по решению Q04-15).
 
 **Повторная привязка запрещена.** `PRIMARY KEY(request_id, file_id)` и `UNIQUE(file_id)` в `request_client_files`: один файл принадлежит одной заявке. Повторный `submitChannel` с тем же ключом идемпотентности возвращает прежний результат и не перепривязывает файлы.
 
@@ -456,9 +565,9 @@ SELECT pg_advisory_xact_lock(foundation.p07_endpoint_lock_key($1::uuid,$2::text)
 
 | Случай | Контекст | Что обязательно |
 |---|---|---|
-| Файлы **до** заявки | `draft_id` | черновик открыт, не истёк, не потреблён |
-| Файлы **после** заявки (догрузка) | `request_id` | `draft_id` **NULL**; заявка существует и доступна; заявка не закрыта |
-| Файлы, не успевшие стать `READY` к подаче | `draft_id`, затем привязка | черновик потреблён, но непривязанные публикации догоняют; после истечения срока черновика они стираются (§4.1) |
+| Файлы **до** заявки | `draft_id` | черновик открыт, не истёк, не потреблён; `intent.expires_at` (`created_at + 24h`) не истёк |
+| Файлы **после** заявки (догрузка) | `request_id` | `draft_id` **NULL**; заявка существует и доступна; заявка не закрыта; `intent.expires_at` не истёк |
+| Файлы, не успевшие стать `READY` к подаче | `draft_id`, затем привязка | черновик потреблён (`state = 'CONSUMED'`, `intent.id = ANY(draft.selected_intent_ids)`); непривязанные публикации догоняют в пределах **собственного** срока намерения `intent.expires_at = intent.created_at + interval '24 hours'` (§4), а срок `draft.expires_at` после `CONSUMED` к ним не применяется; после истечения `intent.expires_at` стираются планировщиком C-ветви (§8) |
 
 Поэтому `client_file_intents.draft_id` **nullable**, а CHECK требует ровно один контекст:
 
@@ -474,52 +583,31 @@ SELECT pg_advisory_xact_lock(foundation.p07_endpoint_lock_key($1::uuid,$2::text)
 | действующее `REQUEST_PROCESSING` черновика или загружающего | отзыв согласия во время обработки |
 | `manage_allowed` исходной идентичности (для чужой заявки) | выключение управления во время обработки |
 | заявка не закрыта (`CANCELLED`/`CLOSED`) | закрытие во время обработки |
-| черновик не истёк и не потреблён **другим** черновиком | истечение срока во время обработки |
+| проверка контекста и срока при bind | для догоняющего файла черновика (`draft_id IS NOT NULL`): `draft.state = 'CONSUMED'`, `draft.consumed_by_request_id = $request_id`, `intent.id = ANY(draft.selected_intent_ids)` и **собственный** срок намерения `intent.expires_at > clock_timestamp()` (`intent.created_at + 24h`, `draft.expires_at` после `CONSUMED` не проверяется); для прямой догрузки (`draft_id IS NULL`): `intent.request_id = $request_id` и `intent.expires_at > clock_timestamp()` | истечение `intent.expires_at` или несогласованный контекст во время обработки |
 
 Отказ на bind — `NOT_FOUND`, и файл **не привязывается**: он остаётся непривязанной публикацией и стирается по сроку. Молчаливая привязка «по правам, которые были при создании» недопустима.
 
 **Конкурентные исходы bind определены явно — и порядок блокировок тоже.** Прежняя редакция говорила «выигрывает тот, кто взял блокировку первым», не называя порядок; это не определяет результат. Хуже: локальный список из пяти шагов **пропускал обязательные блокировки** контракта 04 и этим давал инверсию с уже принятым кодом.
 
-**Порядок 04c — это порядок [04 §3.4](P07-04-CONTRACT.md#34-единый-порядок-блокировок), а не отдельный.** 04c не вводит свой список, а вставляет свои объекты в существующий:
+**Порядок 04c — это единый 10-шаговый порядок [04 §3.4](P07-04-CONTRACT.md#34-единый-порядок-блокировок-для-всех-путей-p07), а не отдельный.** 04c не вводит свой список, а использует общие шаги:
 
-| № | Блокировка (04 §3.4) | 04c добавляет |
+| № | Блокировка (04 §3.4) | Что берётся в 04c |
 |---|---|---|
-| 1 | shared advisory по всем участвующим подключениям | — |
-| 2 | digest номера (только номерные операции) | — |
-| 3 | `p07_lock_identity(id)` по возрастающему `id` | — |
-| 4 | endpoint и привязка `FOR UPDATE` | — |
-| 5 | документ согласия `FOR SHARE` на `legal_documents` | — |
-| 6 | настройки, группа, членства, **заявка** `FOR UPDATE` | **черновик** `FOR UPDATE` и **control публикации** `FOR UPDATE` |
-| 7 | приглашение (только принятие и отзыв) | — |
-| — | — | **ребро** `INSERT` либо `FOR UPDATE` — последним |
+| 0 | `foundation.file_runtime_epochs FOR SHARE` | всегда первой строкой в файловых путях (`ready-attachment.ts:18-21`) |
+| 1 | shared advisory по всем участвующим подключениям | по возрастанию `connectionId` |
+| 2a–2b | digest номера (если номерной путь) и `p07_endpoint_lock_key` (если создаётся привязка/черновик) | строго до `identity` |
+| 3–4 | `channel_endpoints` и `endpoint_bindings` | `FOR SHARE` на чтении, `FOR UPDATE` при изменении/уборке |
+| 5 | `p07_identity_lock_key(id)` по возрастающему `id` | сериализует с 04a, Г3/Б4/Б3.1 и отзывом согласия |
+| 6 | `legal_documents WHERE purpose = 'CROSS_CHANNEL_IDENTITY' FOR SHARE` | только для межканального документа (`REQUEST_PROCESSING` не блокируется) |
+| 7 | `foundation.requests` (`FOR SHARE` на чтении/метаданных, `FOR UPDATE` при `bind`/`DetachRequestFile`) | — |
+| 8 | `identity_visibility_settings`, `history_groups`, `history_group_memberships` (`FOR SHARE` на чтении/файлах!) | `FOR SHARE` не сериализует параллельные чтения участников группы между собой |
+| 9 | `client_intake_draft FOR UPDATE` → `client_file_intents FOR UPDATE (ORDER BY id)` → `*_privacy_controls` (`FOR SHARE` на метаданных, `FOR UPDATE` при `claimRead`/`admitRead`/`DetachRequestFile`/удалении, `ORDER BY intent_id`) → `request_client_files` / `request_file_client_detachments` / `client_file_access_grants` | совпадает с P05 (`intent FOR UPDATE` → `control FOR UPDATE`) |
 
-**Почему черновик и control оказались на шаге 6, а ребро — после всех.** Черновик и control — это строки, которые 04c меняет в своей транзакции, значит они стоят там же, где остальные изменяемые строки. Ребро для **первой** привязки ещё не существует, и `FOR UPDATE` на нём невозможен; поэтому сериализация идёт по control публикации (шаг 6), а `INSERT` последним безопасен: конкурент уже ждёт на шаге 6.
+**Порядок внутри шага 9 фиксирован, а не «как получится».** Две транзакции, взявшие `intent` и `control` или пакет `intent_id` в разном порядке, дают взаимную блокировку.
 
-**Строка заявки на шаге 6 обязательна, и порядок внутри шага определён.** Прежняя редакция группировала «настройки, группа, членства» без заявки и без порядка внутри шага — и это противоречило §5.1, где закрытие заявки должно сериализоваться с bind. Порядок внутри шага 6:
+**`FOR SHARE` на настройках не блокирует отсутствующую строку.** Это верно и важно: если строки `identity_visibility_settings` ещё нет, `FOR SHARE` не берёт ничего, и параллельная вставка умолчаний или отзыв согласия могут проскочить между проверками. Поэтому 04c опирается на `p07_identity_lock_key` (шаг 5), который сериализует первую вставку и отзыв согласия.
 
-1. `requests` `FOR UPDATE` (по `request_id`);
-2. `identity_visibility_settings` `FOR SHARE`;
-3. группа и членства `FOR UPDATE`;
-4. черновик `FOR UPDATE`;
-5. control публикации `FOR UPDATE`.
-
-**Почему заявка первой внутри шага.** Закрытие заявки и bind берут одну и ту же строку `requests`, поэтому «закрыли» и «привязали» не могут оба выиграть: проигравший ждёт и видит актуальное состояние. Без этой строки bind читал бы статус заявки без блокировки, и закрытие могло бы произойти между проверкой и вставкой ребра.
-
-**Порядок внутри шага фиксирован, а не «как получится».** Две транзакции, взявшие объекты шага 6 в разном порядке, дают взаимную блокировку — ровно то, чего не должно быть.
-
-**Чего не хватало в прежнем локальном списке.** Shared advisory подключений и `p07_lock_identity` — без них приостановка незаблокированного подключения источника не сериализуется с раскрытием, а изменение членства не сериализуется с чтением. Это не «дополнительная строгость»: 04 §3.4 уже требует их для всех путей, и 04c не вправе завести свой сокращённый порядок.
-
-**`FOR SHARE` на настройках не блокирует отсутствующую строку.** Это верно и важно: если строки `identity_visibility_settings` ещё нет, `FOR SHARE` не берёт ничего, и параллельная вставка умолчаний или отзыв согласия могут проскочить между проверками. Поэтому 04c не полагается на блокировку настроек:
-
-| Случай | Что делать |
-|---|---|
-| Строки настроек нет | читать умолчания (D42) **и** брать `p07_lock_identity` (шаг 3), который сериализует первую вставку |
-| Строка есть | `FOR SHARE` как обычно |
-| Согласие отзывается параллельно | отзыв идёт через `p07_lock_identity` той же идентичности, поэтому ждёт шаг 3 |
-
-Именно `p07_lock_identity` — а не блокировка настроек — делает эти гонки неразрешимыми в неправильную сторону. Без него `FOR SHARE` на отсутствующей строке создавал бы ложное чувство защиты.
-
-**Один порядок на все четыре операции.** bind, чтение, `DetachRequestFile` и удаление проходят шаги 1–7 в этом порядке. Разный порядок у двух из них дал бы взаимную блокировку, и «кто первый» перестало бы быть определённым.
+**Один порядок на все четыре операции.** bind, чтение, `DetachRequestFile` и удаление проходят шаги 0–9 в этом порядке (пропуская ненужные шаги без перестановки оставшихся). Разный порядок у двух из них дал бы взаимную блокировку.
 
 **Составной FK `(intent_id, draft_id)` не защищает догрузку.** Это тонкость `MATCH SIMPLE`: при `draft_id IS NULL` составной ключ считается выполненным и ничего не проверяет. Поэтому:
 
@@ -538,8 +626,6 @@ SELECT pg_advisory_xact_lock(foundation.p07_endpoint_lock_key($1::uuid,$2::text)
 **Догрузка не переоткрывает заявку и не меняет её версию.** Файл — отдельная сущность; `requests.row_version` не двигается, `If-Match` карточки не инвалидируется. Иначе добавление фото ломало бы конкурентные команды по заявке.
 
 **Квота та же:** догрузка считается в те же `max_owner_bytes` и `max_owner_files`, что и первичная загрузка (§8.1).
-
-**Догрузка не переоткрывает заявку и не меняет её версию.** Файл — отдельная сущность; `requests.row_version` не двигается, `If-Match` карточки не инвалидируется. Иначе добавление фото ломало бы конкурентные команды по заявке.
 
 ---
 
@@ -595,43 +681,46 @@ return await probeP05Layer(client, 'S3') || await probeP07Catalog(client) ? 'S3'
 
 ## 7. Авторизация чтения
 
-Чтение C-файла — три шага, как в P05, но с другой проверкой прав.
+Чтение файлов заявки в `04c` — **двухветвевое** (покрывает и бот-файлы `C` из `request_client_files`, и ранее допущенные веб-файлы `F` из `request_files` у заявок `03a`/`03b`) и проходит три шага:
+
+- **Ветвь `F` (`source_kind = 'F'`):** `foundation.request_files rf` JOIN `file_upload_intents fui` (`fui.id = rf.intent_id`) JOIN `file_publications` JOIN `file_privacy_controls` (`delete_state = 'OPEN' AND access_epoch = 1`) при условии `NOT EXISTS (SELECT 1 FROM foundation.request_file_client_detachments d WHERE d.request_id = rf.request_id AND d.file_id = rf.file_id)`. Для уже привязанного `F`-файла сроки браузерной `F`-сессии (`s.expires_at`) и `file_upload_intents.expires_at` **не проверяются**, но его исходное согласие `file_consent_id = fui.consent_record_id` обязано быть действующим (`GIVEN`, не перекрыто `REVOKED` по `supersedes_id` и не `UNRESOLVED` в `restore_unresolved_scopes`).
+- **Ветвь `C` (`source_kind = 'C'`):** `foundation.request_client_files rcf` (`state = 'LIVE'`) JOIN `client_file_intents cfi` (`cfi.id = rcf.intent_id`) JOIN `client_file_publications` JOIN `client_file_privacy_controls` (`delete_state = 'OPEN' AND access_epoch = 1`). Помимо согласия заявки (`origin_consent_id = request_channel_origins.consent_id`), обязано действовать точное согласие загрузки **этого файла** (`file_consent_id = cfi.owner_consent_id`: `REQUEST_PROCESSING`, `action = 'GIVEN'`, не перекрыто `REVOKED` по `supersedes_id` и не `UNRESOLVED` в `restore_unresolved_scopes`).
+
+**Формат `ClientProjection.files` (согласовано с [04 §8](P07-04-CONTRACT.md#8-ts-типы)).** Для своей заявки или при `files_visible = true` возвращается массив `{ readonly id: string; readonly mime: string; readonly bytes: number }[]` (без несуществующего поля `name`, сортировка `ORDER BY file_id ASC`; при 0 файлов — `[]`), **включающий только файлы, у которых действующие оба согласия (`origin_consent_id` заявки И `file_consent_id` самого файла)**. Если участник группы Б отозвал свой `owner_consent_id`, загруженный им файл немедленно исчезает из `ClientProjection.files` для **всех** читателей (включая владельца заявки А), тогда как сама заявка А и остальные файлы с действующими согласиями остаются доступными. Для чужой заявки при `files_visible = false` возвращается `files: null`.
 
 | Шаг | Что проверяется | Отказ |
 |---|---|---|
-| `authorizeMetadata` | живая привязка читателя; доступ к заявке по [04 §5.2](P07-04-CONTRACT.md#52-единое-основание-доступа); `files_visible` исходной идентичности; действующее `REQUEST_PROCESSING` этой заявки. Возвращает метаданные и `access_epoch` для следующего шага; **сам аудит не пишет** (см. ниже) | `NOT_FOUND` |
-| `claimRead` | **сам создаёт допуск** в `client_file_access_grants` с полной областью (§7), повторно проверяя права и эпох под блокировкой | `STALE_CLAIM` |
-| `admitRead` | то же перед каждым chunk | `STALE_CLAIM` |
+| `authorizeMetadata` | живая привязка читателя; доступ к заявке по [04 §5.2](P07-04-CONTRACT.md#52-единое-основание-доступа) (включая `RevocationRuntimeGate` и отсутствие `restore_unresolved_scopes`); `files_visible` исходной идентичности (или своя заявка); **действующие оба `REQUEST_PROCESSING` — `origin_consent_id` заявки И `file_consent_id` самого файла (`cfi.owner_consent_id` / `fui.consent_record_id`)**; живая публикация из ветви `F` или `C`. Пишет аудит раскрытия `P07_READ_CLIENT_FILE` на отдельном соединении (`synchronous_commit = on`) до возврата ответа | `NOT_FOUND` |
+| `claimRead` | **сам создаёт допуск** в `client_file_access_grants` с полной областью (§7, §10, включая `origin_consent_id` и `file_consent_id`), повторно проверяя права, оба согласия и эпох под блокировкой (квота Q04-16: ≤ 1 активного допуска на `(publication_id, reader_identity_id)`) | `NOT_FOUND` / `ACCESS_LIMIT` |
+| `admitRead` | перед каждым chunk: проверяет подлинность `(claim_id, reader_identity_id, reader_endpoint_id)` — чужой/неизвестный `claim_id` даёт `NOT_FOUND`; подлинный claim этого читателя, у которого истёк `expires_at`, стоит `fenced_at IS NOT NULL`, **отозвано или `UNRESOLVED` любое из двух согласий (`grant.origin_consent_id` или `grant.file_consent_id`)**, файл снят (`DETACHED` / появилась запись в `request_file_client_detachments`) или сменился `access_epoch`, даёт `STALE_CLAIM` | `NOT_FOUND` / `STALE_CLAIM` |
 
-**Отдельного «подписанного тикета» нет — и это исправление.** Прежние редакции вводили тикет, но нигде не называли, кто его выдаёт: строка `claimRead` требовала «тикет предъявлен», а `authorizeMetadata` его не выдавал. Это была выдуманная сущность. В P05 её нет: `authorizeMetadata` возвращает метаданные, **аудита не пишет** ([registry.ts:96-104](../apps/api/src/files/file-access/registry.ts#L96)), а `claimRead` создаёт допуск с `generation`, сроком и эпохом ([registry.ts:150-174](../apps/api/src/files/file-access/registry.ts#L150), [:173](../apps/api/src/files/file-access/registry.ts#L173)). C-ветвь повторяет эту схему, а не изобретает вторую; аудит раскрытия она добавляет сама (§7, ниже).
+**Отдельного «подписанного тикета» нет — и это исправление.** Прежние редакции вводили тикет, но нигде не называли, кто его выдаёт: строка `claimRead` требовала «тикет предъявлен», а `authorizeMetadata` его не выдавал. Это была выдуманная сущность. В P05 её нет: `authorizeMetadata` возвращает метаданные, а `claimRead` создаёт допуск с `issue_generation`, сроком и эпохом ([registry.ts:150-174](../apps/api/src/files/file-access/registry.ts#L150)). C-ветвь повторяет эту схему, а аудит раскрытия `P07_READ_CLIENT_FILE` пишет по правилу [04 §6.4](P07-04-CONTRACT.md#64-аудит-чтения-pii).
 
-**Почему claim лучше подписанного тикета.** Claim живёт на сервере, поэтому его отзыв не требует ни хранения токенов, ни их инвалидации: эпох и `generation` читаются из control при каждом допуске. Подписанный токен пришлось бы либо хранить (тогда он не отличается от claim), либо делать самодостаточным (тогда отзыв невозможен до истечения).
+**Почему claim лучше подписанного тикета.** Claim живёт на сервере, поэтому его отзыв не требует ни хранения токенов, ни их инвалидации: эпох и `fenced_at` читаются под блокировкой при каждом допуске.
 
 **Область claim задаётся явно.** Допуск действителен только при совпадении **всех** компонент:
 
 | Компонента | Что фиксирует | Зачем |
 |---|---|---|
-| `request_id` | конкретная заявка | claim одной заявки не читает файлы другой |
+| `request_id`, `source_kind` | конкретная заявка и ветвь (`'F'` \| `'C'`) | claim одной заявки не читает файлы другой |
 | `file_id` и `publication_id` | конкретный файл и его публикация | claim не переносится на другой файл |
 | `reader_identity_id` и `reader_endpoint_id` | аутентифицированный читатель | пересланный claim не работает у другого |
-| `purpose` | `FILE_READ` | claim нельзя предъявить в другом назначении |
-| `expires` | срок | claim не вечен |
-| `access_epoch` | эпох публикации на момент выдачи | удаление и смена публикации обесценивают claim |
-| `membership_id`/`membership_version` | период членства читателя | повторное вступление не оживляет claim |
-| `binding_id`/`binding_version` | привязка читателя | отзыв привязки обесценивает claim |
-| `settings_version` | настройки видимости владельца | скрытие файлов действует немедленно |
+| `access_basis_kind` | `'OWN' \| 'GROUP' \| 'D25_LOCAL' \| 'D25_CROSS'` | различает собственное чтение, D25 (`membership_id IS NULL`) и группу |
+| `membership_id`/`membership_version` | период членства читателя (nullable при `OWN`/`D25_*`) | повторное вступление не оживляет claim |
+| `binding_id`/`binding_version`, `reader_cross_basis`, `owner_cross_basis` | привязка читателя и межканальные основания обеих сторон | отзыв привязки или `CROSS_CHANNEL_IDENTITY` обесценивает claim |
+| `settings_version`, `access_epoch`, `runtime_epoch` | настройки владельца, эпох публикации и эпоха рантайма | скрытие файлов, `DetachRequestFile` и рестарт действуют немедленно |
+| `origin_consent_id`, `file_consent_id` | точные `REQUEST_PROCESSING` согласия заявки и загрузки этого файла | отзыв `owner_consent_id` загрузившего участника сразу прерывает поток (`STALE_CLAIM`) без закрытия заявки |
+| `purpose`, `expires_at` | `FILE_READ` и срок действия | claim не вечен и не переносится в другое назначение |
 
-**Аудит раскрытия — новое требование C-ветви, а не копия P05.** Это надо сказать честно: в P05 `authorizeMetadata` аудит **не пишет** — он только проверяет право и возвращает представление ([registry.ts:96-104](../apps/api/src/files/file-access/registry.ts#L96)). Прежняя редакция приписывала ему запись аудита, и это было неверно.
-
-C-ветвь обязана писать аудит раскрытия **сама**, потому что этого требует [IDENTITY:61](P07-IDENTITY.md#L61): основание обработки фиксируется при раскрытии данных. Точка записи:
+**Аудит раскрытия — по единому правилу [04 §6.4](P07-04-CONTRACT.md#64-аудит-чтения-pii).** Точка записи `P07_READ_CLIENT_FILE` (отдельное соединение с `synchronous_commit = on`, до выдачи ответа):
 
 | Событие | Когда пишется аудит |
 |---|---|
-| Выдача метаданных | в той же транзакции, **до** возврата ответа |
-| Открытие байтового потока | при `claimRead`, если метаданные в этом запросе не запрашивались |
-| Каждый chunk | не пишется отдельно: допуск уже зафиксирован, иначе журнал распухнет на каждом chunk |
+| Выдача метаданных (`authorizeMetadata`) | до возврата метаданных (и при `ReadClientCard`, если `files` не пуст) |
+| Открытие байтового потока (`claimRead`) | при `claimRead`, если метаданные в этом запросе не запрашивались |
+| Каждый chunk (`admitRead`) | не пишется отдельно: допуск уже зафиксирован |
 
-**Аудит до выдачи, а не после.** Если писать его после отправки байтов, отказ аудита уже ничего не остановит. Поэтому запись — часть транзакции допуска: аудит не записан → допуска нет.
+**Аудит до выдачи, а не после.** Если писать его после отправки байтов, отказ аудита уже ничего не остановит. Поэтому ошибка записи аудита → `DEPENDENCY_UNAVAILABLE`, и чтение не выполняется.
 
 **Прямое чтение без claim запрещено.** Если реализация захочет отдавать байты «сразу после метаданных», это обойдёт и `admitRead`, и аудит допуска. Единственный путь — три шага выше.
 
@@ -649,9 +738,8 @@ C-ветвь обязана писать аудит раскрытия **сам�
 
 | Ситуация | Ответ | Почему |
 |---|---|---|
-| Claim подлинный, право отозвано после выдачи | `STALE_CLAIM` (409) | клиент знает, что claim был, и должен перечитать; скрывать нечего |
-| Claim подделан, просрочен или чужой | `NOT_FOUND` (404) | существование файла не подтверждается |
-| Файл удалён | `NOT_FOUND` (404) | удалённого не существует |
+| Claim подлинный для этого читателя, право отозвано / `fenced_at IS NOT NULL` / `expires_at` истёк / файл снят (`DETACHED`) / `access_epoch` вырос | `STALE_CLAIM` (409) | клиент знает, что claim был, и должен перечитать; скрывать нечего |
+| Claim подделан или чужой; либо новый запрос (`authorizeMetadata`/`claimRead`) к снятому/удалённому файлу | `NOT_FOUND` (404) | существование файла не подтверждается |
 
 **`files_visible` — настройка исходной идентичности заявки, а не читателя.** Иначе участник группы мог бы включить себе видимость и увидеть чужие файлы, которые владелец скрыл.
 
@@ -715,7 +803,7 @@ T = { intents: 'foundation.file_upload_intents', raw: 'foundation.file_upload_at
 | Значит срок из §4.1 не исполняется | «24 часа» остаются словами |
 | И нарушается право на удаление | владелец ждёт стирания, а байты лежат |
 
-**Поэтому 04c обязан не «расширить исключение», а ввести планировщик для своей ветви:** отдельная выборка кандидатов по `client_file_intents` (или явная ветвь в общей выборке), собственный проход удаления и собственный срок. Это не правка одной строки — это второй планировщик.
+**Поэтому 04c обязан не «расширить исключение», а ввести планировщик для своей ветви:** отдельная выборка кандидатов по `client_file_intents` (или явная ветвь в общей выборке), собственный проход удаления и собственный срок: непривязанные к `request_client_files` намерения и публикации стираются по истечении `intent.expires_at = intent.created_at + interval '24 hours'` — как для закрытых без подачи черновиков (`EXPIRED`/`CANCELLED`/`REVOKED`), так и для не вошедших в `selected_intent_ids` или не успевших привязаться к `CONSUMED`-черновику до `intent.expires_at`, и для незавершённой догрузки (`request_id IS NOT NULL`). Это не правка одной строки — это второй планировщик.
 
 **Ловушка вторая: удаление — это `UPDATE`, а не `DELETE`.** Состояние удаления живёт в `file_privacy_controls.delete_state` (`OPEN` → `PENDING_LEDGER` → `LEDGERED` → `VERIFY_PENDING` → `CONFIRMED_ABSENT`), и переход выполняется `UPDATE` под блокировкой ([deletion.ts:21-36](../apps/api/src/files/file-privacy/deletion.ts#L21), [:64-65](../apps/api/src/files/file-privacy/deletion.ts#L64)).
 
@@ -740,27 +828,28 @@ T = { intents: 'foundation.file_upload_intents', raw: 'foundation.file_upload_at
 | Аспект | Требование |
 |---|---|
 | Кто | исходная идентичность заявки, либо участник группы с `manage_allowed = true` (это изменение заявки, значит право управления, §9) |
-| Вход | `requestHandle` (§6.2 контракта 04), `fileId`, `If-Match` композита заявки, `confirm: true` |
-| Что проверяется | живая привязка; доступ к заявке по [04 §5.2](P07-04-CONTRACT.md#52-единое-основание-доступа); `manage_allowed` для чужой; ребро в состоянии `LIVE` |
-| Действие | `LIVE → DETACHED` одним `UPDATE` с предикатом `state='LIVE'`; `rowCount = 1` — доказательство права продолжить |
-| Порядок | блокировка ребра `FOR UPDATE` **до** `UPDATE`; порядок блокировок общий с чтением (§7) и удалением, поэтому «сняли» и «читаем» не могут оба выиграть |
-| Отказ | ребра нет, оно не `LIVE` или нет права → `NOT_FOUND` (существование файла не подтверждается) |
+| Вход | `requestHandle` (§6.2 контракта 04), `fileId`, `If-Match` композита заявки, `confirm: true`, `Idempotency-Key` (фиксируется в `client_file_command_results` для безопасного replay) |
+| Что проверяется | живая привязка; доступ к заявке по [04 §5.2](P07-04-CONTRACT.md#52-единое-основание-доступа); `manage_allowed` для чужой; для `C`-файла — ребро `request_client_files` в состоянии `LIVE`; для `F`-файла (Q04-15) — строка `request_files` существует и нет записи в `request_file_client_detachments` |
+| Действие | Для `C`: `request_client_files` `LIVE → DETACHED` + `client_file_privacy_controls.access_epoch = access_epoch + 1`. Для `F`: `INSERT INTO foundation.request_file_client_detachments` (сама `request_files` и `file_privacy_controls` не меняются!). Для обеих ветвей: выставляется `fenced_at` активным `client_file_access_grants` этого файла **и** операция проходит через двухфазный протокол внешнего журнала отзывов [04 §11.3](P07-04-CONTRACT.md#113-восстановление-и-внешний-журнал-отзывов) (`scope_kind = 'CLIENT_FILE'`, `fence_kind = 'FILE_DETACHED'`), чтобы откат снимка не воскресил снятый файл |
+| Порядок | единый 10-шаговый порядок (§5.1): блокировка `FOR UPDATE` до `UPDATE`, поэтому «сняли» и «читаем» не могут оба выиграть |
+| Отказ | файла нет, уже снят (`DETACHED`/есть detachment) или нет права → `NOT_FOUND` (при совпадении `Idempotency-Key` и отпечатка в `client_file_command_results` — прежний результат) |
 | Версия заявки | **не двигается**: снятие файла не инвалидирует `If-Match` карточки, как и догрузка (§5.1) |
-| Аудит | обязателен: кто снял, какой файл, когда |
+| Аудит | обязателен: кто снял, какой файл, ветвь `F`/`C`, когда |
 
 **Почему нельзя «просто удалить привязанный».** Пока ребро `LIVE`, удаление запрещено — иначе заявка осталась бы со ссылкой на стёртые байты. Снятие делает намерение явным и проверяемым: сначала право и решение, потом байты.
 
-**Что происходит с уже выданным claim при снятии.** Claim обесценивается: `access_epoch` публикации меняется, поэтому `admitRead` на следующем chunk отвечает `STALE_CLAIM`. Уже допущенный chunk завершается — то же правило, что при отзыве права (§7).
+**Что происходит с уже выданным claim при снятии.** `fenced_at` и рост `access_epoch` обесценивают claim немедленно: `admitRead` на следующем chunk отвечает `STALE_CLAIM` (409). Уже допущенный chunk завершается — то же правило, что при отзыве права (§7).
 
-**Журнал и восстановление обязательны.** У F-ветви есть ledger (`ledger_seq`, `ledger_hash`) и восстановление; C-ветвь без них не отличит «удалено» от «потеряно».
+**Журнал и восстановление обязательны.** У F-ветви есть ledger (`ledger_seq`, `ledger_hash`) и восстановление; C-ветвь без них и без `CLIENT_FILE`/`FILE_DETACHED` во внешнем журнале [04 §11.3](P07-04-CONTRACT.md#113-восстановление-и-внешний-журнал-отзывов) не отличит «удалено/снято» от «потеряно» при откате снимка до прогона воркера удаления.
 
-**Восстановление обязано применять удаления, случившиеся ПОСЛЕ снимка.** Это исправление: прежняя редакция защищала только `CONFIRMED_ABSENT`, уже попавший в снимок, — а самый опасный случай обратный:
+**Восстановление обязано применять удаления и снятия, случившиеся ПОСЛЕ снимка.** Это исправление: прежняя редакция защищала только `CONFIRMED_ABSENT`, уже попавший в снимок, — а самый опасный случай обратный:
 
 | Ситуация | Что обязано произойти |
 |---|---|
 | Файл был жив в снимке, удалён после | восстановление **не воскрешает** его: независимый ledger и head читаются **до** открытия чтения, и удаление применяется |
+| Файл был снят (`DetachRequestFile`) после снимка, но воркер ещё не стёр байты | внешний журнал [04 §11.3](P07-04-CONTRACT.md#113-восстановление-и-внешний-журнал-отзывов) (`CLIENT_FILE`/`FILE_DETACHED`) для `C` принудительно переводит `request_client_files` в `DETACHED` и поднимает `client_file_privacy_controls.access_epoch`, а для `F` гарантирует запись в `request_file_client_detachments` (`detach_source = 'FENCE_RESTORED'`) до открытия чтения |
 | Файл был удалён в снимке | не воскрешается (как и раньше) |
-| Право отозвано после снимка | доступ не возвращается: `access_epoch` из ledger выше снимка |
+| Право отозвано после снимка | доступ не возвращается: сверка внешнего журнала [04 §11.3](P07-04-CONTRACT.md#113-восстановление-и-внешний-журнал-отзывов) + `access_epoch` из ledger выше снимка |
 
 **Порядок обязателен:** сначала читается внешний ledger и определяется high-watermark, затем применяются удаления, и **только потом** открывается чтение. Иначе окно между восстановлением и применением ledger отдало бы удалённые файлы.
 
@@ -781,7 +870,7 @@ T = { intents: 'foundation.file_upload_intents', raw: 'foundation.file_upload_at
 
 1. **`allowed_mime_types`** — что принимается на регистрации (из политики, включая PDF).
 2. **`publishable_mime_types`** — что может стать файлом заявки (только изображения).
-3. **Поведение при отказе на публикации** — `FAILED`, файл не становится доступным, черновик продолжает жить; клиент видит отказ по конкретному файлу, а не по всей подаче.
+3. **Поведение при отказе на публикации** — в `client_file_intents` / `client_file_sanitized` фиксируется терминальное состояние `REJECTED`, файл не становится публикацией, **освобождает логическую квоту** `max_owner_files` / `max_owner_bytes` (и очищается планировщиком), а черновик продолжает жить; клиент видит отказ по конкретному файлу, а не по всей подаче.
 
 **Размер и число — по владельцу, а не по заявке.** `max_owner_bytes` и `max_owner_files` считаются по идентичности; `max_file_bytes` — по файлу. Отдельного лимита «на заявку» в политике нет, и 04c его не изобретает.
 
@@ -819,7 +908,7 @@ T = { intents: 'foundation.file_upload_intents', raw: 'foundation.file_upload_at
 
 **Собственная загрузка `manage_allowed` не требует.** Владелец заявки распоряжается своей заявкой без чужого разрешения; шаг 6 §5.2 применяется к чужой заявке.
 
-**Чего это не разрешает.** Участник с `manage_allowed` не получает права читать файлы сверх `files_visible` владельца и не становится владельцем заявки. Он добавляет **свой** материал под **своё** согласие; чужое согласие не занимается.
+**Чего это не разрешает — и что происходит при отзыве `owner_consent_id`.** Участник с `manage_allowed` не получает права читать файлы сверх `files_visible` владельца и не становится владельцем заявки. Он добавляет **свой** материал под **своё** согласие; чужое согласие не занимается. Если загрузивший участник позже отзывает своё `REQUEST_PROCESSING` согласие (`owner_consent_id`), правовое основание выдачи именно этого файла исчезает: (1) файл немедленно исключается из `ClientProjection.files` для всех читателей (включая владельца заявки), а `authorizeMetadata`/`claimRead` возвращают `404 NOT_FOUND`; (2) в той же транзакции отзыва под `p07_identity_lock_key` активные `client_file_access_grants` с `origin_consent_id = $consent_id OR file_consent_id = $consent_id` помечаются `fenced_at = coalesce(fenced_at, clock_timestamp())`; (3) уже открытый поток завершает текущий допущенный chunk, а следующий вызов `admitRead` отклоняется с `409 STALE_CLAIM` (§7); сама заявка и файлы других участников с действующими согласиями остаются доступными.
 
 ---
 
@@ -831,14 +920,20 @@ T = { intents: 'foundation.file_upload_intents', raw: 'foundation.file_upload_at
 
 | Таблица | Назначение | Ключевые ограничения и связи |
 |---|---|---|
-| `client_intake_draft` | черновик подачи: владелец, основание, срок | `UNIQUE(endpoint_id, idempotency_key)`; `identity_id`, `endpoint_id`, `binding_id`, `consent_id`, `created_binding`; `state IN ('OPEN','CONSUMED','EXPIRED','CANCELLED','REVOKED')`; `consumed_by_request_id` с `UNIQUE` |
-| `client_file_intents` | намерение загрузки | `UNIQUE(draft_id, idempotency_key)` для черновика и `UNIQUE(request_id, idempotency_key)` для догрузки; **ровно один контекст** (§5.1) |
+| `client_intake_draft` | черновик подачи: владелец, основание, срок | `UNIQUE(endpoint_id, idempotency_key)`; `identity_id`, `endpoint_id`, `binding_id`, `consent_id`, `proof_id`, `fingerprint_key_id`, `fingerprint`, `selected_intent_ids uuid[]`, `created_binding`; `state IN ('OPEN','CONSUMED','EXPIRED','CANCELLED','REVOKED')`, `close_reason`, `consumed_at`, `closed_at`; `consumed_by_request_id` с `UNIQUE` |
+| `client_file_intents` | намерение загрузки | `UNIQUE(draft_id, idempotency_key) WHERE draft_id IS NOT NULL` и `UNIQUE(request_id, owner_endpoint_id, idempotency_key) WHERE request_id IS NOT NULL`; **ровно один контекст** (§5.1); терминальное состояние `REJECTED` освобождает квоту |
 | `client_file_attempts` | попытка загрузки: объект, байты, состояние | `owner_identity_id NOT NULL`, `owner_endpoint_id NOT NULL`; контекст наследуется от намерения |
+| `client_file_quarantine_objects` | привязка сырой попытки к карантину | `UNIQUE(attempt_id)`; связывает `client_file_attempts (VERIFIED)` → `client_file_sanitized` → `client_file_publications` |
 | `client_file_sanitized` | результат обработки | ровно одна принятая попытка на намерение; **mime ограничен изображениями** (§8.1) |
 | `client_file_publications` | допущенный файл: `file_id`, mime, размер, sha256 | `UNIQUE(file_id)` |
-| `request_client_files` | привязка файла к заявке | `PRIMARY KEY(request_id, file_id)`, `UNIQUE(file_id)`; **составной FK** на публикацию и намерение |
-| `client_file_privacy_controls` | состояние удаления, удержание, ledger | переход только вперёд; `ledger_seq`/`ledger_hash` для восстановления |
-| `client_file_access_grants` | durable-допуск чтения и его полная область | `PK(claim_id)`; компоненты области из §7; `generation`, `expires_at`, `settled_at`; `UNIQUE(publication_id) WHERE settled_at IS NULL AND expires_at > now()` не ставится — параллельность решается проверкой под блокировкой |
+| `request_client_files` | привязка C-файла к заявке | `PRIMARY KEY(request_id, file_id)`, `UNIQUE(file_id)`; `state IN ('LIVE','DETACHED','ERASED')`; **составной FK** на публикацию и намерение |
+| `request_file_client_detachments` | снятие веб-файлов (`F` из `03a`/`03b`) клиентом канала (Q04-15) | `PRIMARY KEY(request_id, file_id)`, `FOREIGN KEY (request_id, file_id) REFERENCES foundation.request_files(request_id, file_id) ON DELETE RESTRICT`, `detach_source IN ('CLIENT_COMMAND','FENCE_RESTORED')`, nullable при `'FENCE_RESTORED'` `detached_by_identity_id`, `detached_by_endpoint_id`, `receipt_id` (`CHECK ((detach_source = 'CLIENT_COMMAND' AND detached_by_identity_id IS NOT NULL AND detached_by_endpoint_id IS NOT NULL AND receipt_id IS NOT NULL) OR (detach_source = 'FENCE_RESTORED' AND detached_by_identity_id IS NULL AND detached_by_endpoint_id IS NULL AND receipt_id IS NULL))`), `detached_at`; **append-only**, саму `request_files` не меняет |
+| `client_file_privacy_controls` | состояние удаления, удержание, ledger | переход только вперёд (`delete_shape_check` не требует `access_epoch = 1` при `delete_state = 'OPEN'`, т.к. `DetachRequestFile` поднимает `access_epoch`); `ledger_seq`/`ledger_hash` для восстановления |
+| `client_file_delete_items` | граф удаляемых объектов (`RAW` + `SANITIZED`) | `PRIMARY KEY (event_id, intent_id, attempt_kind, attempt_id)`; используется для `delete_graph_sha256` в ledger |
+| `client_file_access_grants` | durable-допуск чтения и его полная область | `PK(claim_id)`; `source_kind IN ('F','C')`, `access_basis_kind`, nullable `membership_id`/`membership_version`, `reader_cross_basis`, `owner_cross_basis`, `origin_consent_id`, `file_consent_id` (FK на `consent_records(id)`), `runtime_epoch`, неизменяемый `issue_generation`, `fenced_at`, `expires_at`, `settled_at`; квота Q04-16: `UNIQUE(publication_id, reader_identity_id) WHERE settled_at IS NULL` |
+| `client_file_command_results` | журнал идемпотентности клиентских файловых команд (`DetachRequestFile`) | `PRIMARY KEY (operation, actor_scope, key_digest)` с `fingerprint` и `audit_id` |
+
+Дополнительно C-ветвь использует существующую таблицу `foundation.file_runtime_epochs` (шаг 0 блокировок, `FOR SHARE`, и определение смены `runtime_epoch` при рестарте).
 
 **Связи строятся по фактическим колонкам, а не по желаемым.** Прежняя редакция предлагала `(consent_id, identity_id, endpoint_id)` — такой ключ невозможен: у `consent_records` **нет** `identity_id`, канальное согласие хранит `channel_endpoint_id` ([026:19](../prisma/migrations/20261201000200_p07_channel_consent/migration.sql#L19)), а `session_id` обнуляется для канального источника ([026:28-30](../prisma/migrations/20261201000200_p07_channel_consent/migration.sql#L28)). Кроме того, составной FK требует **существующего уникального ключа** на цели, а у `consent_records` его нет.
 
@@ -846,7 +941,7 @@ T = { intents: 'foundation.file_upload_intents', raw: 'foundation.file_upload_at
 
 | Что связывается | Как именно | Почему так |
 |---|---|---|
-| черновик → привязка | FK `(binding_id, identity_id, endpoint_id)` на `endpoint_bindings` — **если** такой уникальный ключ существует; иначе FK на `binding_id` плюс guard | проверить перед реализацией; `endpoint_bindings` имеет PK `id`, но не обязательно эту тройку |
+| черновик → привязка | **составной FK `(binding_id, endpoint_id) REFERENCES foundation.endpoint_bindings(id, endpoint_id)`** + `BEFORE INSERT` guard на `identity_id` и `state = 'ACTIVE'` | уникальный ключ `endpoint_bindings_id_endpoint_key UNIQUE (id, endpoint_id)` реально существует в [032:48-49](../prisma/migrations/20261202000100_p07_identity_continuations/migration.sql#L48) |
 | черновик → согласие | FK `consent_id` → `consent_records(id)` **плюс** guard: `source='CHANNEL'`, `purpose='REQUEST_PROCESSING'`, `channel_endpoint_id = draft.endpoint_id` | `identity_id` в согласии нет, а тройки для составного FK нет |
 | черновик → тот же субъект | guard: `endpoint_bindings.identity_id = draft.identity_id` под блокировкой | это инвариант, а не ссылка |
 | публикация → намерение | FK `(intent_id, draft_id)` на `client_file_intents` с уникальным ключом **этой** таблицы (он у нас есть) | цель реальна, потому что таблица наша |
@@ -855,89 +950,40 @@ T = { intents: 'foundation.file_upload_intents', raw: 'foundation.file_upload_at
 
 **Правило, которое надо соблюдать при реализации:** если для составного FK нет уникального ключа на цели, а добавлять его в чужую таблицу запрещено (§11), то связь обеспечивается **guard'ом под блокировкой**, а не «FK, который выглядит правильным». Молчаливо неработающий FK хуже его отсутствия.
 
-**Область claim хранится целиком, а не тремя колонками.** Прежняя редакция говорила «как в P05: `read_lease_id`, `read_generation`, `read_expires_at`», но этих трёх колонок **недостаточно** для области из девяти компонент (§7): в P05 область выводится из аргументов запроса и строки намерения, потому что читатель там — сессия, а в C-ветви читатель — канал, и его членство, привязка и настройки меняются независимо.
-
-Поэтому C-ветвь хранит область явно, в `client_file_access_grants`:
+**Область claim хранится целиком, а не тремя колонками.** C-ветвь хранит область явно, в `client_file_access_grants`:
 
 | Колонка | Зачем |
 |---|---|
 | `claim_id` | идентификатор допуска |
-| `request_id`, `file_id`, `publication_id` | что именно читается |
+| `request_id`, `source_kind`, `file_id`, `publication_id` | что именно читается (`'F'` или `'C'`) |
 | `reader_identity_id`, `reader_endpoint_id` | кто читает |
-| `membership_id`, `membership_version` | при каком периоде членства выдан |
-| `binding_id`, `binding_version` | при какой привязке |
-| `settings_version` | при каких настройках |
-| `access_epoch` | эпох публикации |
+| `access_basis_kind` | `'OWN' \| 'GROUP' \| 'D25_LOCAL' \| 'D25_CROSS'` |
+| `membership_id`, `membership_version` | при каком периоде членства выдан (nullable при `OWN`/`D25_*`, `CHECK ((access_basis_kind = 'GROUP') = (membership_id IS NOT NULL AND membership_version IS NOT NULL))`) |
+| `binding_id`, `binding_version`, `reader_cross_basis`, `owner_cross_basis` | при какой привязке и каких межканальных основаниях |
+| `settings_version`, `access_epoch`, `runtime_epoch` | настройки владельца, эпох публикации и эпоха рантайма |
+| `origin_consent_id`, `file_consent_id` | точные `REQUEST_PROCESSING` согласия заявки и файла (`NOT NULL`, FK на `consent_records(id)`) |
 | `purpose` | `FILE_READ` |
-| `generation`, `expires_at`, `settled_at` | срок и завершение |
-| `fenced_at`, `settle_reason`, `settle_generation` | подтверждённое прекращение (`FENCED` + ACK с этим `generation`) либо штатное закрытие (`CLOSED`) |
+| `issue_generation`, `expires_at`, `settled_at` | неизменяемый generation выдачи, срок и завершение |
+| `fenced_at`, `settle_reason` | немедленный отзыв (`fenced_at`) и штатное/подтверждённое закрытие (`CLOSED` \| `FENCED_ACK` \| `EPOCH_DRAINED`) |
 
-**Это отдельная таблица, а не колонки control.** Причина: control — одна строка на публикацию, а допусков может быть несколько и они должны быть **проверяемы по отдельности**. Три колонки в control описывают только последний допуск и стирают предыдущий, поэтому отзыв нельзя доказать для каждого.
+**Квота потоков в группе (Q04-16).** Вместо «1 поток на всю публикацию» действует по-участниковый лимит:
+- частичный уникальный индекс `UNIQUE (publication_id, reader_identity_id) WHERE settled_at IS NULL` (не более `1` активного потока на файл у одного читателя);
+- потолок одновременных потоков на одну публикацию в группе (например `<= 8`) и на одного читателя, проверяемый под блокировкой при `claimRead`.
+Стирание байтов удаляемого C-файла по-прежнему ждёт `settled_at IS NOT NULL` по **всем** допускам этой публикации.
 
-**Что происходит при перезапуске.** Допуск переживает перезапуск, потому что он в БД, а не в памяти: `expires_at` проверяется по `clock_timestamp()`, `generation` — по текущему значению. Незавершённый допуск (`settled_at IS NULL`) после перезапуска **остаётся занятым** и не считается завершённым сам по себе: иначе перезапуск сервиса молча разрешил бы второй поток, пока первый ещё читает из хранилища. Он освобождается только по подтверждённому завершению или по fencing (§ ниже).
-
-**Расчёт с прежним допуском — по подтверждённому завершению, а не по сроку.** Здесь прежняя редакция ошибалась, и ошибка была опасной.
-
-В P05 занятость допуска определяется **наличием** `read_lease_id`, а не его сроком: `if (control.read_lease_id !== null || …) refuseLifecycle('ACCESS_LIMIT')` ([registry.ts:161-163](../apps/api/src/files/file-access/registry.ts#L161)). Освобождение требует **подтверждённого** завершения: локальный `GET` и pull должны быть урегулированы, и только потом `releaseReadClaim` пишет освобождение ([read.ts:181-203](../apps/api/src/files/file-access/read.ts#L181)). Комментарий там прямой: «The local resources have settled; the durable claim remains blocked if release did not commit».
-
-Причина в том, что **срок не является доказательством** завершения: держатель мог ещё читать из хранилища, а исход внешнего `GET` может быть неизвестен. Это же зафиксировано для восстановления ([inventory.ts:28-33](../apps/api/src/files/file-restore/inventory.ts#L28)).
-
-Поэтому в C-ветви:
-
-| Ситуация | Поведение |
-|---|---|
-| `settled_at IS NULL`, срок не истёк | `ACCESS_LIMIT`: второй допуск не выдаётся |
-| `settled_at IS NULL`, срок **истёк** | **тоже `ACCESS_LIMIT`**, пока не выполнено подтверждённое освобождение: срок не доказывает, что внешний `GET` завершился |
-| `settled_at IS NOT NULL` | освобождено, новый допуск разрешён |
-
-**Как «забытый» допуск перестаёт блокировать — и почему ни срок, ни heartbeat не годятся.** Прежние редакции предлагали сначала внешний реестр `GET`, потом аренду процесса с heartbeat. Оба варианта **не доказывают** завершения, и второй опаснее первого, потому что выглядит доказательством:
-
-| Предложенное «доказательство» | Почему не годится |
-|---|---|
-| срок `expires_at` | живой процесс мог читать дольше; срок говорит лишь, что допуск не продлят |
-| внешний реестр `GET` | его не существует: у объектного хранилища нет учёта GET по claim, а `HEAD` доказывает существование объекта, а не завершение потока |
-| тишина heartbeat | живой процесс может быть **приостановлен**, потерять БД или связь, продолжая отдавать байты из уже открытого потока. Тишина — не завершение |
-
-Поэтому **автоматического освобождения по времени или по тишине нет.** Допуск освобождается только двумя путями:
-
-| Путь | Условие |
-|---|---|
-| Штатное завершение | свой обработчик закрыл поток и заполнил `settled_at` — единственное доказательство, которое у нас есть |
-| Подтверждённое прекращение писателя | **ACK от держателя** с совпадающим `generation` либо **доказанная смерть процесса**; bump `generation` сам по себе освобождением не является |
-
-**Fencing — это подтверждение, а не запрос.** Прежняя редакция говорила «`generation` увеличивается, и возобновившийся писатель получает отказ». Этого **недостаточно**, и причина в коде: после подтверждённого допуска байты копируются из памяти без единой записи в БД — `admitRead` коммитит допуск, затем `live.bytes` копируется и отдаётся ([read.ts:215-233](../apps/api/src/files/file-access/read.ts#L215), комментарий там прямой: «Consent/epoch/storage changes *after* confirmed admission may not retract this one admitted chunk»).
-
-Значит процесс, приостановленный **после** допуска, отдаст chunk, даже если другой экземпляр уже увеличил `generation` и пометил допуск `FENCED`: ему не нужно писать в БД, чтобы это сделать.
-
-Поэтому bump `generation` — это **запрос** на прекращение, а не доказательство. Освобождение требует одного из двух:
-
-| Путь | Что требуется | Почему этого достаточно |
-|---|---|---|
-| **ACK от держателя** | старый держатель подтверждает прекращение записью с **совпадающим** `generation` и заполняет `settled_at` после проверенного завершения ввода-вывода | подтверждает тот, кто реально может отдавать байты |
-| **Доказанная смерть процесса** | авторитетный источник (реестр процессов или брокер) подтверждает, что экземпляр не работает и **не может** продолжать ввод-вывод | мёртвый процесс не отдаёт байты, потому что отдавал их он же |
-
-**ACK обязан нести совпадающий `generation`.** Иначе подтверждение от прежнего держателя приняли бы за подтверждение от текущего, и fencing обходился бы повторным использованием старого допуска.
-
-**Пока нет ни ACK, ни доказанной смерти — допуск занят бессрочно.** Это то же fail closed, что и для срока: `ACCESS_LIMIT` и разбор оператором. Обещание «освободится само» здесь невыполнимо, и лучше это признать, чем написать таймаут, который выглядит как гарантия.
-
-**Чего bump `generation` всё-таки достигает.** Он гарантирует, что держатель **не начнёт новый** chunk: следующий `admitRead` увидит несовпадение и откажет. То есть fencing закрывает будущие чтения немедленно, а текущий допущенный chunk — только через ACK или смерть процесса. Эти два эффекта надо различать и не выдавать первый за второй.
-
-**Что это значит практически: допуск может блокировать файл неограниченно долго.** Это осознанно. Заблокированный файл — отказ в чтении (`ACCESS_LIMIT`) и видимая проблема, которую разбирает оператор. Освобождённый, но всё ещё читаемый файл — утечка содержимого и двойной расход квоты, которые никто не заметит. Выбран отказ, а не тихая ошибка.
-
-**Поэтому `heartbeat` из области допуска убран.** Он создавал ложное доказательство; остаются `settled_at`, `fenced_at` и `generation`.
-
-**Чего нельзя делать.** Заменять допуск по истечении срока нельзя: старый поток мог ещё отдавать байты, и замена дала бы **два одновременных потока одного файла** либо двойной расход квоты.
+**Устранение самоблокировки ACK при fencing (исправление протокола `generation`).** В прошлой редакции предлагалось увеличивать `generation` на строке `claim_id` и требовать от держателя ACK с новым `generation`, что делало освобождение живого держателя невозможным. Теперь `issue_generation` (выданный при `claimRead`) на строке `claim_id` **неизменяем**, а отзыв проставляет `fenced_at = clock_timestamp()`. Следующий `admitRead` видит `fenced_at IS NOT NULL` и немедленно отвечает `409 STALE_CLAIM`, а штатный `releaseReadClaim` от держателя предъявляет `(claim_id, issue_generation)` и всегда успешно проставляет `settled_at = clock_timestamp()`, освобождая слот. При рестарте процесса с инкрементом `foundation.file_runtime_epochs.epoch` незакрытые слоты прежних эпох (`runtime_epoch < current_epoch`) закрываются процедурой fenced-drain со статусом `EPOCH_DRAINED` (внешний «реестр процессов» не требуется).
 
 **Append-only — про `DELETE`/`TRUNCATE`, и этого мало.** Statement-триггеры `DELETE`/`TRUNCATE` (D66) запрещают стирание строк, но **не запрещают `UPDATE`**: владелец таблицы или migrator может переписать любую строку. Поэтому для каждой таблицы, которая должна быть неизменяемой, нужен **отдельный `UPDATE`-guard**, а не только append-only:
 
 | Таблица | Что запрещено менять |
 |---|---|
 | `client_file_attempts`, `client_file_sanitized`, `client_file_publications` | всё, кроме колонок перехода состояния, и только вперёд |
-| `client_intake_draft` | `identity_id`, `endpoint_id`, `binding_id`, `consent_id`, `created_at` |
+| `client_intake_draft` | `identity_id`, `endpoint_id`, `binding_id`, `consent_id`, `proof_id`, `created_at` |
 | `request_client_files` | `request_id`, `file_id` (привязка не переписывается) |
+| `request_file_client_detachments` | полный запрет `UPDATE`/`DELETE`/`TRUNCATE` (строго append-only) |
 | `client_file_privacy_controls` | переход только по разрешённой цепочке состояний |
 
-**ACL runtime.** Колоночные гранты, а не табличные: `SELECT` на все, `INSERT` на перечисленные колонки, `UPDATE` только на колонки перехода состояния. `DELETE` не выдаётся ни одной таблице.
+**ACL runtime.** Строго поколоночные гранты, без каких-либо табличных `GRANT` (даже `GRANT SELECT ON <table>` запрещён `probeP07Catalog` — `has_table_privilege` обязан быть `false` для всех `P07_TABLES`!): `SELECT(col1, col2, ...)` на перечисленные колонки, `INSERT(col1, ...)`, `UPDATE(...)` только на колонки перехода состояния, и обязательный `DO $$` блок самопроверки `has_table_privilege = false` в конце миграции `037` (`20261204000200_p07_client_files`). `DELETE` не выдаётся ни одной таблице.
 
 ---
 
@@ -996,7 +1042,8 @@ T = { intents: 'foundation.file_upload_intents', raw: 'foundation.file_upload_at
 | **Планировщик C-ветви** | C-намерение **попадает** в выборку кандидатов (в отличие от F-таблиц) и стирается по сроку; §8 |
 | **Привязанный файл не удаляется** | `delete_state` публикации при живой привязке не переходит в удаление; линеаризация «привязали ↔ решили удалить»; §8 |
 | **PDF не публикуется** | загрузка PDF проходит регистрацию и отклоняется на публикации с понятной ошибкой по файлу; §8.1 |
-| **Часть файлов не готова** | заявка создаётся, привязаны только `READY`; остальные догоняют тем же путём; §8.1 |
+| **Часть файлов не готова** | заявка создаётся, привязаны только `READY`; остальные догоняют тем же путём в пределах `intent.created_at + 24h` **даже после истечения `draft.expires_at`** (при подаче на 23:56 и завершении обработки на 24:05 `bind` успешен; после `intent.created_at + 24h` — `NOT_FOUND` и уборка); §4, §5.1, §8.1 |
+| **Отзыв `owner_consent_id` загрузившего участника** | участник Б загружает файл `F_Б` в заявку А под согласием `C_Б`; при отзыве `C_Б` между фрагментами потока следующий `admitRead` отвечает `409 STALE_CLAIM`, повторные `authorizeMetadata`/`claimRead` по `F_Б` дают `404 NOT_FOUND`, `F_Б` скрыт из `ClientProjection.files`, а сама заявка А и файлы А остаются доступны; §7, §9 |
 | Проба P05 | `probeP07Catalog` возвращает `true`, `probeAttachmentInterlock` отвечает `S3`, `request_client_files` невидима, пины совпадают; §6 |
 | **Восстановление не воскрешает удалённое** | удаление, случившееся **после** снимка, применяется из ledger до открытия чтения; §8 |
 | **Профиль 037** | снимок схемы 037 проходит проверку профиля, а не падает с «Unreviewed schema profile»; §11 |
@@ -1014,11 +1061,11 @@ T = { intents: 'foundation.file_upload_intents', raw: 'foundation.file_upload_at
 | **Аудит до выдачи** | без записи аудита допуск не выдаётся; байтовый поток без `claimRead` невозможен; §7 |
 | **Исторический отпечаток не ломается** | подача без черновика использует прежнюю формулу байт в байт, законный повтор старой команды остаётся повтором; §4 |
 | **Черновик: срок, деактивация, идемпотентность** | повтор с тем же ключом даёт тот же `draftId`; по истечении 24 часов черновик закрыт, файлы стёрты, **привязка деактивирована как решил владелец**, в аудите `PRESUBMIT_EXPIRED`; §4.1 |
-| **`submitChannel` с черновиком и без** | одинаковый результат, одна идентичность; повтор с другим набором файлов → `IDEMPOTENCY_KEY_REUSED`; повтор того же черновика с новым ключом → отказ по однократности; §4 |
+| **`submitChannel` с черновиком и без** | одинаковый результат, одна идентичность; при подаче с `draftId` зарезервированный `proof_id` (`INTAKE_DRAFT`) штатно переходит в `CONSUMED` с тем же `consumed_by_request_id` (`037` `channel_proofs_consumption_guard` + `client_intake_draft_consume_final_guard`), а сторонний вызов или другая заявка не могут переиспользовать `proof_id`; после смены номера Г3 на открытом черновике → `CHANNEL_PROOF_REQUIRED`; повтор с другим набором файлов → `IDEMPOTENCY_KEY_REUSED`; повтор того же черновика с новым ключом → отказ по однократности; **подача без черновика → прежний отпечаток и прежнее поведение**; попытка переписать `consumed_by_request_id` → отказ guard'а; §4 |
 | **Менеджер не видит** | до создания заявки `MANAGER` получает `NOT_FOUND`; операция администратора принадлежит P07-06 и здесь не тестируется; §7.1 |
 | **Права при bind** | отзыв `manage_allowed` или согласия во время обработки даёт отказ на bind, файл не привязывается; §5.1 |
 | **`DetachRequestFile`** | снятие требует права и `If-Match`; claim обесценивается, следующий chunk — `STALE_CLAIM`; §8 |
-| **Fencing требует ACK или смерти процесса** | bump `generation` закрывает будущие chunk, но текущий допущенный отдаётся до ACK со совпадающим `generation` либо доказанной смерти; без них — `ACCESS_LIMIT` бессрочно; §7 |
+| **Fencing через `fenced_at` требует ACK или смены эпохи** | `fenced_at` закрывает будущие chunk (`409 STALE_CLAIM`), но текущий допущенный отдаётся до ACK с неизменяемым `issue_generation` либо смены `runtime_epoch` (`EPOCH_DRAINED`); без них — `ACCESS_LIMIT`; §7, §10 |
 | **Журнал недоступен — чтение закрыто** | без подтверждённого ledger head сервис отвечает `DEPENDENCY_UNAVAILABLE` и не отдаёт файлов; §11 |
 | **Догрузка не двигает версию** | после добавления файла `requests.row_version` неизменен, конкурентная команда не падает с `PRECONDITION_FAILED`; §5.1 |
 | **Append-only — не только `DELETE`** | `UPDATE` защищённых колонок отклоняется, а не проходит молча; §10 |
@@ -1047,6 +1094,8 @@ T = { intents: 'foundation.file_upload_intents', raw: 'foundation.file_upload_at
 |---|---|---|
 | **Q04c-6** | Достаточно ли 24 часов для черновика | **Оставлено 24 часа** как параметр среза; человек, отвлёкшийся на сутки, теряет файлы. Срок меняется настройкой, а не архитектурой, поэтому вопрос не блокирует код |
 | **Q04c-7** | Деактивация привязки после уборки несовместима с 02 | **Решено владельцем 02.12.2026: вариант A.** Привязка деактивируется с причиной `PRESUBMIT_EXPIRED`, перепривязка разрешается через обычное доказательство номера. Требуется узкая правка `everBound` в 02 — точный предикат и порядок выката в §4.2 |
+| **Q04-15** | Открепление старых веб-файлов (`F` из `03a`/`03b`) из бота | **Решено владельцем 03.12.2026:** разрешено в `04c` через отдельную append-only таблицу `request_file_client_detachments` и `fenced_at` без изменения `request_files` и `file_privacy_controls` (`access_epoch` повышается только для `C`-файлов в `client_file_privacy_controls`) |
+| **Q04-16** | Лимит одновременных потоков чтения файла в группе | **Решено владельцем 03.12.2026:** `1` активный поток на пару `(publication_id, reader_identity_id)` + общий потолок на публикацию/читателя (`client_file_access_grants`) |
 
 **Q04c-7 закрыт, и это не «решено на словах».** Правка 02 описана до уровня SQL-предиката, названа причина отзыва, разобран смешанный случай (сначала серьёзный отзыв, потом уборка — перепривязка остаётся запрещённой) и зафиксирован несимметричный порядок выката: правка 02 идёт **не позже** 04c, иначе первая уборка блокирует человека навсегда.
 

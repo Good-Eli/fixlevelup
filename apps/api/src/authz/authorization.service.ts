@@ -141,22 +141,136 @@ export const P05_SCOPED_WRITE_TABLES: readonly string[] = Object.freeze([
   'foundation.intake_preliminary_match_attempts',
 ]);
 
-const P05_SCOPED_READ = /^\s*(?:select|values|show|explain|table)\b/i;
-const P05_SCOPED_WRITE = /^\s*(?:insert|update|delete|with|merge)\b/i;
+const P05_SCOPED_READ = /^\s*(?:select|values|show|table)\b/i;
+const P05_SCOPED_WRITE = /^\s*(?:insert|update|delete|merge)\b/i;
 /** DDL and maintenance are never a service write, whatever table they name. */
 const P05_SCOPED_FORBIDDEN =
-  /^\s*(?:truncate|alter|drop|create|grant|revoke|copy|comment|reindex|cluster|vacuum|analyze|set|reset|call|do)\b/i;
-const FOUNDATION_TABLE_REF = /\bfoundation\.([a-z_][a-z0-9_]*)/gi;
+  /^\s*(?:truncate|alter|drop|create|grant|revoke|copy|comment|reindex|cluster|vacuum|analyze|explain|set|reset|call|do|with)\b/i;
+const P05_SELECT_INTO = /\bselect\b[\s\S]*\binto\b/i;
+const P05_FORBIDDEN_FUNCTIONS = new RegExp(
+  String.raw`\b(?:set_config|setval|nextval|lowrite|lo_[a-z0-9_]*` +
+  String.raw`|(?:query|cursor|table|database|schema)_to_xml[a-z0-9_]*` +
+  String.raw`|pg_advisory_(?:lock|lock_shared|unlock|unlock_shared|unlock_all)` +
+  String.raw`|pg_try_advisory_lock(?:_shared)?` +
+  String.raw`|pg_(?:terminate_backend|cancel_backend|reload_conf|rotate_logfile|switch_wal|stat_file|export_snapshot)` +
+  String.raw`|pg_(?:create|drop|stat_reset|read|ls)_[a-z0-9_]*` +
+  String.raw`|cleanup_web_(?:sessions|auth_attempts|auth_throttles)` +
+  String.raw`|intake_preliminary_(?:purge|maintain)|channel_link_(?:clear_candidate|expire)` +
+  String.raw`|issue_first_(?:geo|p03)_permissions|issue_p04_synthetic_permissions)\b`,
+  'i',
+);
+const P05_SAFE_FOUNDATION_FUNCS = new Set([
+  'p07_connection_lock_key', 'p07_number_lock_key', 'p07_endpoint_lock_key',
+  'p07_add_calendar_months', 'city_timezone_is_valid', 'city_office_hours_is_valid',
+]);
+const P05_SCHEMA_FUNC_CALL = /\b([a-z_][a-z0-9_]*)\s*\.\s*([a-z_][a-z0-9_]*)\s*\(/gi;
+const FOUNDATION_TABLE_REF = /\bfoundation\s*\.\s*([a-z_][a-z0-9_]*)/gi;
+const P05_SCOPED_WRITE_HEAD = /^\s*(?:insert\s+into|update|delete\s+from|merge\s+into)(?:\s+only)?\s+(?:([a-z_][a-z0-9_]*)\s*\.\s*)?([a-z_][a-z0-9_]*)/i;
+const P05_DML_TARGET = /\b(?:insert\s+into|delete\s+from|merge\s+into|update)(?:\s+only)?\s+(?:([a-z_][a-z0-9_]*)\s*\.\s*)?([a-z_][a-z0-9_]*)/gi;
+
+/**
+ * Single-pass PostgreSQL lexical normalizer: rejects comments, escape/Unicode strings,
+ * dollar-quoting, embedded-quote/non-identifier double quotes, and multi-statements,
+ * replaces `'...'` string literals with spaces, unwraps valid `"ident"` tokens, and
+ * rejects unsafe built-ins or non-allowlisted schema function calls.
+ */
+function lexGuardSql(sql: string): string | null {
+  let out = '';
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i] ?? '';
+    const next = sql[i + 1] ?? '';
+    if ((ch === '/' && next === '*') || (ch === '*' && next === '/') || (ch === '-' && next === '-')) {
+      return null;
+    }
+    if (ch === "'") {
+      if (/(?:^|[^a-zA-Z0-9_])(?:e|u&)$/i.test(out)) { return null; }
+      i += 1;
+      let closed = false;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") { i += 2; continue; }
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) { return null; }
+      out += ' ';
+      continue;
+    }
+    if (ch === '"') {
+      if (/(?:^|[^a-zA-Z0-9_])u&$/i.test(out)) { return null; }
+      i += 1;
+      let ident = '';
+      let closed = false;
+      while (i < sql.length) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') { return null; }
+          closed = true;
+          break;
+        }
+        ident += sql[i] ?? '';
+        i += 1;
+      }
+      if (!closed || !/^[a-zA-Z_][a-zA-Z0-9_]*$/u.test(ident)) { return null; }
+      out += ` ${ident} `;
+      continue;
+    }
+    if (ch === '$') {
+      const rest = sql.slice(i + 1);
+      const digits = /^([1-9][0-9]*)/u.exec(rest)?.[1];
+      if (digits === undefined) { return null; }
+      const after = sql[i + 1 + digits.length] ?? '';
+      if (/[a-zA-Z0-9_$\u0080-\uFFFF]/u.test(after)) { return null; }
+      out += `$${digits}`;
+      i += digits.length;
+      continue;
+    }
+    if (ch === ';') {
+      if (!/^\s*$/u.test(sql.slice(i + 1))) { return null; }
+      out += ';';
+      break;
+    }
+    out += ch;
+  }
+  if (P05_FORBIDDEN_FUNCTIONS.test(out)) { return null; }
+  for (const match of out.matchAll(P05_SCHEMA_FUNC_CALL)) {
+    const schema = (match[1] ?? '').toLowerCase();
+    const fn = (match[2] ?? '').toLowerCase();
+    if (schema === 'pg_catalog') { continue; }
+    if (schema === 'foundation') {
+      const isInsertCols = /^\s*insert\s+into\s+$/i.test(out.slice(0, match.index))
+        && P05_SCOPED_WRITE_TABLES.includes(`foundation.${fn}`);
+      if (!isInsertCols && !P05_SAFE_FOUNDATION_FUNCS.has(fn)) { return null; }
+      continue;
+    }
+    return null;
+  }
+  return out;
+}
 
 /**
  * Whether a statement is allowed through the scoped client: a read, or a DML statement
  * that touches nothing but the closed service-write set.
  */
 export function isP05ScopedWriteStatement(sql: string): boolean {
-  if (P05_SCOPED_READ.test(sql)) { return true; }
-  if (P05_SCOPED_FORBIDDEN.test(sql) || !P05_SCOPED_WRITE.test(sql)) { return false; }
-  const tables = [...sql.matchAll(FOUNDATION_TABLE_REF)].map((match) => `foundation.${(match[1] ?? '').toLowerCase()}`);
-  return tables.length > 0 && tables.every((table) => P05_SCOPED_WRITE_TABLES.includes(table));
+  const norm = lexGuardSql(sql);
+  if (norm === null) { return false; }
+  if (P05_SCOPED_READ.test(norm)) { return !P05_SELECT_INTO.test(norm); }
+  if (P05_SCOPED_FORBIDDEN.test(norm) || !P05_SCOPED_WRITE.test(norm) || P05_SELECT_INTO.test(norm)) { return false; }
+  const head = P05_SCOPED_WRITE_HEAD.exec(norm);
+  if (!head) { return false; }
+  const headTarget = `${(head[1] ?? '').toLowerCase()}.${(head[2] ?? '').toLowerCase()}`;
+  if (!P05_SCOPED_WRITE_TABLES.includes(headTarget)) { return false; }
+  const scrubbed = norm.replace(/\bdo\s+update\s+set\b/gi, ' ');
+  const tables = [...scrubbed.matchAll(FOUNDATION_TABLE_REF)].map((match) => `foundation.${(match[1] ?? '').toLowerCase()}`);
+  if (tables.length === 0 || !tables.every((table) => P05_SCOPED_WRITE_TABLES.includes(table))) { return false; }
+  const targets = [...scrubbed.matchAll(P05_DML_TARGET)].map((match) => {
+    const schema = (match[1] ?? '').toLowerCase();
+    const table = (match[2] ?? '').toLowerCase();
+    return schema ? `${schema}.${table}` : table;
+  });
+  return targets.length > 0 && targets.every((table) => P05_SCOPED_WRITE_TABLES.includes(table));
 }
 
 /**
@@ -182,7 +296,7 @@ function guardedClient(client: PoolClient, allowed: (sql: string) => boolean): P
   });
 }
 
-const P05_READ_ONLY_STATEMENT = /^\s*(?:select|values|show|explain|table)\b/i;
+const P05_READ_ONLY_STATEMENT = /^\s*(?:select|values|show|table)\b/i;
 
 /**
  * The transaction as a CLEAN READ may see it: statements that cannot write.
@@ -196,7 +310,10 @@ const P05_READ_ONLY_STATEMENT = /^\s*(?:select|values|show|explain|table)\b/i;
  * nothing that was not a read.
  */
 function readOnlyClient(client: PoolClient): PoolClient {
-  return guardedClient(client, (sql) => P05_READ_ONLY_STATEMENT.test(sql));
+  return guardedClient(client, (sql) => {
+    const norm = lexGuardSql(sql);
+    return norm !== null && P05_READ_ONLY_STATEMENT.test(norm) && !P05_SELECT_INTO.test(norm);
+  });
 }
 
 function scopedServiceClient(client: PoolClient): PoolClient {
@@ -234,12 +351,9 @@ export interface P05AuthorizationApi {
    * `receiptTarget` is required in the contract: `'REQUEST'` for the conversion, whose
    * receipt hangs on the created request, and `'AGGREGATE'` for the cancellation, whose
    * only receipt is the journal row. `'NONE'` is refused — a command that changes an
-   * aggregate without a receipt would be an unauditable write. The two-argument shape is
-   * the same path with the target elided, and validates only what it is given.
+   * aggregate without a receipt would be an unauditable write.
    */
   withP05Command<T>(proof: SessionProof, required: readonly P05Capability[], receiptTarget: P05ReceiptTarget,
-    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
-  withP05Command<T>(proof: SessionProof, required: readonly P05Capability[],
     callback: (ctx: P05Context) => Promise<T>): Promise<T>;
 }
 
@@ -806,7 +920,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
    * be a lie. This path is the third one the contract names: the exact code set, no
    * receipt (`receiptTarget: 'NONE'`), and only the service writes the caller is
    * allowed to perform — the throttle bucket and the match attempt row. The transaction
-   * is a `write` one for the policy lock, so a concurrent grant change cannot slip in.
+   * uses a `'read'` policy lock for the staff role/principal snapshot.
    *
    * The callback receives the transaction through a statement guard rather than as a
    * raw `PoolClient`: every write must name one of `P05_SCOPED_WRITE_TABLES`, so the
@@ -893,17 +1007,9 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
    * changes an aggregate without a receipt would be an unauditable write.
    */
   async withP05Command<T>(proof: SessionProof, required: readonly P05Capability[], receiptTarget: P05ReceiptTarget,
-    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
-  async withP05Command<T>(proof: SessionProof, required: readonly P05Capability[],
-    callback: (ctx: P05Context) => Promise<T>): Promise<T>;
-  async withP05Command<T>(proof: SessionProof, required: readonly P05Capability[],
-    targetOrCallback: P05ReceiptTarget | ((ctx: P05Context) => Promise<T>),
-    maybeCallback?: (ctx: P05Context) => Promise<T>): Promise<T> {
-    const callback = typeof targetOrCallback === 'function' ? targetOrCallback : maybeCallback;
-    const receiptTarget = typeof targetOrCallback === 'function' ? undefined : targetOrCallback;
-    if (!callback) { throw new BadRequestException(); }
+    callback: (ctx: P05Context) => Promise<T>): Promise<T> {
     // A command writes an aggregate, so it always owes a receipt somewhere.
-    if (receiptTarget === 'NONE') { throw new BadRequestException(); }
+    if (receiptTarget !== 'REQUEST' && receiptTarget !== 'AGGREGATE') { throw new BadRequestException(); }
     const codes = [...required];
     if (!codes.length || codes.some((code) => !isP05Capability(code))) { throw new BadRequestException(); }
     const needed = Object.freeze([...new Set<P05Capability>(codes)]);

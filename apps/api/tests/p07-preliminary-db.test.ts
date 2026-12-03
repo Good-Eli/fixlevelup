@@ -12,19 +12,18 @@
  */
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import type { PoolClient } from 'pg';
-import { createConnection, createEndpoint, createIdentity, createProof, p07DatabaseIntegration,
-  startP07Database } from './p07-fixture.js';
+import { createConnection, createEndpoint, createIdentity, createProof, createRequestWithEvent,
+  p07DatabaseIntegration, startP07Database } from './p07-fixture.js';
 import type { ConnectionRow, P07Fixture } from './p07-fixture.js';
 import {
-  attempt, channelContext, channelProof, createDraftBasis, createFormSession, durableQuota,
+  channelContext, channelProof, createDraftBasis, createFormSession, durableQuota,
   harness, invitationCounter,  phoneRequestWriter, refusalOf, sampleDraft,
   syntheticNumber, ENVIRONMENT,
 } from './p07-preliminary-fixture.js';
 import type { DraftBasis, PreliminaryHarness } from './p07-preliminary-fixture.js';
 import { RequestFailure } from '../src/requests/intake/errors.js';
 import {
-  bindPhoneEndpoint, cancelPhoneLink, cancelPreliminary, createPreliminary, issuePhoneLink,
+  bindPhoneEndpoint, cancelPhoneLink, cancelPreliminary, confirmPhoneCallback, createPreliminary, issuePhoneLink,
   listPreliminary, matchPreliminary, redeemPreliminary,
   spendMatchQuota,
 } from '../src/requests/intake/preliminary.js';
@@ -32,8 +31,8 @@ import type { ConvertedRequestWriter, MatchInput, PreliminaryPorts, RedeemInput 
   '../src/requests/intake/preliminary.js';
 import { deny } from '../src/requests/intake/errors.js';
 import { codeDigestFor } from '../src/requests/crypto/preliminary-envelope.js';
-import { requestRepresentation } from '../src/requests/intake/effects.js';
-import { requestRow } from '../src/requests/intake/store.js';
+import { requestRepresentation, writeEffect } from '../src/requests/intake/effects.js';
+import { requestRow, updateRequestRow } from '../src/requests/intake/store.js';
 import { numberDigest } from '../src/requests/identity/number.js';
 import { bindEndpoint } from './p07-fixture.js';
 
@@ -221,7 +220,7 @@ p07DatabaseIntegration('P07-03b self-call code and phone request', () => {
     expect((await queue(randomUUID())).items).toHaveLength(0);
     await fixture.asRuntime((client) => cancelPreliminary(client, h.ports(), {
       preliminaryId: created.preliminaryId, staffId: fixture.staffId, key: randomUUID(),
-      reason: 'synthetic', ifMatch: 1 }));
+      reason: 'CLIENT_DECLINED', ifMatch: 1 }));
     expect((await queue()).items.some((row) => row.preliminaryId === created.preliminaryId))
       .toBe(false);
   });
@@ -312,7 +311,7 @@ p07DatabaseIntegration('P07-03b self-call code and phone request', () => {
     // A cancelled draft's code is dead too.
     await fixture.asRuntime((client) => cancelPreliminary(client, h.ports(), {
       preliminaryId: created.preliminaryId, staffId: fixture.staffId, key: randomUUID(),
-      reason: 'synthetic', ifMatch: 1 }));
+      reason: 'CLIENT_DECLINED', ifMatch: 1 }));
     expect(await matchOf(created.code)).toBe('NOT_FOUND');
   });
 
@@ -388,11 +387,11 @@ p07DatabaseIntegration('P07-03b self-call code and phone request', () => {
     // A stale validator is refused before any effect.
     expect(await refusalOf(async () => await fixture.asRuntime((client) =>
       cancelPreliminary(client, h.ports(), { preliminaryId: created.preliminaryId,
-        staffId: fixture.staffId, key: randomUUID(), reason: 'synthetic', ifMatch: 7 }))))
+        staffId: fixture.staffId, key: randomUUID(), reason: 'CLIENT_DECLINED', ifMatch: 7 }))))
       .toBe('PRECONDITION_FAILED');
     const cancelled = await fixture.asRuntime((client) => cancelPreliminary(client, h.ports(), {
       preliminaryId: created.preliminaryId, staffId: fixture.staffId, key: randomUUID(),
-      reason: 'synthetic', ifMatch: 1 }));
+      reason: 'CLIENT_DECLINED', ifMatch: 1 }));
     expect(cancelled.state).toBe('CANCELLED');
     const code = await fixture.basis(async (client) => (await client.query<{ state: string }>(
       'SELECT state FROM foundation.intake_call_codes WHERE preliminary_id=$1',
@@ -402,7 +401,7 @@ p07DatabaseIntegration('P07-03b self-call code and phone request', () => {
     // A second cancel is a conflict, not a silent success.
     expect(await refusalOf(async () => await fixture.asRuntime((client) =>
       cancelPreliminary(client, h.ports(), { preliminaryId: created.preliminaryId,
-        staffId: fixture.staffId, key: randomUUID(), reason: 'synthetic', ifMatch: 2 }))))
+        staffId: fixture.staffId, key: randomUUID(), reason: 'CLIENT_DECLINED', ifMatch: 2 }))))
       .toBe('CONFLICT');
   });
 
@@ -410,11 +409,35 @@ p07DatabaseIntegration('P07-03b self-call code and phone request', () => {
     const created = await create();
     const key = randomUUID();
     const cancel = (ifMatch = 1) => fixture.asRuntime((client) => cancelPreliminary(client, h.ports(), {
-      preliminaryId: created.preliminaryId, staffId: fixture.staffId, key, reason: 'synthetic', ifMatch }));
+      preliminaryId: created.preliminaryId, staffId: fixture.staffId, key, reason: 'CLIENT_DECLINED', ifMatch }));
     const results = await Promise.all([cancel(), cancel()]);
     expect(results.filter((result) => result.replayed)).toHaveLength(1);
     expect(results.every((result) => result.state === 'CANCELLED' && result.version === 2)).toBe(true);
     expect(await refusalOf(() => cancel(2))).toBe('IDEMPOTENCY_KEY_REUSED');
+  });
+
+  it('restricts CancelPreliminary reason to fixed codes in both application and database', async () => {
+    const created = await create();
+    for (const badReason of ['', 'synthetic', 'client_declined', 'Иван +79990001122']) {
+      expect(await refusalOf(() => fixture.asRuntime((client) => cancelPreliminary(client, h.ports(), {
+        preliminaryId: created.preliminaryId, staffId: fixture.staffId, key: randomUUID(),
+        reason: badReason, ifMatch: 1 })))).toBe('INVALID_REQUEST');
+    }
+    const dbRefusal = await fixture.basis(async (client) => {
+      try {
+        await client.query(`UPDATE foundation.intake_preliminary_requests
+          SET state='CANCELLED',cancelled_at=clock_timestamp(),cancelled_reason='Иван +7999'
+          WHERE id=$1 AND state='OPEN'`, [created.preliminaryId]);
+        return undefined;
+      } catch (error) {
+        return (error as { code?: string }).code;
+      }
+    });
+    expect(dbRefusal).toBe('23514');
+    const ok = await fixture.asRuntime((client) => cancelPreliminary(client, h.ports(), {
+      preliminaryId: created.preliminaryId, staffId: fixture.staffId, key: randomUUID(),
+      reason: 'DUPLICATE', ifMatch: 1 }));
+    expect(ok.state).toBe('CANCELLED');
   });
 
   /* ------------------------------------------------------------------ */
@@ -1126,21 +1149,24 @@ p07DatabaseIntegration('P07-03b self-call code and phone request', () => {
       consentDocumentVersionId: fixture.consentDocumentVersionId,
       ifMatch: requestRepresentation('C', request, true).etag }));
     expect(first.replayed).toBe(false);
-    // A second invitation of the SAME request is presented with the SAME platform event.
-    // The resolver then finds the stored proof already CONSUMED; that is a fact about
-    // the stored context, so it is the same neutral answer as a missing invitation.
+    // Re-issuing on the already-bound request is refused with LINK_ALREADY_USED.
     const refreshed = await fixture.basis((client) => requestRow(client, issued.requestId, false));
     if (!refreshed) { throw new Error('Missing request'); }
-    const second = await fixture.asRuntime((client) => issuePhoneLink(client, h.ports(), {
+    expect(await refusalOf(async () => await fixture.asRuntime((client) => issuePhoneLink(client, h.ports(), {
       requestId: issued.requestId, contactRevisionId: issued.contactRevisionId,
       staffId: fixture.staffId, ifMatch: requestRepresentation('STAFF', refreshed, true).etag,
-      callRef: `call-${randomUUID()}`, key: randomUUID() }));
+      callRef: `call-${randomUUID()}`, key: randomUUID() }))))
+      .toBe('LINK_ALREADY_USED');
+    // A second phone request with the same number cannot consume the already-spent proof.
+    const secondIssued = await invitation();
+    const secondReq = await fixture.basis((client) => requestRow(client, secondIssued.requestId, false));
+    if (!secondReq) { throw new Error('Missing second request'); }
     expect(await refusalOf(async () => await fixture.asRuntime((client) =>
-      bindPhoneEndpoint(client, h.ports(), { invitationId: second.invitationId,
-        token: second.token, channel: channelContext(tg.id, subject), proof,
+      bindPhoneEndpoint(client, h.ports(), { invitationId: secondIssued.invitationId,
+        token: secondIssued.token, channel: channelContext(tg.id, subject), proof,
         key: randomUUID(), acceptedTerms: true, consentEvidenceRef: randomUUID(),
         consentDocumentVersionId: fixture.consentDocumentVersionId,
-        ifMatch: requestRepresentation('C', refreshed, true).etag }))))
+        ifMatch: requestRepresentation('C', secondReq, true).etag }))))
       .toBe('NOT_FOUND');
   });
 
@@ -1320,11 +1346,12 @@ p07DatabaseIntegration('P07-03b self-call code and phone request', () => {
     const ports = h.ports({ quotaBoundary: 'COMPOSITION',
       limits: { issueSource: null, issueGlobal: null, matchStaff: null, matchCity: null,
         invitationIssue: null, invitationRedeem: 1 } });
+    const consentEvidenceRef = randomUUID();
     const bind = async (attemptKey: string) => await fixture.asRuntime((client) => bindPhoneEndpoint(client,
       ports, { invitationId: issued.invitationId, token: issued.token,
         channel: channelContext(tg.id, subject),
         proof: channelProof({ connectionId: tg.id, subject, number: issued.number }),
-        key: attemptKey, acceptedTerms: true, consentEvidenceRef: randomUUID(),
+        key: attemptKey, acceptedTerms: true, consentEvidenceRef,
         consentDocumentVersionId: fixture.consentDocumentVersionId, ifMatch: etag }));
     // The composition spends BEFORE the command; the binding below is the one that call
     // paid for.
@@ -1469,15 +1496,220 @@ p07DatabaseIntegration('P07-03b self-call code and phone request', () => {
     expect(deleted).not.toBe('DELETED');
   });
 
-  it('lets the runtime write a draft, a code and a journal row but never read another city', async () => {
+  it('lets the runtime write a draft, a code and a journal row and isolates another city queue', async () => {
     const created = await create();
-    const outcome = await attempt(async () => await fixture.asRuntime(async (client: PoolClient) => {
-      const { rows } = await client.query<{ city_id: string }>(
-        'SELECT city_id FROM foundation.intake_preliminary_requests WHERE id=$1',
-        [created.preliminaryId]);
-      return rows[0]?.city_id;
+    const otherCityId = randomUUID();
+    await fixture.basis(async (client) => {
+      await client.query('INSERT INTO foundation.service_cities(id,code) VALUES ($1,$2)',
+        [otherCityId, `other-${otherCityId.slice(0, 8)}`]);
+    });
+    const otherQueue = await fixture.asRuntime((client) =>
+      listPreliminary(client, h.ports(), { cityId: otherCityId, limit: 20 }));
+    expect(otherQueue.items.some((item) => item.preliminaryId === created.preliminaryId)).toBe(false);
+  });
+
+  it('enforces ISSUE_SOURCE and ISSUE_GLOBAL quotas on preliminary creation', async () => {
+    const owner = await createFormSession(fixture);
+    const ports = h.ports({ limits: { issueSource: 1, issueGlobal: 2, matchStaff: null,
+      matchCity: null, invitationIssue: null, invitationRedeem: null } });
+    await create({ sessionId: owner.sessionId, evidenceRef: owner.consentId, ports });
+    expect(await refusalOf(() => create({ sessionId: owner.sessionId, evidenceRef: owner.consentId, ports })))
+      .toBe('QUOTA');
+    const secondOwner = await createFormSession(fixture);
+    await create({ sessionId: secondOwner.sessionId, evidenceRef: secondOwner.consentId, ports });
+    const thirdOwner = await createFormSession(fixture);
+    expect(await refusalOf(() => create({ sessionId: thirdOwner.sessionId, evidenceRef: thirdOwner.consentId, ports })))
+      .toBe('QUOTA');
+  });
+
+  it('hides drafts whose code expired from listPreliminary and marks them EXPIRED in maintain', async () => {
+    const shortPorts = h.ports({ codeTtlMs: 1 });
+    const created = await create({ ports: shortPorts });
+    await new Promise((resolve) => { setTimeout(resolve, 25); });
+    const listed = await fixture.asRuntime((client) =>
+      listPreliminary(client, h.ports(), { cityId: fixture.cityId, limit: 20 }));
+    expect(listed.items.some((item) => item.preliminaryId === created.preliminaryId)).toBe(false);
+    await fixture.asRuntime((client) => client.query('SELECT foundation.intake_preliminary_maintain(100)'));
+    const { rows: [row] } = await fixture.migrator.query<{ draft_state: string; code_state: string }>(
+      `SELECT p.state AS draft_state, c.state AS code_state
+         FROM foundation.intake_preliminary_requests p
+         JOIN foundation.intake_call_codes c ON c.preliminary_id=p.id
+        WHERE p.id=$1`, [created.preliminaryId]);
+    expect(row).toEqual({ draft_state: 'EXPIRED', code_state: 'EXPIRED' });
+  });
+
+  it('excludes requests rows from listPreliminary (separate queue from requests)', async () => {
+    const reqId = await createRequestWithEvent(fixture);
+    const queue = await fixture.asRuntime((client) =>
+      listPreliminary(client, h.ports(), { cityId: fixture.cityId, limit: 50 }));
+    expect(queue.items.some((item) => item.preliminaryId === reqId)).toBe(false);
+  });
+
+  it('supports D76 EXISTING, CONTINUED and ISOLATED outcomes in bindPhoneEndpoint and blocks terminal/stale-revision', async () => {
+    // 1. EXISTING (Б1): endpoint already bound to same number's identity
+    const issued1 = await invitation();
+    const req1 = await fixture.basis((client) => requestRow(client, issued1.requestId, false));
+    if (!req1) { throw new Error('Missing req1'); }
+    const subject1 = `tg-${randomBytes(6).toString('hex')}`;
+    const ep1 = await createEndpoint(fixture.migrator, tg, subject1);
+    const digest1 = h.digests.get(req1.current_contact_revision_id ?? '') ?? randomBytes(32);
+    const id1 = (await createIdentity(fixture.migrator, {
+      digest: digest1,
+      ...(h.ring.activeNumberDigestKeyId === undefined ? {} : { digestKeyId: h.ring.activeNumberDigestKeyId }),
+    })).identityId;
+    await bindEndpoint(fixture.migrator, { endpointId: ep1, identityId: id1, provider: 'TG' });
+    const bound1 = await fixture.asRuntime((client) => bindPhoneEndpoint(client, h.ports(), {
+      invitationId: issued1.invitationId, token: issued1.token,
+      channel: channelContext(tg.id, subject1),
+      proof: channelProof({ connectionId: tg.id, subject: subject1, number: issued1.number }),
+      key: randomUUID(), acceptedTerms: true, consentEvidenceRef: randomUUID(),
+      consentDocumentVersionId: fixture.consentDocumentVersionId,
+      ifMatch: requestRepresentation('C', req1, true).etag,
     }));
-    // The runtime may read its own row; the CITY filter is the authorization, not the ACL.
-    expect(outcome.value).toBe(fixture.cityId);
+    expect(bound1.replayed).toBe(false);
+    const { rows: [orig1] } = await fixture.migrator.query<{ identity_id: string }>(
+      'SELECT identity_id FROM foundation.request_channel_origins WHERE request_id=$1', [issued1.requestId]);
+    expect(orig1?.identity_id).toBe(id1);
+
+    // 2. ISOLATED (Б4): number has a known reissue marker (closed period + reissue)
+    const issued2 = await invitation();
+    const req2 = await fixture.basis((client) => requestRow(client, issued2.requestId, false));
+    if (!req2) { throw new Error('Missing req2'); }
+    const subject2 = `tg-${randomBytes(6).toString('hex')}`;
+    const digest2 = h.digests.get(req2.current_contact_revision_id ?? '') ?? randomBytes(32);
+    const old2 = await createIdentity(fixture.migrator, {
+      digest: digest2,
+      ...(h.ring.activeNumberDigestKeyId === undefined ? {} : { digestKeyId: h.ring.activeNumberDigestKeyId }),
+    });
+    await fixture.basis(async (client) => {
+      await client.query(`UPDATE foundation.phone_identity_numbers
+        SET valid_to=valid_from + interval '1 millisecond', ended_reason='REISSUED' WHERE id=$1`, [old2.numberId]);
+    });
+    const bound2 = await fixture.asRuntime((client) => bindPhoneEndpoint(client, h.ports(), {
+      invitationId: issued2.invitationId, token: issued2.token,
+      channel: channelContext(tg.id, subject2),
+      proof: channelProof({ connectionId: tg.id, subject: subject2, number: issued2.number }),
+      key: randomUUID(), acceptedTerms: true, consentEvidenceRef: randomUUID(),
+      consentDocumentVersionId: fixture.consentDocumentVersionId,
+      ifMatch: requestRepresentation('C', req2, true).etag,
+    }));
+    expect(bound2.replayed).toBe(false);
+    const { rows: [orig2] } = await fixture.migrator.query<{ identity_id: string }>(
+      'SELECT identity_id FROM foundation.request_channel_origins WHERE request_id=$1', [issued2.requestId]);
+    expect(orig2?.identity_id).toBeTruthy();
+    expect(orig2?.identity_id).not.toBe(old2.identityId);
+    const { rows: [iso2] } = await fixture.migrator.query<{ outcome: string; rule: string; reason: string }>(
+      `SELECT outcome,rule,reason FROM foundation.identity_continuations
+       WHERE created_identity_id=$1 ORDER BY decided_at DESC LIMIT 1`, [orig2?.identity_id]);
+    expect(iso2).toEqual({ outcome: 'ISOLATED', rule: 'B4', reason: 'REISSUED' });
+
+    // 2b. CONTINUED (Б3 within threshold): open period + recent identity activity without an active TG binding continues old2b
+    const issued2b = await invitation();
+    const req2b = await fixture.basis((client) => requestRow(client, issued2b.requestId, false));
+    if (!req2b?.current_contact_revision_id) { throw new Error('Missing req2b'); }
+    const digest2b = h.digests.get(req2b.current_contact_revision_id) ?? randomBytes(32);
+    const old2b = await createIdentity(fixture.migrator, {
+      digest: digest2b,
+      ...(h.ring.activeNumberDigestKeyId === undefined ? {} : { digestKeyId: h.ring.activeNumberDigestKeyId }),
+    });
+    await fixture.basis(async (client) => {
+      await client.query(`INSERT INTO foundation.identity_activity(identity_id,last_qualified_at)
+        VALUES ($1,clock_timestamp() - interval '1 day')`, [old2b.identityId]);
+    });
+    const subject2b = `tg-${randomBytes(6).toString('hex')}`;
+    const bound2b = await fixture.asRuntime((client) => bindPhoneEndpoint(client, h.ports(), {
+      invitationId: issued2b.invitationId, token: issued2b.token,
+      channel: channelContext(tg.id, subject2b),
+      proof: channelProof({ connectionId: tg.id, subject: subject2b, number: issued2b.number }),
+      key: randomUUID(), acceptedTerms: true, consentEvidenceRef: randomUUID(),
+      consentDocumentVersionId: fixture.consentDocumentVersionId,
+      ifMatch: requestRepresentation('C', req2b, true).etag,
+    }));
+    expect(bound2b.replayed).toBe(false);
+    const { rows: [orig2b] } = await fixture.migrator.query<{ identity_id: string }>(
+      'SELECT identity_id FROM foundation.request_channel_origins WHERE request_id=$1', [issued2b.requestId]);
+    expect(orig2b?.identity_id).toBe(old2b.identityId);
+    const { rows: [cont2b] } = await fixture.migrator.query<{ outcome: string }>(
+      `SELECT outcome FROM foundation.identity_continuations
+       WHERE identity_id=$1 ORDER BY decided_at DESC LIMIT 1`, [old2b.identityId]);
+    expect(cont2b?.outcome).toBe('CONTINUED');
+
+    // 3. Terminal request (CANCELLED) returns NOT_FOUND, not 412 or 503
+    const issued3 = await invitation();
+    const req3 = await fixture.basis((client) => requestRow(client, issued3.requestId, false));
+    const contactRev = req3?.current_contact_revision_id;
+    const addressRev = req3?.current_address_revision_id;
+    const applianceRev = req3?.current_appliance_revision_id;
+    const preferenceRev = req3?.current_preference_revision_id;
+    if (!req3 || !contactRev || !addressRev || !applianceRev || !preferenceRev) {
+      throw new Error('Missing req3');
+    }
+    await fixture.asRuntime(async (client) => {
+      const next = await updateRequestRow(client, req3, 'CANCELLED', req3.type, {
+        contact: contactRev, address: addressRev,
+        appliance: applianceRev, preference: preferenceRev,
+        assessment: req3.current_assessment_id,
+      });
+      await writeEffect(client, h.ring, next, {
+        actor: { kind: 'STAFF', id: fixture.staffId }, command: 'CancelRequest',
+        key: randomUUID(), target: null, match: requestRepresentation('STAFF', req3, true).etag,
+        body: { reasonCode: 'TEST_CANCEL' },
+      }, randomUUID(), randomUUID());
+    });
+    const closedReq3 = await fixture.basis((client) => requestRow(client, issued3.requestId, false));
+    if (!closedReq3) { throw new Error('Missing closed req3'); }
+    const subject3 = `tg-${randomBytes(6).toString('hex')}`;
+    expect(await refusalOf(async () => await fixture.asRuntime((client) => bindPhoneEndpoint(client, h.ports(), {
+      invitationId: issued3.invitationId, token: issued3.token,
+      channel: channelContext(tg.id, subject3),
+      proof: channelProof({ connectionId: tg.id, subject: subject3, number: issued3.number }),
+      key: randomUUID(), acceptedTerms: true, consentEvidenceRef: randomUUID(),
+      consentDocumentVersionId: fixture.consentDocumentVersionId,
+      ifMatch: requestRepresentation('C', closedReq3, true).etag,
+    })))).toBe('NOT_FOUND');
+
+    // Also confirmPhoneCallback rejects a fresh key on a CANCELLED request with CONFLICT
+    expect(await refusalOf(async () => await fixture.asRuntime((client) => confirmPhoneCallback(client, h.ports(), {
+      requestId: issued3.requestId, contactRevisionId: contactRev, staffId: fixture.staffId,
+      callRef: 'late-call', key: randomUUID(), ifMatch: requestRepresentation('STAFF', closedReq3, true).etag,
+    })))).toBe('CONFLICT');
+
+    // 3b. Stale contact revision returns NOT_FOUND
+    const issued4 = await invitation();
+    const req4 = await fixture.basis((client) => requestRow(client, issued4.requestId, false));
+    if (!req4 || !req4.current_address_revision_id || !req4.current_appliance_revision_id || !req4.current_preference_revision_id) {
+      throw new Error('Missing req4');
+    }
+    await fixture.basis(async (client) => {
+      const cell2 = randomUUID();
+      const rev2 = randomUUID();
+      await client.query(`INSERT INTO foundation.request_payload_cells
+        (id,request_id,kind,revision,key_id,wrapped_dek,nonce,ciphertext,auth_tag,aad_context)
+        VALUES ($1,$2,'CONTACT',2,'payload-2026-01',$3,$4,$5,$6,'p05/payload/v1/synthetic')`,
+      [cell2, issued4.requestId, Buffer.alloc(0), randomBytes(12), randomBytes(32), randomBytes(16)]);
+      await client.query(`INSERT INTO foundation.request_contact_revisions(id,request_id,revision,mode,payload_cell_id)
+        VALUES ($1,$2,2,'PHONE',$3)`, [rev2, issued4.requestId, cell2]);
+      const next = await updateRequestRow(client, req4, req4.status, req4.type, {
+        contact: rev2, address: req4.current_address_revision_id,
+        appliance: req4.current_appliance_revision_id, preference: req4.current_preference_revision_id,
+        assessment: req4.current_assessment_id,
+      });
+      await writeEffect(client, h.ring, next, {
+        actor: { kind: 'STAFF', id: fixture.staffId }, command: 'ChangeDetails',
+        key: randomUUID(), target: null, match: requestRepresentation('STAFF', req4, true).etag,
+        body: {},
+      }, randomUUID(), randomUUID());
+    });
+    const staleReq4 = await fixture.basis((client) => requestRow(client, issued4.requestId, false));
+    if (!staleReq4) { throw new Error('Missing staleReq4'); }
+    const subject4 = `tg-${randomBytes(6).toString('hex')}`;
+    expect(await refusalOf(async () => await fixture.asRuntime((client) => bindPhoneEndpoint(client, h.ports(), {
+      invitationId: issued4.invitationId, token: issued4.token,
+      channel: channelContext(tg.id, subject4),
+      proof: channelProof({ connectionId: tg.id, subject: subject4, number: issued4.number }),
+      key: randomUUID(), acceptedTerms: true, consentEvidenceRef: randomUUID(),
+      consentDocumentVersionId: fixture.consentDocumentVersionId,
+      ifMatch: requestRepresentation('C', staleReq4, true).etag,
+    })))).toBe('NOT_FOUND');
   });
 });

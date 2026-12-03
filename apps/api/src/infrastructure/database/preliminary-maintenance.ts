@@ -79,7 +79,11 @@ async function quarantineUnreadableDrafts(db: Pick<PoolClient, 'query'>, limit: 
           WHERE p.state='OPEN' AND y.key_id=ANY($1::varchar[])
           ORDER BY p.purge_after,p.id LIMIT $2 FOR UPDATE OF p SKIP LOCKED)
         AND r.state='OPEN'
-      RETURNING r.id)
+      RETURNING r.id),
+    expired_codes AS (
+      UPDATE foundation.intake_call_codes c SET state='EXPIRED'
+      FROM closed
+      WHERE c.preliminary_id=closed.id AND c.state='ISSUED')
     INSERT INTO foundation.intake_call_operations
         (id,preliminary_id,operation,actor_scope,actor_id,idempotency_key,key_id,fingerprint,
           outcome,reason)

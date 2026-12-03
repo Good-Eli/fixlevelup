@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import {
@@ -54,8 +55,8 @@ import type { ActivityPolicy, OwnershipBasisPort } from '../identity/continuatio
 import { numberDigest } from '../identity/number.js';
 import {
   bindPhoneEndpoint, cancelPhoneLink, cancelPreliminary, confirmPhoneCallback, createPhoneIntake, createPreliminary,
-  invitationBucketKey, issuePhoneLink, listPreliminary, matchPreliminary, redeemPreliminary, spendInvitationQuota,
-  spendMatchQuota,
+  invitationBucketKey, isPhoneBindRecorded, isPreliminaryCancelReason, issuePhoneLink, listPreliminary, matchPreliminary,
+  preliminaryPublicationIds, redeemPreliminary, spendInvitationQuota, spendMatchQuota, spendPreliminaryIssueQuota,
 } from './preliminary.js';
 import type { CreatePreliminaryInput, MatchInput, PreliminaryPorts, RedeemInput } from './preliminary.js';
 import { claimChannelLink, confirmChannelLink, issueChannelLink, readChannelLink,
@@ -148,6 +149,7 @@ export interface ChannelLinkIntakeConfig {
   readonly claimAttempts: number;
   readonly permits: ChannelLinkPorts['permits'];
   readonly readiness: ChannelLinkPorts['readiness'];
+  readonly recordInternalAttempt: NonNullable<ChannelLinkPorts['recordInternalAttempt']>;
 }
 
 type StaffRepair = Omit<P05ManualRepairRequest, 'contact'> & {
@@ -230,6 +232,7 @@ const decidePrepared = <T>(fn: Decision<T>, clock: Date): T => fn(clock);
  * provider integration in this module. A checked-out connection must belong to
  * an admitted S3 process; no raw environment switch constructs a runtime here. */
 export class RequestIntake {
+  private readonly logger = new Logger(RequestIntake.name);
   private readonly config: RequestIntakeConfig;
   private readonly hasChannelRequests: boolean;
   constructor(private readonly pool: GuardedPool, private readonly form: FormSessionService,
@@ -575,9 +578,21 @@ export class RequestIntake {
     [id,offer.provider,offer.catalogVersionId,offer.optionVersionId,offer.basisId]);
   }
 
+  private mapLifecycleError(error: unknown): never {
+    if (isLifecycleError(error)) {
+      if (error.code === 'NOT_FOUND') { return deny('NOT_FOUND'); }
+      if (error.code === 'NOT_CONFIGURED' || error.code === 'WRITE_OUTCOME_UNKNOWN') { return deny('NOT_READY'); }
+      return deny('CONFLICT');
+    }
+    throw error;
+  }
+
   private async staffCall<T>(run: () => Promise<T>): Promise<T> {
     try { return await run(); }
-    catch (error) { if (error instanceof P05CommitUnknown) { return deny('NOT_READY'); } throw error; }
+    catch (error) {
+      if (error instanceof P05CommitUnknown) { return deny('NOT_READY'); }
+      return this.mapLifecycleError(error);
+    }
   }
 
   private preliminaryConfig(): PreliminaryIntakeConfig {
@@ -643,13 +658,24 @@ export class RequestIntake {
   async createPreliminary(proof: FProof, input: Omit<CreatePreliminaryInput, 'sessionId' | 'sessionRecheck'>) {
     const config = this.preliminaryConfig();
     if (!UUID.test(input.key)) { return deny('INVALID_REQUEST'); }
+    preliminaryPublicationIds(input.publicationIds);
+    const ports = this.preliminaryPorts(config);
     const prepared = await this.form.prepareRequestProof(proof, true);
+    const quotaAllowed = await this.transaction(async (client) => {
+      await fenceRead(client);
+      await geoFence(client);
+      const { anchor } = await prepared.lock(client);
+      if (!anchor.intake_city_id) { return deny('NOT_READY'); }
+      return await spendPreliminaryIssueQuota(client, ports, {
+        sessionId: anchor.id, cityId: anchor.intake_city_id, key: input.key,
+      });
+    });
+    if (!quotaAllowed) { return deny('QUOTA'); }
     return await this.transaction(async (client) => {
       await fenceRead(client);
       await geoFence(client);
       const files = input.publicationIds?.length ? await this.lockPreliminaryFileRuntime(client) : undefined;
       const { anchor, recheck } = await prepared.lock(client);
-      const ports = this.preliminaryPorts(config);
       if (!anchor.intake_city_id) { return deny('NOT_READY'); }
       const serviceNumber = await ports.serviceNumber(client, anchor.intake_city_id);
       const result = await createPreliminary(client, {
@@ -657,7 +683,7 @@ export class RequestIntake {
         ...(files === undefined ? {} : { captureDraftFiles: (inner, target) => captureReadyPreliminaryFiles(inner, files, {
           ...target, session: { sessionId: anchor.id, token: prepared.secret },
         }) }),
-      }, { ...input, sessionId: anchor.id, sessionRecheck: recheck });
+      }, { ...input, sessionId: anchor.id, sessionRecheck: recheck, quotaCharged: true });
       return { ...result, serviceNumber };
     });
   }
@@ -686,13 +712,32 @@ export class RequestIntake {
            WHERE purpose='REQUEST_PROCESSING' AND kind='CONSENT_FORM'`);
         return document?.current_version_id ?? deny('CONSENT_REQUIRED');
       },
+      ...(this.config.syntheticChannel === undefined ? {} : { syntheticChannel: this.config.syntheticChannel }),
+      recordInternalAttempt: async (attempt) => {
+        try {
+          this.logger.warn(JSON.stringify({
+            event: 'CHANNEL_LINK_INTERNAL_ATTEMPT',
+            operation: attempt.operation,
+            reason: attempt.reason,
+            linkId: attempt.linkId,
+            actorSessionId: attempt.actorSessionId,
+          }));
+        } catch {
+          // Never let logger failure mask the neutral 404 refusal.
+        }
+        try {
+          await config.recordInternalAttempt(attempt);
+        } catch {
+          // Never turn a foreign link's 404 NOT_FOUND into 503 NOT_READY.
+        }
+      },
     };
   }
 
   private channelLinkConfig(): ChannelLinkIntakeConfig {
     const config = this.config.channelLink;
     // Fail closed: an unprovisioned composition must not silently issue links.
-    if (config === undefined) { return deny('NOT_READY'); }
+    if (!this.hasChannelRequests || config === undefined) { return deny('NOT_READY'); }
     return config;
   }
 
@@ -712,7 +757,7 @@ export class RequestIntake {
   async readChannelLink(proof: FProof, input: Omit<ReadInput, 'session'>) {
     const config = this.channelLinkConfig();
     if (!UUID.test(input.linkId)) { return deny('INVALID_REQUEST'); }
-    const prepared = await this.form.prepareRequestProof(proof, true);
+    const prepared = await this.form.prepareRequestProof(proof, false);
     return await this.transaction(async (client) => {
       await fenceRead(client);
       await geoFence(client);
@@ -738,16 +783,17 @@ export class RequestIntake {
     if (!UUID.test(input.key) || !UUID.test(input.linkId)) { return deny('INVALID_REQUEST'); }
     // §2.6: the attempt is reserved and its verdict is judged in its OWN committed
     // transaction, then carried into the decision. The bound is decided exactly once.
+    const ports = this.channelLinkPorts(config);
     const attempt = await this.transaction(async (client) => {
       await geoFence(client);
-      return await spendClaimAttempt(client, this.channelLinkPorts(config), input);
+      return await spendClaimAttempt(client, ports, input);
     });
     // The ONE neutral refusal of §2.2: an exhausted budget is indistinguishable from a
     // link that never existed, so the limit cannot be probed either.
     if (!attempt.admitted) { return deny('NOT_FOUND'); }
     return await this.transaction(async (client) => {
       await geoFence(client);
-      return await claimChannelLink(client, this.channelLinkPorts(config), { ...input, attempt });
+      return await claimChannelLink(client, ports, { ...input, attempt });
     });
   }
 
@@ -760,11 +806,14 @@ export class RequestIntake {
       await geoFence(client);
       const { anchor, recheck } = await prepared.lock(client);
       const session: LinkSession = { sessionId: anchor.id, recheck };
-      return await confirmChannelLink(client, this.channelLinkPorts(config), { ...input, session });
+      const result = await confirmChannelLink(client, this.channelLinkPorts(config), { ...input, session });
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+      return result;
     });
   }
 
-  async listPreliminary(proof: SessionProof, input: Parameters<typeof listPreliminary>[2]) {    const ports = this.preliminaryPorts(this.preliminaryConfig());
+  async listPreliminary(proof: SessionProof, input: Parameters<typeof listPreliminary>[2]) {
+    const ports = this.preliminaryPorts(this.preliminaryConfig());
     if (!Number.isInteger(input.limit) || input.limit < 1) { return deny('INVALID_REQUEST'); }
     return await this.staffCall(() => this.staff.withP05Read(proof, PRELIMINARY_CAPABILITIES, async (staff) => {
       await geoFence(staff.client);
@@ -793,7 +842,9 @@ export class RequestIntake {
   async cancelPreliminary(proof: SessionProof, input: Omit<Parameters<typeof cancelPreliminary>[2], 'staffId' | 'cityId'>) {
     const ports = this.preliminaryPorts(this.preliminaryConfig());
     if (!UUID.test(input.key) || !UUID.test(input.preliminaryId)) { return deny('INVALID_REQUEST'); }
-    return await this.staffCall(() => this.staff.withP05Command(proof, PRELIMINARY_CAPABILITIES, async (staff) => {
+    if (!isPreliminaryCancelReason(input.reason)) { return deny('INVALID_REQUEST'); }
+    if (!Number.isInteger(input.ifMatch) || input.ifMatch < 1) { return deny('PRECONDITION_FAILED'); }
+    return await this.staffCall(() => this.staff.withP05Command(proof, PRELIMINARY_CAPABILITIES, 'AGGREGATE', async (staff) => {
       await geoFence(staff.client);
       const { rows: [target] } = await staff.client.query<{ city_id: string }>(
         'SELECT city_id FROM foundation.intake_preliminary_requests WHERE id=$1', [input.preliminaryId]);
@@ -810,19 +861,26 @@ export class RequestIntake {
   }) {
     const config = this.preliminaryConfig();
     if (!UUID.test(input.key) || !UUID.test(input.preliminaryId)) { return deny('INVALID_REQUEST'); }
-    return await this.staffCall(() => this.staff.withP05Command(proof, REDEEM_CAPABILITIES, async (staff) => {
+    return await this.staffCall(() => this.staff.withP05Command(proof, REDEEM_CAPABILITIES, 'REQUEST', async (staff) => {
       const { client } = staff;
       await this.config.search?.lock(client);
       await fenceRead(client);
       await geoFence(client);
       await staff.authorizeCity(input.cityId);
       const ports = this.preliminaryPorts(config);
-      const files = await this.lockPreliminaryFileRuntime(client);
+      let files: ReadyAttachmentRuntime | undefined;
+      try { files = await this.lockPreliminaryFileRuntime(client); }
+      catch (error) { this.mapLifecycleError(error); }
       const { changes, evidenceId, ...command } = input;
       let finalize: (() => Promise<Date>) | undefined;
       return await redeemPreliminary(client, {
         ...ports,
-        ...(files === undefined ? {} : { transferDraftFiles: (inner, target) => transferReadyPreliminaryFiles(inner, files, target) }),
+        ...(files === undefined ? {} : {
+          transferDraftFiles: async (inner, target) => {
+            try { return await transferReadyPreliminaryFiles(inner, files, target); }
+            catch (error) { this.mapLifecycleError(error); }
+          },
+        }),
       }, {
         ...command, source: 'PHONE', staffId: staff.staffId,
         commandIntent: { evidenceId, contact: input.contact, changes: changes ?? null },
@@ -889,7 +947,7 @@ export class RequestIntake {
   async createPhoneIntake(proof: SessionProof, input: { readonly cityId: string; readonly key: string; readonly body: unknown }) {
     this.preliminaryConfig();
     if (!UUID.test(input.key)) { return deny('INVALID_REQUEST'); }
-    return await this.staffCall(() => this.staff.withP05Command(proof, ['requests.create'], async (staff) => {
+    return await this.staffCall(() => this.staff.withP05(proof, ['requests.create'], async (staff) => {
       await this.config.search?.lock(staff.client);
       await fenceRead(staff.client);
       await geoFence(staff.client);
@@ -913,21 +971,11 @@ export class RequestIntake {
 
   async issuePhoneLink(proof: SessionProof, input: StaffPhoneCall) {
     const ports = this.preliminaryPorts(this.preliminaryConfig());
-    // §4 п.3, the same shape `matchPreliminary` uses: the invitation budget is spent in
-    // its OWN committed transaction BEFORE the command opens, so a rollback of the
-    // command cannot refund the attempt. The command then runs with the COMPOSITION
-    // boundary and does not charge a second time.
-    //
-    // The capability is `requests.review`, NOT the preliminary queue code: issuing an
-    // invitation is a request-review action, and gating the quota phase on
-    // `requests.preliminary.read` would refuse every lawful reviewer who does not also
-    // work the А1.2 queue — and would charge a principal that may not issue at all.
-    // §4 п. 3: a REPLAY of an already recorded command returns its original receipt even
-    // when the budget for NEW issuances is exhausted. Spending first would answer `QUOTA`
-    // to a caller whose invitation already exists — the retry of a successful command
-    // would look like a refusal. So the replay is looked up before the spend; the spend
-    // itself is unchanged for a genuinely new key.
-    const allowed = await this.staffCall(() => this.staff.withP05ScopedCommand(proof, ['requests.review'],
+    if (![input.key, input.requestId, input.contactRevisionId].every((id) => UUID.test(id))) {
+      return deny('INVALID_REQUEST');
+    }
+    if (!parseP05Etag(input.ifMatch)) { return deny('PRECONDITION_FAILED'); }
+    const allowed = await this.staffCall(() => this.staff.withP05ScopedCommand(proof, ['requests.read', 'requests.review'],
       async (staff) => {
         await geoFence(staff.client);
         const request = await requestRow(staff.client, input.requestId, false);
@@ -979,13 +1027,10 @@ export class RequestIntake {
     const config = this.preliminaryConfig();
     if (![input.key, input.requestId, input.contactRevisionId].every((id) => UUID.test(id))) { return deny('INVALID_REQUEST'); }
     if (!parseP05Etag(input.ifMatch)) { return deny('PRECONDITION_FAILED'); }
-    return await this.staffCall(() => this.staff.withP05Command(proof, [capability], async (staff) => {
+    return await this.staffCall(() => this.staff.withP05(proof, [capability], async (staff) => {
       await geoFence(staff.client);
-      const request = await requestRow(staff.client, input.requestId, false);
-      if (!request) { return deny('NOT_FOUND'); }
-      await staff.authorizeCity(request.city_id);
-      const current = await requestRow(staff.client, input.requestId, true);
-      if (!current || current.city_id !== request.city_id) { return deny('NOT_FOUND'); }
+      const { row: current, basis } = await this.scopedStaffRequest(staff, input.requestId);
+      if (!await basis.historicalLive()) { return deny('CONSENT_REQUIRED'); }
       if (current.current_contact_revision_id !== input.contactRevisionId) { return deny('PRECONDITION_FAILED'); }
       if ('callRef' in input) {
         if (typeof input.callRef !== 'string' || !input.callRef.trim().length || input.callRef.length > 160) { return deny('NOT_FOUND'); }
@@ -1002,16 +1047,12 @@ export class RequestIntake {
     if (input.proof.method === 'SYNTHETIC_TEST' && (input.channel.environment !== 'SYNTHETIC'
       || this.config.syntheticChannel?.(input.channel) !== true)) { return deny('CHANNEL_PROOF_REQUIRED'); }
     if (![input.key, input.invitationId, input.consentEvidenceRef].every((id) => UUID.test(id))) { return deny('INVALID_REQUEST'); }
-    // §4 п. 3/§4 п. 6: a REPLAY of an already recorded binding returns its original
-    // receipt even when the presentation budget is exhausted. Charging first would answer
-    // `QUOTA` to a caller whose binding already exists, so the journal is asked first and
-    // the budget is spent only for a genuinely new key. The read is scoped by city, which
-    // is why it looks the invitation up before asking.
     const alreadyRecorded = await this.transaction(async (client) => {
       await geoFence(client);
-      const invitation = await this.readInvitationTarget(client, input.invitationId);
-      if (!invitation) { return false; }
-      return await this.phoneBindAlreadyRecorded(client, { requestId: invitation.requestId, key: input.key });
+      return await isPhoneBindRecorded(client, ports, {
+        invitationId: input.invitationId, token: input.token,
+        channel: input.channel, key: input.key,
+      });
     });
     if (!alreadyRecorded) {
       const key = invitationBucketKey(ports, input.channel);
@@ -1029,36 +1070,6 @@ export class RequestIntake {
       await client.query('SET CONSTRAINTS ALL IMMEDIATE');
       return result;
     });
-  }
-
-  /**
-   * The request an invitation belongs to, or `undefined` for an unknown one.
-   *
-   * A read only: it answers whether the retry is a retry, and never reveals more than the
-   * id the caller already has.
-   */
-  private async readInvitationTarget(client: PoolClient, invitationId: string) {
-    const { rows: [row] } = await client.query<{ request_id: string }>(
-      'SELECT request_id FROM foundation.request_phone_link_challenges WHERE id=$1', [invitationId]);
-    return row === undefined ? undefined : { requestId: row.request_id };
-  }
-
-  /**
-   * Whether this exact key was already recorded by a previous Bind.
-   *
-   * It is a READ of the recorded effect, so it creates nothing and needs no budget: it
-   * only decides whether the presentation has to be charged again. A retry of a binding
-   * that already succeeded must return its receipt, not `QUOTA` — the attempt was already
-   * paid for by the call that wrote the event. The command still owns the fingerprint
-   * comparison, so a key reused with different content is not silently accepted here.
-   */
-  private async phoneBindAlreadyRecorded(client: PoolClient,
-    input: { readonly requestId: string; readonly key: string }): Promise<boolean> {
-    const { rows } = await client.query(
-      `SELECT 1 FROM foundation.request_events
-        WHERE request_id=$1 AND command='BindPhoneRequestEndpoint' AND idempotency_key=$2`,
-      [input.requestId, input.key]);
-    return rows.length > 0;
   }
 
   private async staffTarget(staff: P05Context, id: string) {

@@ -172,4 +172,39 @@ p07DatabaseIntegration('P07-03b preliminary READY files and retention', () => {
       WHERE d.id=$1`, [draft.preliminaryId]);
     expect(rows).toEqual([{ state: 'OPEN', request_id: null, code_state: 'ISSUED', conversion: false }]);
   }, 30_000);
+
+  it('defers cleanup-flagged retention while another open draft still references the READY publication', async () => {
+    const ready = await seedReadFixture(files, wire);
+    const draftA = await create(ready.anchor, [ready.pub]);
+    // Purge draft A while no other open draft exists yet so intake_preliminary_file_cleanup naturally receives intent_id.
+    await fixture.basis(async (client) => {
+      await client.query('ALTER TABLE foundation.intake_preliminary_requests DISABLE TRIGGER intake_preliminary_requests_guard');
+      await client.query(`UPDATE foundation.intake_preliminary_requests SET
+        created_at=clock_timestamp()-interval '8 days',purge_after=clock_timestamp()-interval '1 day' WHERE id=$1`,
+      [draftA.preliminaryId]);
+      await client.query('ALTER TABLE foundation.intake_preliminary_requests ENABLE TRIGGER intake_preliminary_requests_guard');
+    });
+    await runPreliminaryMaintenance(fixture.runtime);
+
+    // Simulate the exact TOCTOU race: retentionCandidateSql selects intent_id and commits, then Draft B commits
+    // referencing the same READY publication right before decide() acquires the intent/control locks.
+    let draftB: Awaited<ReturnType<typeof create>> | undefined;
+    let runtimeLocks = 0;
+    const watched = withQueryHook(fixture.runtime, (sql) => {
+      if (!sql.includes('file_runtime_epochs')) { return false; }
+      runtimeLocks += 1;
+      return runtimeLocks === 2;
+    }, async (_sql, _client, query) => {
+      draftB = await create(ready.anchor, [ready.pub]);
+      return await query();
+    });
+    expect((await sweep(120_000, watched)).advanced).toBe(0);
+    expect(runtimeLocks).toBeGreaterThanOrEqual(2);
+    expect((await control(files, ready.file.intentId)).delete_state).toBe('OPEN');
+    if (draftB === undefined) { throw new Error('Draft B was not created'); }
+    const converted = await redeem(draftB);
+    const { rows: [attached] } = await fixture.migrator.query<{ preliminary_id: string; file_id: string }>(
+      'SELECT preliminary_id,file_id FROM foundation.request_files WHERE request_id=$1', [converted.requestId]);
+    expect(attached).toEqual({ preliminary_id: draftB.preliminaryId, file_id: ready.pub });
+  }, 30_000);
 });

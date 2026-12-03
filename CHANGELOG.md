@@ -1,5 +1,22 @@
 # История изменений
 
+## 03.12.2026 — P07-03 принят владельцем; документы P07-04 приняты
+
+- **Приёмка P07-03.** Владелец принял выполнение срезов **P07-03a** и **P07-03b** 03.12.2026 в изолированной композиции `T`. Основание — PR #6 (`17737f8`) плюс remediation после независимых аудитов: SQL-guards в миграциях `034`/`035`, исправления A1 (`03a`), A1.2/A3/authz/crypto (`03b`), регрессии §6 и синхронизация `ci.yml` (`p07-` pin `403`). Прогресс P07 — **7 из 16** срезов (44%).
+- **Приёмка документации P07-04.** Владелец принял контракт 04, контракт 04c и спецификацию 04 редакции 0.5. Это приёмка документов, а не кода: реализация `04a`/`04b`/`04c` не начата, тесты и PostgreSQL для неё не запускались, старт каждого среза требует отдельного указа.
+- **Границы приёмки.** Клиентские адаптеры не подключены, live-приёмка Telegram, VK и MAX не выполнялась, release composition `R` не регистрирует маршруты P07, рабочая БД не мигрировалась, реальных ПД нет. Exact-SHA Linux CI Gate для коммита приёмки выполняется после публикации и не заменяет приёмку владельца.
+- **Документация.** Добавлены [`docs/INDEX.md`](docs/INDEX.md) как навигатор по документации и [`docs/COMMIT-PROTOCOL.md`](docs/COMMIT-PROTOCOL.md) с вынесенным протоколом коммитов; `AGENTS.md` сокращён до правил и ссылок на них. Исправлена повреждённая строка таблицы `P07-05a`/`P07-05b` в [плане P07](docs/P07-PLAN.md).
+
+
+
+## 03.12.2026 — P07-03: полный remediation после независимого аудита `main` (`17737f8`)
+
+- **Решения владельца:** одобрены оба history-only исключения Gitleaks (`d087ebc1`, `30116ad2`) для синтетических тестовых UUID; исправления SQL-guards внесены напрямую в миграции `034`/`035` с переснятием `P07_PINS`; при истечении кода А1.2 черновик автоматически переводится в `EXPIRED` и скрывается из живой очереди `listPreliminary`.
+- **SQL/DDL (`034`, `035`, `p07-profile-catalog.ts`, `preliminary-maintenance.ts`, `request-phone-history.ts`):** добавлены `UNIQUE (event_id)` и проверка `resulting_version`/`current_contact_revision_id` в `request_contact_attestations_guard` и `request_phone_link_challenges_guard`, `REVOKE ALL` для новых trigger-функций, регистрация всех функций в `P07_FUNCTIONS`, расширение `aad_context` до `varchar(256)`, `intake_call_throttle_buckets_guard`, D66-триггеры и заморозка терминальных полей.
+- **03a (`channel-link.ts`, `channel-link-envelope.ts`, `continuation.ts`, `service.ts`):** проверка актуальности `consentDocumentVersionId` и `syntheticChannel` на `CLAIM`, `readChannelLink` без CSRF, `creatingRequest: true` в `confirmChannelLink`, pre-checks до `decideContinuation`, `REVOKED -> LINK_ALREADY_USED`, `token_key_id` для ротации `IDEMPOTENCY_HMAC`, replay-bypass в `spendClaimAttempt`, `SET CONSTRAINTS ALL IMMEDIATE` и фикс Б3.1 в `confirmedOriginOwnership`.
+- **03b (`preliminary-envelope.ts`, `authorization.service.ts`, `role-policy.ts`, `preliminary.ts`, `service.ts`):** `PRELIMINARY_KIND`, `PreliminaryEnvelopePort`, `schema`+`kind` в AAD, обязательный `receiptTarget` в `withP05Command`, перевод А3 на `withP05` + `requests.read` + `historicalLive()`, проверка `decide('BindPhoneRequestEndpoint')` до `ifMatch`, token+endpoint-scoped `isPhoneBindRecorded`, маппинг `FileLifecycleError` в `staffCall`, `T_quota` для `CreatePreliminary` и скрытие derived-only из `catalogEntry`.
+- **Тесты и CI:** добавлены недостающие тесты §6 (`p07-upgrade-db`, `p07-effect-guard-db`, `p07-preliminary-db`, `p07-preliminary-authz-db`, `p07-channel-link-db`, `p07-preliminary-unit`, `p05-intake-http`), регрессии раунда 2, 3 и внешнего аудита (`retention.ts` open-draft interlock, закрытый enum `cancelled_reason`, staged `keySlots`, `LINK_EXPIRED` race, `LINK_SESSION_MISMATCH` logger, SQL guard, `spendClaimAttempt`, `AMBIGUOUS`, `SYNTHETIC_TEST`, `requestEffectsHistoryComplete`, `EXISTING`/`CONTINUED`/`ISOLATED`); обновлён `ci.yml` (`id: p07-verify`, пин `403`). Позже в тот же день владелец принял выполнение P07-03 (см. запись выше).
+
 ## 03.12.2026 — P07 test fixtures: восстановлен UUID-контракт AAD
 
 - После run [47045644644](https://github.com/Good-Eli/fixlevelup/actions/runs/47045644644) установлено, что четыре падения envelope unit tests вызваны предыдущим CI-исправлением: строковые `link-fixture-a/b` не удовлетворяют валидатору AAD в `channel-link-envelope.ts` (36 hex/hyphen символов).

@@ -22,6 +22,9 @@ import {
 } from './p07-fixture.js';
 import type { P07Fixture } from './p07-fixture.js';
 import { callAllowedSql } from '../src/requests/registry/basis.js';
+import { requestRow, updateRequestRow } from '../src/requests/intake/store.js';
+import { requestRepresentation, writeEffect } from '../src/requests/intake/effects.js';
+import { requestEffectsHistoryComplete } from '../src/infrastructure/database/request-phone-history.js';
 
 p07DatabaseIntegration('P07 channel effect guard', () => {
   let fixture: P07Fixture;
@@ -389,6 +392,178 @@ p07DatabaseIntegration('P07 channel effect guard', () => {
       } catch (error) {
         expect((error as { code?: string }).code, statement).toBe('23514');
       }
+    }
+  });
+
+  it('enforces 035 guards: runtime EXECUTE ban, bucket monotonicity, attestation event uniqueness and current revision', async () => {
+    for (const fn of [
+      'foundation.channel_link_challenges_choice_guard()',
+      'foundation.request_channel_origins_chain_guard()',
+      'foundation.intake_preliminary_consumption_guard()',
+      'foundation.intake_call_throttle_buckets_guard()',
+    ]) {
+      const code = await fixture.asRuntimeTrial(async (client) => {
+        await client.query(`SELECT ${fn}`);
+      });
+      expect(code, fn).toBe('42501');
+    }
+
+    const bucketKey = `guard-${randomUUID()}`;
+    await fixture.asRuntime(async (client) => {
+      await client.query(`INSERT INTO foundation.intake_call_throttle_buckets
+        (bucket_type,bucket_key,window_start,window_length,counter)
+        VALUES ('MATCH_STAFF',$1,'2030-01-01T00:00:00Z',interval '1 hour',5)`, [bucketKey]);
+    });
+    const decreased = await fixture.asRuntimeTrial(async (client) => {
+      await client.query(`UPDATE foundation.intake_call_throttle_buckets SET counter=4
+        WHERE bucket_type='MATCH_STAFF' AND bucket_key=$1`, [bucketKey]);
+    });
+    expect(decreased).toBe('23514');
+
+    const reqId = await createRequestWithEvent(fixture);
+    const bareCallback = await fixture.asRuntimeTrial(async (client) => {
+      const evId = randomUUID();
+      await client.query(`UPDATE foundation.requests SET row_version=2 WHERE id=$1`, [reqId]);
+      await client.query(`INSERT INTO foundation.request_events
+        (id,request_id,command,principal,operation,idempotency_key,actor_type,actor_staff_id,resulting_version,correlation_id,details)
+        VALUES ($1,$2,'ConfirmPhoneCallback',$3,'ConfirmPhoneCallback',$4,'STAFF',$5,2,$6,'{"status":"NEW"}'::jsonb)`,
+      [evId, reqId, `STAFF:${fixture.staffId}`, randomUUID(), fixture.staffId, randomUUID()]);
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+    });
+    expect(bareCallback).toBe('23514');
+
+    const bareBind = await fixture.asRuntimeTrial(async (client) => {
+      const evId = randomUUID();
+      const conn = await createConnection(fixture.migrator, { provider: 'TG', environment: 'SYNTHETIC' });
+      const epId = await createEndpoint(fixture.migrator, conn, `tg-${randomBytes(4).toString('hex')}`);
+      await client.query(`UPDATE foundation.requests SET row_version=2 WHERE id=$1`, [reqId]);
+      await client.query(`INSERT INTO foundation.request_events
+        (id,request_id,command,principal,operation,idempotency_key,actor_type,actor_channel_endpoint_id,resulting_version,correlation_id,details)
+        VALUES ($1,$2,'BindPhoneRequestEndpoint',$3,'BindPhoneRequestEndpoint',$4,'C',$5,2,$6,'{"status":"NEW"}'::jsonb)`,
+      [evId, reqId, `C:${epId}`, randomUUID(), epId, randomUUID()]);
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+    });
+    expect(bareBind).toBe('23514');
+
+    // MUST #1 & MUST #2: stale-event attestation forgery & stale-revision phone invitation consumption
+    const staleRev = randomUUID();
+    const curRev = randomUUID();
+    const cellId1 = randomUUID();
+    const cellId2 = randomUUID();
+    const invId = randomUUID();
+    const { rows: [oldEv] } = await fixture.migrator.query<{ id: string }>(
+      'SELECT id FROM foundation.request_events WHERE request_id=$1 LIMIT 1', [reqId]);
+    if (!oldEv) { throw new Error('Missing initial event'); }
+    await fixture.basis(async (client) => {
+      await client.query(`INSERT INTO foundation.request_payload_cells
+        (id,request_id,kind,revision,key_id,wrapped_dek,nonce,ciphertext,auth_tag,aad_context)
+        VALUES ($1,$3,'CONTACT',1,'payload-2026-01',$4,$5,$6,$7,'p05/payload/v1/synthetic'),
+               ($2,$3,'CONTACT',2,'payload-2026-01',$4,$5,$6,$7,'p05/payload/v1/synthetic')`,
+      [cellId1, cellId2, reqId, Buffer.alloc(0), randomBytes(12), randomBytes(32), randomBytes(16)]);
+      await client.query(`INSERT INTO foundation.request_contact_revisions(id,request_id,revision,mode,payload_cell_id)
+        VALUES ($1,$2,1,'PHONE',$3), ($4,$2,2,'PHONE',$5)`, [staleRev, reqId, cellId1, curRev, cellId2]);
+      const curReq = await requestRow(client, reqId, true);
+      if (!curReq) { throw new Error('Missing req'); }
+      const nextReq = await updateRequestRow(client, curReq, curReq.status, curReq.type, {
+        contact: curRev, address: curReq.current_address_revision_id,
+        appliance: curReq.current_appliance_revision_id, preference: curReq.current_preference_revision_id,
+        assessment: curReq.current_assessment_id,
+      });
+      await writeEffect(client, { keys: [{ keyId: 'hmac-2026-01', purpose: 'IDEMPOTENCY_HMAC', material: randomBytes(32) }],
+        activeKeyId: 'hmac-2026-01', activeHmacKeyId: 'hmac-2026-01', activeNumberDigestKeyId: 'hmac-2026-01',
+        activePreliminaryCodeKeyId: 'hmac-2026-01' }, nextReq, {
+        actor: { kind: 'STAFF', id: fixture.staffId }, command: 'ChangeDetails',
+        key: randomUUID(), target: null, match: requestRepresentation('STAFF', curReq, true).etag,
+        body: {},
+      }, randomUUID(), randomUUID());
+    });
+    const staleAttest = await fixture.asRuntimeTrial(async (client) => {
+      await client.query(`INSERT INTO foundation.request_contact_attestations
+        (id,request_id,contact_revision_id,state,source,event_id,staff_id,call_ref)
+        VALUES ($1,$2,$3,'MANAGER_CONFIRMED_CALLBACK','STAFF',$4,$5,'call-forged')`,
+      [randomUUID(), reqId, curRev, oldEv.id, fixture.staffId]);
+    });
+    expect(staleAttest).toBe('23514');
+    const conn = await createConnection(fixture.migrator, { provider: 'TG', environment: 'SYNTHETIC' });
+    const epId = await createEndpoint(fixture.migrator, conn, `tg-${randomBytes(4).toString('hex')}`);
+    const digest = randomBytes(32);
+    const prId = await createProof(fixture.migrator, { connection: conn, endpointId: epId, digest });
+    const ident = await createIdentity(fixture.migrator, { digest });
+    const bindingId = await bindEndpoint(fixture.migrator, { endpointId: epId, identityId: ident.identityId, provider: 'TG' });
+    const consentId = await createChannelConsent(fixture.migrator, fixture, { endpointId: epId });
+    const bindEv = randomUUID();
+    const curInvId = randomUUID();
+    await fixture.basis(async (client) => {
+      const latestReq = await requestRow(client, reqId, true);
+      if (!latestReq) { throw new Error('Missing req for bindEv'); }
+      const nextReq = await updateRequestRow(client, latestReq, latestReq.status, latestReq.type, {
+        contact: curRev, address: latestReq.current_address_revision_id,
+        appliance: latestReq.current_appliance_revision_id, preference: latestReq.current_preference_revision_id,
+        assessment: latestReq.current_assessment_id,
+      });
+      await writeEffect(client, { keys: [{ keyId: 'hmac-2026-01', purpose: 'IDEMPOTENCY_HMAC', material: randomBytes(32) }],
+        activeKeyId: 'hmac-2026-01', activeHmacKeyId: 'hmac-2026-01', activeNumberDigestKeyId: 'hmac-2026-01',
+        activePreliminaryCodeKeyId: 'hmac-2026-01' }, nextReq, {
+        actor: { kind: 'C', id: epId }, command: 'BindPhoneRequestEndpoint',
+        key: randomUUID(), target: null, match: requestRepresentation('C', latestReq, true).etag,
+        body: {},
+      }, bindEv, randomUUID());
+      await client.query(`UPDATE foundation.channel_proofs
+        SET state='CONSUMED',consumed_by_request_id=$2 WHERE id=$1`, [prId, reqId]);
+      await client.query(`INSERT INTO foundation.request_phone_link_challenges
+        (id,request_id,contact_revision_id,staff_id,call_ref,token_hash,token_key_id,issued_at,expires_at,state)
+        VALUES ($1,$2,$3,$4,'call-cur',$5,'hmac-2026-01',clock_timestamp(),clock_timestamp()+interval '1 hour','ISSUED')`,
+      [curInvId, reqId, curRev, fixture.staffId, randomBytes(32)]);
+      await client.query(`UPDATE foundation.request_phone_link_challenges
+        SET state='CONSUMED',consumed_at=clock_timestamp(),consumed_event_id=$2,consumed_endpoint_id=$3,consumed_proof_id=$4
+        WHERE id=$1`, [curInvId, bindEv, epId, prId]);
+      await client.query(`INSERT INTO foundation.request_phone_link_challenges
+        (id,request_id,contact_revision_id,staff_id,call_ref,token_hash,token_key_id,issued_at,expires_at,state)
+        VALUES ($1,$2,$3,$4,'call-stale',$5,'hmac-2026-01',clock_timestamp(),clock_timestamp()+interval '1 hour','ISSUED')`,
+      [invId, reqId, staleRev, fixture.staffId, randomBytes(32)]);
+      await client.query(`INSERT INTO foundation.request_channel_origins
+        (request_id,provider,connection_id,endpoint_id,identity_id,proof_id,consent_id,binding_id,created_event_id)
+        VALUES ($1,'TG',$2,$3,$4,$5,$6,$7,$8)`,
+      [reqId, conn.id, epId, ident.identityId, prId, consentId, bindingId, bindEv]);
+      await client.query(`INSERT INTO foundation.request_contact_attestations
+        (id,request_id,contact_revision_id,state,source,event_id,invitation_id,proof_id)
+        VALUES ($1,$2,$3,'CLIENT_CONFIRMED','CHANNEL',$4,$5,$6)`,
+      [randomUUID(), reqId, curRev, bindEv, curInvId, prId]);
+    });
+    const staleInv = await fixture.asRuntimeTrial(async (client) => {
+      const prId2 = await createProof(fixture.migrator, { connection: conn, endpointId: epId, digest });
+      await client.query(`UPDATE foundation.request_phone_link_challenges
+        SET state='CONSUMED',consumed_at=clock_timestamp(),consumed_event_id=$2,consumed_endpoint_id=$3,consumed_proof_id=$4
+        WHERE id=$1`, [invId, bindEv, epId, prId2]);
+    });
+    expect(staleInv).toBe('23514');
+  });
+
+  it('flags broken ConfirmPhoneCallback in requestEffectsHistoryComplete', async () => {
+    // Verify requestEffectsHistoryComplete returns false for a tampered ConfirmPhoneCallback (missing attestation)
+    const badCbReq = await createRequestWithEvent(fixture);
+    const client = await fixture.migrator.connect();
+    try {
+      await client.query('BEGIN');
+      const cur = await requestRow(client, badCbReq, true);
+      if (!cur) { throw new Error('Missing badCbReq'); }
+      const next = await updateRequestRow(client, cur, cur.status, cur.type, {
+        contact: cur.current_contact_revision_id, address: cur.current_address_revision_id,
+        appliance: cur.current_appliance_revision_id, preference: cur.current_preference_revision_id,
+        assessment: cur.current_assessment_id,
+      });
+      await writeEffect(client, { keys: [{ keyId: 'hmac-2026-01', purpose: 'IDEMPOTENCY_HMAC', material: randomBytes(32) }],
+        activeKeyId: 'hmac-2026-01', activeHmacKeyId: 'hmac-2026-01', activeNumberDigestKeyId: 'hmac-2026-01',
+        activePreliminaryCodeKeyId: 'hmac-2026-01' }, next, {
+        actor: { kind: 'STAFF', id: fixture.staffId }, command: 'ConfirmPhoneCallback',
+        key: randomUUID(), target: null, match: requestRepresentation('STAFF', cur, true).etag,
+        body: {},
+      }, randomUUID(), randomUUID());
+      const complete = await requestEffectsHistoryComplete(client, true);
+      expect(complete).toBe(false);
+    } finally {
+      await client.query('ROLLBACK').catch(() => undefined);
+      client.release();
     }
   });
 });

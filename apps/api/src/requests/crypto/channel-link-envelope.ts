@@ -110,16 +110,22 @@ function component(value: string): string {
   return `${String(Buffer.byteLength(value, 'utf8'))}:${value}`;
 }
 
+const RFC4122_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+
 /** Length-prefixed components, so a `/` inside an environment cannot alias another pair. */
 function aadOf(ref: CandidateEnvelopeRef): string {
-  if (!/^[0-9a-f-]{36}$/iu.test(ref.linkId) || !/^[0-9a-f-]{36}$/iu.test(ref.endpointId)
+  if (!RFC4122_UUID.test(ref.linkId) || !RFC4122_UUID.test(ref.endpointId)
     || !Number.isSafeInteger(ref.candidateVersion) || ref.candidateVersion < 1
     || ref.environment.length < 1 || ref.environment.length > 24) {
     throw new CandidateEnvelopeError('MALFORMED');
   }
-  return [CANDIDATE_AAD_DOMAIN, component(ref.environment), component(ref.linkId),
+  const aad = [CANDIDATE_AAD_DOMAIN, component(ref.environment), component(ref.linkId),
     component(ref.endpointId), component(String(ref.candidateVersion)),
     component(String(CANDIDATE_FORMAT_VERSION))].join('/');
+  if (aad.length > 128 || Buffer.byteLength(aad, 'utf8') > 128) {
+    throw new CandidateEnvelopeError('MALFORMED');
+  }
+  return aad;
 }
 
 function wrapAadOf(ref: CandidateEnvelopeRef, keyId: string): string {

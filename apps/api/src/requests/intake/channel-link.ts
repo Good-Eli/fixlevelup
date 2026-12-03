@@ -33,7 +33,7 @@ import { activeKey, keyById } from '../crypto/keyring.js';
 import type { KeyringConfig } from '../crypto/keyring.js';
 import { CandidateEnvelopeError, openCandidateSnapshot, sealCandidateSnapshot } from '../crypto/channel-link-envelope.js';
 import type { CandidateSnapshot } from '../crypto/channel-link-envelope.js';
-import type { PayloadKeySlots } from '../crypto/payload-key-directory.js';
+import type { PayloadKeySlotRef, PayloadKeySlots, PayloadKeyWrap } from '../crypto/payload-key-directory.js';
 import type { RequestStatus } from '../workflow/registry.js';
 import { decide } from '../workflow/registry.js';
 import { decideContinuation, hasContradictoryProof } from '../identity/continuation.js';
@@ -47,6 +47,14 @@ import type { SessionSubmit } from './basis.js';
 import { requestRow, updateRequestRow } from './store.js';
 import { requestRepresentation, writeEffect } from './effects.js';
 import type { EffectReceipt } from './effects.js';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+
+function safeTextEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left, 'utf8');
+  const b = Buffer.from(right, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 /* -------------------------------------------------------------------------- */
 /* Vocabulary                                                                  */
@@ -215,8 +223,10 @@ export function linkTokenHash(ring: KeyringConfig, token: string): { keyId: stri
  * candidate yields the same challenge without a second secret column.
  */
 export function pairingChallenge(ring: KeyringConfig, linkId: string, candidateVersion: number,
-  candidateProofId: string): string {
-  const key = activeKey(ring, 'IDEMPOTENCY_HMAC');
+  candidateProofId: string, tokenKeyId?: string): string {
+  const key = tokenKeyId === undefined
+    ? activeKey(ring, 'IDEMPOTENCY_HMAC')
+    : keyById(ring, 'IDEMPOTENCY_HMAC', tokenKeyId);
   return digestOf(key.material, 'p07/link/pairing/v1',
     canonicalJson([linkId, candidateVersion, candidateProofId])).toString('base64url');
 }
@@ -236,8 +246,11 @@ export function tokenMatches(ring: KeyringConfig, row: Pick<LinkRow, 'token_key_
  * a platform account id is an identifier of a person. A keyed digest keeps the
  * replay lookup exact without storing the identifier itself.
  */
-export function claimActorScope(ring: KeyringConfig, channel: Pick<P07ChannelContext, 'connectionId' | 'subject'>): string {
-  const key = activeKey(ring, 'IDEMPOTENCY_HMAC');
+export function claimActorScope(ring: KeyringConfig, channel: Pick<P07ChannelContext, 'connectionId' | 'subject'>,
+  tokenKeyId?: string): string {
+  const key = tokenKeyId === undefined
+    ? activeKey(ring, 'IDEMPOTENCY_HMAC')
+    : keyById(ring, 'IDEMPOTENCY_HMAC', tokenKeyId);
   return `C:${channel.connectionId}:${digestOf(key.material, 'p07/link/claim-scope/v1', channel.subject)
     .toString('base64url')}`;
 }
@@ -323,6 +336,28 @@ export interface ChannelLinkPorts {
   }) => Promise<{ readonly connectionId: string } | undefined>;
   /** The document version of the consent text the customer was shown at CONFIRM. */
   readonly consentDocumentVersion: (client: PoolClient) => Promise<string>;
+  /** Composition gate for `SYNTHETIC_TEST` channel proofs. */
+  readonly syntheticChannel?: (channel: P07ChannelContext) => boolean;
+  /** Internal structured journal sink for non-public diagnostics such as `LINK_SESSION_MISMATCH`. */
+  readonly recordInternalAttempt?: (attempt: ChannelLinkInternalAttempt) => void | Promise<void>;
+}
+
+export interface ChannelLinkInternalAttempt {
+  readonly operation: 'READ' | 'CONFIRM';
+  readonly linkId: string;
+  readonly actorSessionId: string;
+  readonly reason: 'LINK_SESSION_MISMATCH';
+}
+
+async function reportSessionMismatch(ports: ChannelLinkPorts,
+  attempt: ChannelLinkInternalAttempt): Promise<void> {
+  if (ports.recordInternalAttempt === undefined) { return; }
+  try {
+    await ports.recordInternalAttempt(attempt);
+  } catch {
+    // Internal attempt logging must never turn a foreign link's neutral 404 NOT_FOUND
+    // into an error (e.g. 503 NOT_READY) that would distinguish it from a missing link.
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -389,6 +424,17 @@ async function findLinkOperation(client: PoolClient, input: {
  * rotation and, worse, would compare two different keys' digests. A different body
  * under the same key is `IDEMPOTENCY_KEY_REUSED`, never a silent replay.
  */
+function sameIntentMatches(ring: KeyringConfig, stored: JournalRow,
+  intent: { readonly operation: LinkOperation; readonly requestId: string;
+    readonly linkId: string; readonly body: unknown }): boolean {
+  let material: Buffer;
+  try { material = keyById(ring, 'IDEMPOTENCY_HMAC', stored.key_id).material; }
+  catch { return false; }
+  const digest = digestOf(material, `p07/link/op/v1:${intent.operation}`,
+    canonicalJson({ requestId: intent.requestId, linkId: intent.linkId, body: intent.body }));
+  return stored.fingerprint.length === digest.length && timingSafeEqual(stored.fingerprint, digest);
+}
+
 function requireSameIntent(ring: KeyringConfig, stored: JournalRow,
   intent: { readonly operation: LinkOperation; readonly requestId: string;
     readonly linkId: string; readonly body: unknown }): void {
@@ -501,11 +547,42 @@ export async function issueChannelLink(client: PoolClient, ports: ChannelLinkPor
   // BEFORE the fresh If-Match/TTL checks of a new command. The live basis is checked
   // BEFORE the replay lookup, because a replay is an answer given under live access —
   // not a way to re-read a link after its consent was withdrawn.
-  await lockLiveSubmitBasis(client, edge);
   const previous = await findLinkOperation(client, { operation: 'ISSUE', actorScope, key: input.key });
   if (previous) {
+    await lockLiveSubmitBasis(client, edge);
     requireSameIntent(ports.ring, previous, { ...intent, linkId: previous.link_id });
     const replay = await linkById(client, previous.link_id);
+    if (!replay || replay.request_id !== input.requestId) { return deny('NOT_READY'); }
+    await input.session.recheck();
+    return issuedView(replay);
+  }
+
+  // Unlocked consent pre-check before acquiring the shared connection lock and then
+  // locking legal_documents (`lockLiveSubmitBasis`) in the canonical global order.
+  const previewConsent = await boundConsent(client, edge);
+  if (!previewConsent?.current || !previewConsent.granted) { return deny('CONSENT_REQUIRED'); }
+  const preview = await requestRow(client, input.requestId, false);
+  if (!preview) { return deny('NOT_FOUND'); }
+  if (requestRepresentation('F', preview, true).etag !== input.ifMatch) { return deny('PRECONDITION_FAILED'); }
+  if (preview.status !== 'WAITING_TELEGRAM_LINK' && preview.status !== 'WAITING_CHANNEL_LINK') {
+    return deny('LINK_ALREADY_USED');
+  }
+  const previewChoice = await savedChoice(client, ports, input.requestId);
+  await client.query('SELECT pg_advisory_xact_lock_shared(foundation.p07_connection_lock_key($1::uuid))',
+    [previewChoice.connection_id]);
+  const { rows: [conn] } = await client.query<{ state: string; environment: string; provider: string }>(
+    'SELECT state, environment, provider FROM foundation.channel_connections WHERE id=$1',
+    [previewChoice.connection_id]);
+  if (!conn || conn.state !== 'ACTIVE' || conn.environment !== ports.channelEnvironment
+    || conn.provider !== previewChoice.provider) {
+    return deny('CHANNEL_NOT_READY');
+  }
+
+  await lockLiveSubmitBasis(client, edge);
+  const racedPrevious = await findLinkOperation(client, { operation: 'ISSUE', actorScope, key: input.key });
+  if (racedPrevious) {
+    requireSameIntent(ports.ring, racedPrevious, { ...intent, linkId: racedPrevious.link_id });
+    const replay = await linkById(client, racedPrevious.link_id);
     if (!replay || replay.request_id !== input.requestId) { return deny('NOT_READY'); }
     await input.session.recheck();
     return issuedView(replay);
@@ -517,7 +594,8 @@ export async function issueChannelLink(client: PoolClient, ports: ChannelLinkPor
   if (requestRepresentation('F', row, true).etag !== input.ifMatch) { return deny('PRECONDITION_FAILED'); }
   if (row.status !== 'WAITING_TELEGRAM_LINK' && row.status !== 'WAITING_CHANNEL_LINK') { return deny('LINK_ALREADY_USED'); }
   const choice = await savedChoice(client, ports, input.requestId);
-  const workflow = await ports.workflow(client, ports.policyId);
+  if (choice.connection_id !== previewChoice.connection_id) { return deny('CHANNEL_NOT_READY'); }
+  const workflow = await ports.workflow(client, row.intake_policy_revision_id);
   const decision = decide({ workflowVersion: workflow, command: 'CompleteChannelLink', actor: 'F+CLAIMANT',
     status: row.status, type: row.type });
   if (decision.decision !== 'EXECUTABLE') { return deny('CHANNEL_NOT_READY'); }
@@ -588,7 +666,7 @@ function viewOf(ring: KeyringConfig, row: LinkRow, now: Date): ChannelLinkView {
     candidateVersion: candidate ? row.candidate_version : null,
     candidateMask: candidate ? row.candidate_mask : null,
     pairing: candidate && row.candidate_version !== null && row.candidate_proof_id !== null
-      ? pairingChallenge(ring, row.id, row.candidate_version, row.candidate_proof_id) : null,
+      ? pairingChallenge(ring, row.id, row.candidate_version, row.candidate_proof_id, row.token_key_id) : null,
     issuedAt: row.issued_at.toISOString(), expiresAt: row.expires_at.toISOString() };
 }
 
@@ -647,9 +725,24 @@ export async function readChannelLink(client: PoolClient, ports: ChannelLinkPort
   input: ReadInput): Promise<ChannelLinkReadResult> {
   await input.session.recheck();
   const row = await linkById(client, input.linkId);
-  if (!row || row.session_id !== input.session.sessionId || row.request_id !== input.requestId) {
+  if (!row) { return deny('NOT_FOUND'); }
+  if (row.session_id !== input.session.sessionId) {
+    await reportSessionMismatch(ports, {
+      operation: 'READ', linkId: row.id, actorSessionId: input.session.sessionId, reason: 'LINK_SESSION_MISMATCH',
+    });
     return deny('NOT_FOUND');
   }
+  if (row.request_id !== input.requestId) { return deny('NOT_FOUND'); }
+  const edge = await submitEdge(client, { requestId: input.requestId });
+  if (!edge) { return deny('NOT_FOUND'); }
+  if (edge.session_id !== input.session.sessionId) {
+    await reportSessionMismatch(ports, {
+      operation: 'READ', linkId: row.id, actorSessionId: input.session.sessionId, reason: 'LINK_SESSION_MISMATCH',
+    });
+    return deny('NOT_FOUND');
+  }
+  const consent = await boundConsent(client, edge);
+  if (!consent?.current || !consent.granted) { return deny('CONSENT_REQUIRED'); }
   // The permits of the candidate are a server fact that may WAIT (§2.5). The projection
   // must not be built from a time read before that wait: a link that expires while the
   // permits are being read would otherwise answer `CONFIRM` with a mask, inviting a
@@ -771,7 +864,8 @@ function sealMatches(ring: KeyringConfig, attempt: ClaimAttempt): boolean {
  * proceed"; the caller answers that ONE neutral refusal.
  */
 export async function spendClaimAttempt(client: PoolClient, ports: ChannelLinkPorts,
-  input: Pick<ClaimInput, 'linkId' | 'token'>): Promise<ClaimAttempt> {
+  input: Pick<ClaimInput, 'linkId' | 'token'> & Partial<Pick<ClaimInput,
+    'channel' | 'key' | 'proof' | 'acceptedTerms' | 'consentDocumentVersionId' | 'consentEvidenceRef'>>): Promise<ClaimAttempt> {
   const probe = await linkById(client, input.linkId);
   if (!probe) { return deny('NOT_FOUND'); }
   if (!tokenMatches(ports.ring, probe, input.token)) { return deny('NOT_FOUND'); }
@@ -782,6 +876,39 @@ export async function spendClaimAttempt(client: PoolClient, ports: ChannelLinkPo
   const now = await dbClock(client);
   if (effectiveState(probe, now) !== 'ISSUED' && effectiveState(probe, now) !== 'CANDIDATE') {
     return { linkId: probe.id, sequence: 0, admitted: false, seal: '' };
+  }
+  if (input.channel !== undefined && input.key !== undefined && input.proof !== undefined
+    && input.acceptedTerms === true
+    && input.consentDocumentVersionId !== undefined && input.consentEvidenceRef !== undefined
+    && probe.provider === input.channel.provider && probe.connection_id === input.channel.connectionId
+    && input.channel.environment === ports.channelEnvironment
+    && !(input.proof.method === 'SYNTHETIC_TEST' && (input.channel.environment !== 'SYNTHETIC'
+      || ports.syntheticChannel?.(input.channel) !== true))
+    && UUID_RE.test(input.key) && UUID_RE.test(input.consentDocumentVersionId) && UUID_RE.test(input.consentEvidenceRef)) {
+    const scope = claimActorScope(ports.ring, input.channel, probe.token_key_id);
+    const replay = await findLinkOperation(client, { operation: 'CLAIM', actorScope: scope, key: input.key });
+    if (replay && replay.link_id === probe.id) {
+      try {
+        const number = requireProof(ports.ring, input.channel, input.proof);
+        if (sameIntentMatches(ports.ring, replay, {
+          operation: 'CLAIM',
+          requestId: probe.request_id,
+          linkId: probe.id,
+          body: {
+            linkId: probe.id,
+            candidateVersion: 1,
+            numberDigest: number.digest.toString('hex'),
+            consentDocumentVersionId: input.consentDocumentVersionId.toLowerCase(),
+          },
+        })) {
+          const sequence = Math.max(1, probe.claim_attempts);
+          return { linkId: probe.id, sequence, admitted: true,
+            seal: claimAttemptSeal(ports.ring, probe.id, sequence, true) };
+        }
+      } catch {
+        // Malformed/unadmitted proof on replay still spends an attempt below.
+      }
+    }
   }
   const spent = await client.query<{ claim_attempts: number }>(`UPDATE foundation.channel_link_challenges
     SET claim_attempts = claim_attempts + 1
@@ -824,11 +951,21 @@ export async function claimChannelLink(client: PoolClient, ports: ChannelLinkPor
   if (probe.provider !== input.channel.provider || probe.connection_id !== input.channel.connectionId) {
     return deny('NOT_FOUND');
   }
+  const earlyState = effectiveState(probe, await dbClock(client));
+  if (earlyState === 'CONFIRMED' || earlyState === 'EXPIRED' || earlyState === 'REVOKED') {
+    return deny('NOT_FOUND');
+  }
+  if (input.proof.method === 'SYNTHETIC_TEST' && (input.channel.environment !== 'SYNTHETIC'
+    || ports.syntheticChannel?.(input.channel) !== true)) {
+    return deny('CHANNEL_PROOF_REQUIRED');
+  }
   // The trusted context must name the configured channel namespace. Do this only
   // after token verification: an unknown/foreign link never reveals deployment
   // configuration, while a valid token with a mismatched namespace still fails closed.
   if (input.channel.environment !== ports.channelEnvironment) { return deny('CHANNEL_NOT_READY'); }
   if (!input.acceptedTerms) { return deny('LINK_CONFIRMATION_REQUIRED'); }
+  if (!UUID_RE.test(input.consentDocumentVersionId)) { return deny('CONSENT_REQUIRED'); }
+  if (!UUID_RE.test(input.consentEvidenceRef)) { return deny('INVALID_REQUEST'); }
   const number = requireProof(ports.ring, input.channel, input.proof);
   // §2.2 and the global order of §5.1.2: the CONNECTION is fenced and proven ACTIVE
   // before the number and the endpoint. `lockConnection` takes the shared advisory
@@ -876,17 +1013,24 @@ export async function claimChannelLink(client: PoolClient, ports: ChannelLinkPor
     || !sealMatches(ports.ring, input.attempt)) {
     return deny('NOT_FOUND');
   }
-  const claimScope = claimActorScope(ports.ring, input.channel);
+  const claimScope = claimActorScope(ports.ring, input.channel, row.token_key_id);
+  const claimIntentBody = { linkId: row.id, candidateVersion: 1,
+    numberDigest: number.digest.toString('hex'),
+    consentDocumentVersionId: input.consentDocumentVersionId.toLowerCase() };
   // A repeated CLAIM key with a different intent is refused BEFORE any effect.
   const replay = await findLinkOperation(client, { operation: 'CLAIM', actorScope: claimScope,
     key: input.key });
   if (replay) {
     requireSameIntent(ports.ring, replay, { operation: 'CLAIM', requestId: row.request_id,
-      linkId: row.id, body: { linkId: row.id, candidateVersion: 1 } });
+      linkId: row.id, body: claimIntentBody });
     return { accepted: true };
   }
   // The candidate is fixed once: the same endpoint re-claiming is a no-op answer.
   if (row.candidate_endpoint_id !== null) { return { accepted: true }; }
+  const currentDocVersion = await ports.consentDocumentVersion(client);
+  if (!currentDocVersion || input.consentDocumentVersionId.toLowerCase() !== currentDocVersion.toLowerCase()) {
+    return deny('CONSENT_REQUIRED');
+  }
   // §2.2: the admission of a candidate reuses the P07-02 rule for CONTRADICTORY evidence
   // of this endpoint (§3.5). Without it a deferred candidate could fix an admission that
   // the resolver refuses at CONFIRM, and the form would learn that only after the
@@ -913,10 +1057,12 @@ export async function claimChannelLink(client: PoolClient, ports: ChannelLinkPor
   // envelope, and the envelope is bound to the endpoint it was admitted for.
   const snapshot: CandidateSnapshot = { method: input.proof.method,
     senderLink: JSON.stringify(input.proof.senderLink), payloadSha256: input.proof.payloadSha256,
-    issuedAt: input.proof.issuedAt, receivedAt: input.proof.admission.receivedAt,
-    validUntil: input.proof.admission.validUntil, fresh: input.proof.admission.fresh,
+    issuedAt: new Date(input.proof.issuedAt).toISOString(),
+    receivedAt: new Date(input.proof.admission.receivedAt).toISOString(),
+    validUntil: new Date(input.proof.admission.validUntil).toISOString(),
+    fresh: input.proof.admission.fresh,
     consentEvidenceRef: input.consentEvidenceRef,
-    consentDocumentVersionId: input.consentDocumentVersionId, number: number.e164 };
+    consentDocumentVersionId: currentDocVersion.toLowerCase(), number: number.e164 };
   const sealed = sealCandidateSnapshot(ports.ring, { linkId: row.id, candidateVersion,
     endpointId: endpoint.id, environment: ports.environment }, snapshot);
   await client.query(`INSERT INTO foundation.channel_link_candidate_payloads
@@ -926,7 +1072,7 @@ export async function claimChannelLink(client: PoolClient, ports: ChannelLinkPor
     sealed.aadContext, sealed.formatVersion, row.expires_at]);
   await recordLinkOperation(client, ports.ring, { linkId: row.id, requestId: row.request_id,
     operation: 'CLAIM', actorScope: claimScope, actorId: endpoint.id, key: input.key,
-    body: { linkId: row.id, candidateVersion }, outcome: 'CLAIMED', endpointId: endpoint.id });
+    body: claimIntentBody, outcome: 'CLAIMED', endpointId: endpoint.id });
   return { accepted: true };
 }
 
@@ -1083,6 +1229,59 @@ async function readSnapshot(client: PoolClient, challengeId: string): Promise<St
  * proof, the new request row, the effect (event, receipt, audit, outbox) and the
  * link's terminal transition. A deferred guard re-checks the whole chain on commit.
  */
+function sameKeySlotRef(left: PayloadKeySlotRef, right: PayloadKeySlotRef): boolean {
+  return left.environment === right.environment && left.requestId === right.requestId
+    && left.cellId === right.cellId && left.kind === right.kind && left.revision === right.revision;
+}
+
+/**
+ * Stage newly created payload key slots in memory until every DB check, E-permit recheck,
+ * deferred constraint, and live session recheck has succeeded. Prevents orphan external key
+ * slots when `confirmChannelLink` rolls back (e.g. `CHANNEL_NOT_READY`).
+ */
+function stageKeySlots(target: PayloadKeySlots): {
+  readonly slots: PayloadKeySlots;
+  flush(): Promise<void>;
+  wipe(): void;
+} {
+  const staged: { ref: PayloadKeySlotRef; wrap: PayloadKeyWrap }[] = [];
+  const wipe = () => {
+    for (const entry of staged) {
+      entry.wrap.wrappedDek.fill(0);
+    }
+    staged.length = 0;
+  };
+  return {
+    slots: {
+      environment: target.environment,
+      create(ref, wrap) {
+        staged.push({
+          ref: { ...ref },
+          wrap: { keyId: wrap.keyId, wrappedDek: Buffer.from(wrap.wrappedDek) },
+        });
+        return Promise.resolve();
+      },
+      async read(ref) {
+        const hit = staged.find((entry) => sameKeySlotRef(entry.ref, ref));
+        if (hit !== undefined) {
+          return { keyId: hit.wrap.keyId, wrappedDek: Buffer.from(hit.wrap.wrappedDek) };
+        }
+        return await target.read(ref);
+      },
+    },
+    async flush() {
+      try {
+        for (const entry of staged) {
+          await target.create(entry.ref, entry.wrap);
+        }
+      } finally {
+        wipe();
+      }
+    },
+    wipe,
+  };
+}
+
 export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkPorts,
   input: ConfirmInput): Promise<ChannelLinkConfirmResult> {
   if (!input.confirmed) { return deny('LINK_CONFIRMATION_REQUIRED'); }
@@ -1091,9 +1290,21 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   // UNLOCKED read: it decides which fences to take and is compared with the locked row
   // before anything is written.
   const probe = await linkById(client, input.linkId);
-  if (!probe || probe.session_id !== input.session.sessionId) { return deny('NOT_FOUND'); }
+  if (!probe) { return deny('NOT_FOUND'); }
+  if (probe.session_id !== input.session.sessionId) {
+    await reportSessionMismatch(ports, {
+      operation: 'CONFIRM', linkId: probe.id, actorSessionId: input.session.sessionId, reason: 'LINK_SESSION_MISMATCH',
+    });
+    return deny('NOT_FOUND');
+  }
   const edge = await submitEdge(client, { requestId: probe.request_id });
-  if (!edge || edge.session_id !== input.session.sessionId) { return deny('NOT_FOUND'); }
+  if (!edge) { return deny('NOT_FOUND'); }
+  if (edge.session_id !== input.session.sessionId) {
+    await reportSessionMismatch(ports, {
+      operation: 'CONFIRM', linkId: probe.id, actorSessionId: input.session.sessionId, reason: 'LINK_SESSION_MISMATCH',
+    });
+    return deny('NOT_FOUND');
+  }
 
   // §2.6: replay is looked up after the live F authorization of this same session
   // and before the fresh If-Match/TTL checks.
@@ -1123,15 +1334,21 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   // only place that can name LINK_ALREADY_USED / LINK_EXPIRED for a link whose
   // candidate snapshot has already been cleared.
   const early = effectiveState(probe, await dbClock(client));
-  if (early === 'CONFIRMED') { return deny('LINK_ALREADY_USED'); }
+  if (early === 'CONFIRMED' || early === 'REVOKED') { return deny('LINK_ALREADY_USED'); }
   if (early === 'EXPIRED') { return deny('LINK_EXPIRED'); }
-  if (early === 'REVOKED') { return deny('NOT_FOUND'); }
   // A link without a fixed candidate has nothing to resolve yet. A concurrent CLAIM may
   // turn it into a candidate; the form then confirms the version Read showed it.
   if (probe.candidate_version === null || probe.candidate_digest === null
     || probe.candidate_endpoint_id === null || probe.candidate_proof_id === null) {
     return deny('LINK_CLAIM_REQUIRED');
   }
+  if (probe.candidate_version !== input.candidateVersion
+    || !safeTextEqual(pairingChallenge(ports.ring, probe.id, input.candidateVersion,
+      probe.candidate_proof_id, probe.token_key_id), input.pairing)) {
+    return deny('LINK_CANDIDATE_CHANGED');
+  }
+  const previewConsent = await boundConsent(client, edge);
+  if (!previewConsent?.current || !previewConsent.granted) { return deny('CONSENT_REQUIRED'); }
   // The form's ETag must describe the row we are about to change, and it is refused
   // BEFORE any fence is taken. The read is unlocked on purpose: the request row is
   // locked only after the resolver's own locks (§2.4), so this is a PRE-check and it is
@@ -1139,6 +1356,9 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   const preview = await requestRow(client, probe.request_id, false);
   if (!preview) { return deny('NOT_FOUND'); }
   if (requestRepresentation('F', preview, true).etag !== input.ifMatch) { return deny('PRECONDITION_FAILED'); }
+  if (preview.status !== 'WAITING_TELEGRAM_LINK' && preview.status !== 'WAITING_CHANNEL_LINK') {
+    return deny('LINK_ALREADY_USED');
+  }
 
   // §5.1.2 / §3.6: the fences of the global order — connection, number, endpoint —
   // taken for the candidate the probe saw. The resolver below retakes them (an advisory
@@ -1167,34 +1387,41 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
     number: snapshot.number, payloadSha256: snapshot.payloadSha256, issuedAt: snapshot.issuedAt,
     admission: { receivedAt: snapshot.receivedAt, validUntil: snapshot.validUntil, fresh: snapshot.fresh },
     senderLink };
-  const decision = await decideContinuation(client, {
-    ring: ports.ring, keySlots: ports.keySlots, activityPolicy: ports.activityPolicy,
-    ...(ports.ownership === undefined ? {} : { ownership: ports.ownership }),
-  }, { claim: { context, proof: presented }, creatingRequest: false });
-  // §2.4 accepts EXISTING, CREATED, CONTINUED and ISOLATED with a live binding.
-  if (!decision.result.identityId || !decision.bindingId) { return deny('IDENTITY_CONFLICT'); }
+  const stagedSlots = stageKeySlots(ports.keySlots);
+  try {
+    const decision = await decideContinuation(client, {
+      ring: ports.ring, keySlots: stagedSlots.slots, activityPolicy: ports.activityPolicy,
+      ...(ports.ownership === undefined ? {} : { ownership: ports.ownership }),
+    }, { claim: { context, proof: presented }, creatingRequest: true });
+    // §2.4 accepts EXISTING, CREATED, CONTINUED and ISOLATED with a live binding.
+    if (!decision.result.identityId || !decision.bindingId) { return deny('IDENTITY_CONFLICT'); }
 
-  // §2.4: the consent that authorised the ORIGINAL submission must still be live.
-  //
-  // It is checked HERE, not first, because `lockLiveSubmitBasis` takes `FOR UPDATE` on
-  // the consent DOCUMENT, and the canonical order of §4 puts the document fence after
-  // connection → number → endpoint → period/binding. The C-submit path reaches the same
-  // document later, through `recordChannelConsent`, so taking it first here was the
-  // document → number vs number → document ABBA cycle. The check still runs before any
-  // effect and under its own lock, so a concurrent publication cannot turn acceptance of
-  // an older text into acceptance of the newer one (D74).
-  await lockLiveSubmitBasis(client, edge);
+    // §2.4: the consent that authorised the ORIGINAL submission must still be live.
+    //
+    // It is checked HERE, not first, because `lockLiveSubmitBasis` takes `FOR UPDATE` on
+    // the consent DOCUMENT, and the canonical order of §4 puts the document fence after
+    // connection → number → endpoint → period/binding. The C-submit path reaches the same
+    // document later, through `recordChannelConsent`, so taking it first here was the
+    // document → number vs number → document ABBA cycle. The check still runs before any
+    // effect and under its own lock, so a concurrent publication cannot turn acceptance of
+    // an older text into acceptance of the newer one (D74).
+    await lockLiveSubmitBasis(client, edge);
 
-  // Then the target request, and after it the challenge (§2.4).
-  const row = await requestRow(client, probe.request_id, true);
-  if (!row) { return deny('NOT_FOUND'); }
-  // The validator is judged again under the row lock: the preview above could have read
-  // a version that a concurrent command has since replaced.
-  if (requestRepresentation('F', row, true).etag !== input.ifMatch) { return deny('PRECONDITION_FAILED'); }
-  const link = await lockLink(client, input.linkId);
-  if (!link || link.session_id !== input.session.sessionId || link.request_id !== row.id) {
-    return deny('NOT_FOUND');
-  }
+    // Then the target request, and after it the challenge (§2.4).
+    const row = await requestRow(client, probe.request_id, true);
+    if (!row) { return deny('NOT_FOUND'); }
+    // The validator is judged again under the row lock: the preview above could have read
+    // a version that a concurrent command has since replaced.
+    if (requestRepresentation('F', row, true).etag !== input.ifMatch) { return deny('PRECONDITION_FAILED'); }
+    const link = await lockLink(client, input.linkId);
+    if (!link) { return deny('NOT_FOUND'); }
+    if (link.session_id !== input.session.sessionId) {
+      await reportSessionMismatch(ports, {
+        operation: 'CONFIRM', linkId: link.id, actorSessionId: input.session.sessionId, reason: 'LINK_SESSION_MISMATCH',
+      });
+      return deny('NOT_FOUND');
+    }
+    if (link.request_id !== row.id) { return deny('NOT_FOUND'); }
   // §2.4: "both rows are re-read and compared with the original snapshot". The probe
   // was an UNLOCKED read, so a concurrent CLAIM may have fixed a DIFFERENT candidate
   // between it and this lock. Proceeding would then run the resolver under number and
@@ -1207,9 +1434,8 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   // T0 of the state decision: read AFTER the challenge row is locked.
   const now = await dbClock(client);
   const state = effectiveState(link, now);
-  if (state === 'CONFIRMED') { return deny('LINK_ALREADY_USED'); }
+  if (state === 'CONFIRMED' || state === 'REVOKED') { return deny('LINK_ALREADY_USED'); }
   if (state === 'EXPIRED') { return deny('LINK_EXPIRED'); }
-  if (state === 'REVOKED') { return deny('NOT_FOUND'); }
   if (state === 'ISSUED') { return deny('LINK_CLAIM_REQUIRED'); }
   if (link.candidate_version !== input.candidateVersion) { return deny('LINK_CANDIDATE_CHANGED'); }
   // `sameCandidate` above already proved the endpoint and the digest of the locked row.
@@ -1217,10 +1443,14 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   // Narrowed once, so the closure below cannot be handed a `null` endpoint.
   const endpointId = link.candidate_endpoint_id;
   const proofId = link.candidate_proof_id;
-  if (pairingChallenge(ports.ring, link.id, input.candidateVersion, proofId) !== input.pairing) {
+  if (!safeTextEqual(pairingChallenge(ports.ring, link.id, input.candidateVersion, proofId, link.token_key_id),
+    input.pairing)) {
     return deny('LINK_CANDIDATE_CHANGED');
   }
   if (row.status !== 'WAITING_TELEGRAM_LINK' && row.status !== 'WAITING_CHANNEL_LINK') { return deny('LINK_ALREADY_USED'); }
+  const confirmWorkflow = await ports.workflow(client, row.intake_policy_revision_id);
+  if (decide({ workflowVersion: confirmWorkflow, command: 'CompleteChannelLink', actor: 'F+CLAIMANT',
+    status: row.status, type: row.type }).decision !== 'EXECUTABLE') { return deny('CHANNEL_NOT_READY'); }
 
   // The proof must still be the one the candidate was fixed on and still FRESH.
   const { rows: [proof] } = await client.query<{ id: string; state: string; endpoint_id: string;
@@ -1241,9 +1471,9 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   // only the hash would accept a substituted admission. `fresh` is NOT recomputed from
   // the current clock — the admission verdict belongs to the claim, and re-ageing it here
   // would reject a proof that was lawful when it was accepted.
-  if (proof.issued_at.toISOString() !== snapshot.issuedAt
-    || proof.received_at.toISOString() !== snapshot.receivedAt
-    || proof.valid_until.toISOString() !== snapshot.validUntil) {
+  if (proof.issued_at.getTime() !== Date.parse(snapshot.issuedAt)
+    || proof.received_at.getTime() !== Date.parse(snapshot.receivedAt)
+    || proof.valid_until.getTime() !== Date.parse(snapshot.validUntil)) {
     return deny('LINK_CANDIDATE_CHANGED');
   }
 
@@ -1270,7 +1500,9 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   // §2.2/§2.5, D74: the act must be recorded against the text the customer ACTUALLY
   // accepted. Pairing the stored evidenceRef with whatever revision is current now
   // would turn acceptance of an older text into acceptance of a newer one.
-  if (snapshot.consentDocumentVersionId !== documentVersionId) { return deny('CONSENT_REQUIRED'); }
+  if (snapshot.consentDocumentVersionId.toLowerCase() !== documentVersionId.toLowerCase()) {
+    return deny('CONSENT_REQUIRED');
+  }
   const consent = await recordChannelConsent(client, { id: randomUUID(),
     endpointId, documentVersionId,
     evidenceRef: snapshot.consentEvidenceRef });
@@ -1317,17 +1549,22 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   if (closed.rowCount !== 1) { return deny('LINK_CANDIDATE_CHANGED'); }
   // 7. The snapshot has done its job and is deleted in the same transaction.
   await client.query('SELECT foundation.channel_link_clear_candidate($1)', [link.id]);
-  await recordLinkOperation(client, ports.ring, { linkId: link.id, requestId: row.id, operation: 'CONFIRM',
-    actorScope, actorId: input.session.sessionId, key: input.key,
-    body: { linkId: link.id, candidateVersion: input.candidateVersion, ifMatch: input.ifMatch,
-      pairing: input.pairing }, outcome: 'CONFIRMED',
-    endpointId: link.candidate_endpoint_id });
-  // T0 is the LAST thing read: the F anchor, the session proof and the deadlines of
-  // the whole aggregate are judged at this instant, after every wait.
-  const clock = await input.session.recheck();
-  if (clock.getTime() < now.getTime()) { return deny('NOT_READY'); }
-  return { linkId: link.id, state: 'CONFIRMED', requestId: next.id, publicNumber: next.public_number,
-    status: receipt.status, version: receipt.version, replayed: false };
+    await recordLinkOperation(client, ports.ring, { linkId: link.id, requestId: row.id, operation: 'CONFIRM',
+      actorScope, actorId: input.session.sessionId, key: input.key,
+      body: { linkId: link.id, candidateVersion: input.candidateVersion, ifMatch: input.ifMatch,
+        pairing: input.pairing }, outcome: 'CONFIRMED',
+      endpointId: link.candidate_endpoint_id });
+    await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+    // T0 is the LAST thing read: the F anchor, the session proof and the deadlines of
+    // the whole aggregate are judged at this instant, after every wait.
+    const clock = await input.session.recheck();
+    if (clock.getTime() < now.getTime()) { return deny('NOT_READY'); }
+    await stagedSlots.flush();
+    return { linkId: link.id, state: 'CONFIRMED', requestId: next.id, publicNumber: next.public_number,
+      status: receipt.status, version: receipt.version, replayed: false };
+  } finally {
+    stagedSlots.wipe();
+  }
 }
 
 /**
@@ -1343,7 +1580,14 @@ async function candidateSnapshot(client: PoolClient, ports: ChannelLinkPorts,
   ref: { readonly linkId: string; readonly candidateVersion: number; readonly endpointId: string }):
   Promise<CandidateSnapshot> {
   const stored = await readSnapshot(client, ref.linkId);
-  if (!stored) { return deny('LINK_CLAIM_REQUIRED'); }
+  if (!stored) {
+    const latest = await linkById(client, ref.linkId);
+    if (!latest) { return deny('NOT_FOUND'); }
+    const state = effectiveState(latest, await dbClock(client));
+    if (state === 'EXPIRED') { return deny('LINK_EXPIRED'); }
+    if (state === 'CONFIRMED' || state === 'REVOKED') { return deny('LINK_ALREADY_USED'); }
+    return deny('LINK_CLAIM_REQUIRED');
+  }
   try {
     return openCandidateSnapshot(ports.ring, { linkId: ref.linkId,
       candidateVersion: ref.candidateVersion, endpointId: ref.endpointId,

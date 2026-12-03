@@ -655,8 +655,9 @@ export interface OwnershipBasisPort {
  *
  * The evidence must still be ALIVE, though, because a stale edge is not a basis:
  *
- *   * the binding named by the origin must be the ACTIVE binding of that very endpoint
- *     and identity, so a revoked or re-bound account contributes nothing;
+ *   * the binding named by the origin (or its lawful Б3.1 `binding_chain` successor)
+ *     must reach the ACTIVE binding of that very endpoint and identity, so a revoked or
+ *     re-bound account contributes nothing;
  *   * the proof must belong to that endpoint and carry the presented number's digest;
  *   * an А3 origin (one that names its creating event) must still hold its
  *     `CLIENT_CONFIRMED` attestation ON THE CURRENT contact revision and must not have
@@ -706,13 +707,25 @@ export function confirmedOriginOwnership(): OwnershipBasisPort {
       const identities = [...new Set(rows.map((row) => row.identity_id))];
       // No confirmed evidence: the ordinary decision of P07-02 applies.
       if (identities.length === 0) { return undefined; }
-      // Conflicting confirmed evidence is not a basis: refuse rather than pick a side.
-      if (identities.length > 1) { return { kind: 'AMBIGUOUS' }; }
-      const [identityId] = identities;
-      if (identityId === undefined) { return undefined; }
       const { rows: [own] } = await client.query<{ id: string; identity_id: string }>(
         `SELECT id,identity_id FROM foundation.endpoint_bindings
           WHERE endpoint_id=$1 AND state='ACTIVE'`, [input.endpointId]);
+      // Conflicting confirmed evidence is not a basis unless every prior identity
+      // lawfully supersedes into this endpoint's current ACTIVE binding via Б3.1.
+      if (identities.length > 1) {
+        if (!own) { return { kind: 'AMBIGUOUS' }; }
+        const { rows: chainRows } = await client.query<{ prior_identity_id: string }>(
+          `WITH RECURSIVE ${bindingSuccessorCtes('endpoint')}
+           SELECT DISTINCT chain.prior_identity_id FROM binding_chain chain
+            WHERE chain.binding_id=$1`, [own.id, input.endpointId]);
+        const reachable = new Set(chainRows.map((r) => r.prior_identity_id));
+        if (identities.every((id) => id === own.identity_id || reachable.has(id))) {
+          return { kind: 'SINGLE', identityId: own.identity_id };
+        }
+        return { kind: 'AMBIGUOUS' };
+      }
+      const [identityId] = identities;
+      if (identityId === undefined) { return undefined; }
       // No live binding: nothing contradicts the confirmed evidence.
       if (!own) { return { kind: 'SINGLE', identityId }; }
       if (own.identity_id === identityId) { return { kind: 'SINGLE', identityId }; }
@@ -874,7 +887,7 @@ export async function decideContinuation(client: PoolClient, ports: Continuation
    * is sent to Г3 or to evidentiary recovery; nothing is written. This is checked BEFORE
    * Б1, because Б1 would otherwise answer for the identity the basis contradicts.
    */
-  if (binding && verdict?.kind === 'FOREIGN' && verdict.identityId !== binding.identityId) {
+  if (binding && (verdict?.kind === 'AMBIGUOUS' || (verdict !== undefined && verdict.identityId !== binding.identityId))) {
     return deny('IDENTITY_CONFLICT');
   }
 

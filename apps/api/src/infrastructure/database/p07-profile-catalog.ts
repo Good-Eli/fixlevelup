@@ -69,8 +69,9 @@ export const P07_FUNCTIONS = Object.freeze([
   // P07-03b (035): the draft, code, invitation and attestation guards, the reciprocal
   // conversion-edge guard, the derived-only storage ban and the narrow purge procedure.
   'intake_preliminary_requests_guard', 'intake_preliminary_payloads_guard',
-  'intake_call_codes_guard', 'request_phone_link_challenges_guard',
-  'request_contact_attestations_guard', 'intake_preliminary_conversions_guard',
+  'intake_call_codes_guard', 'intake_call_throttle_buckets_guard',
+  'request_phone_link_challenges_guard', 'request_contact_attestations_guard',
+  'intake_preliminary_conversions_guard', 'intake_preliminary_consumption_guard',
   'request_files_preliminary_guard',
   'request_role_permissions_derived_only_guard', 'intake_preliminary_contexts_guard',
   'intake_preliminary_purge', 'intake_preliminary_maintain',
@@ -155,7 +156,7 @@ export const P07_MIGRATIONS = Object.freeze([
 export const P07_EXPECTED_MIGRATION_COUNT = 24 + P07_MIGRATIONS.length;
 
 /** SHA-256 of the reviewed migration name:checksum entries, sorted by name and joined by LF. */
-export const P07_HISTORY_MANIFEST_DIGEST = 'af200d27320f1f70221832857d53f59d9e0acaa383678dfe24583c7dfbccca56';
+export const P07_HISTORY_MANIFEST_DIGEST = 'd00b251939abafa928c733302a7c7a46d4f2ca25444d7c1244fecc81f0e1ed58';
 
 const P07_SQL = `WITH tables AS (
     SELECT * FROM pg_class WHERE relnamespace='foundation'::regnamespace AND relname=ANY($1::text[])
@@ -555,8 +556,8 @@ const P07_ENFORCEMENT_SQL = `WITH tables AS (
  * granted to the two roles). An empty pin is a refusal, not a pass.
  */
 const P07_PINS = Object.freeze({
-  metadata: '7fa135a1b0017bce194c60189c89cc3559cb2215e4319dd4e0e6c183f956f610',
-  enforcement: '97f66f085ef2324e2c6bbf8f84ee05e7ee8b8af05852ede2260b08075b5e9d94',
+  metadata: '015061996793e2241425588beeb4c8cf3c64a21e5bce526f00aa42fa35a340d5',
+  enforcement: '89940f0fef3a023a7261a83c1e09b751e60c5f43914902d96af4bc09710866cc',
 });
 
 export const P07_PHYSICAL_CONTRACT_DIGEST = createHash('sha256')
@@ -630,7 +631,7 @@ export async function p07HistoryHeadMatches(client: CatalogClient): Promise<bool
  * itself.
  *
  * Composing only `probeP07Catalog` is a real defect, not a shortcut: that probe
- * measures the nine P07 tables and the declared delta objects and nothing else, so
+ * measures the P07 tables and the declared delta objects and nothing else, so
  * a drift in a P05 object the P07 migrations never touched would stop blocking
  * readiness. The verifier (`verifyPhysicalProfile`) and the runtime readiness
  * probes both go through this function so they cannot answer differently.

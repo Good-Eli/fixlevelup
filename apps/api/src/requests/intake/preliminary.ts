@@ -36,7 +36,7 @@ import { canonicalJson } from '../../infrastructure/admission/proof.js';
 import { activeKey, keyById, ringKeys } from '../crypto/keyring.js';
 import type { KeyringConfig } from '../crypto/keyring.js';
 import {
-  codeDigestFor, codeMatches, isWellFormedCode, issuePreliminaryCode, openPreliminaryDraft,
+  codeDigestFor, codeMatches, isWellFormedCode, issuePreliminaryCode, normalizeCode, openPreliminaryDraft,
   PreliminaryEnvelopeError, sealPreliminaryDraft,
 } from '../crypto/preliminary-envelope.js';
 import type { PreliminaryDraft } from '../crypto/preliminary-envelope.js';
@@ -388,6 +388,41 @@ export function invitationBucketKey(ports: Pick<PreliminaryPorts, 'ring' | 'envi
  * that transaction rolls back. The composition calls it in its own transaction and
  * then passes `quotaBoundary: 'COMPOSITION'`.
  */
+export async function spendPreliminaryIssueQuota(client: PoolClient, ports: PreliminaryPorts, input: {
+  readonly sessionId: string; readonly cityId: string; readonly key: string;
+}): Promise<boolean> {
+  const formScopes = ringKeys(ports.ring, 'IDEMPOTENCY_HMAC').map((key) => 'F:' +
+    createHmac('sha256', key.material).update(`p07/preliminary/form-scope/v1:${ports.environment}:${input.sessionId}`).digest('hex'));
+  const [actorScope] = formScopes;
+  if (actorScope === undefined) { return deny('NOT_READY'); }
+  const previous = await findPreliminaryOperation(client, { operation: 'CREATE', actorScope: formScopes, key: input.key });
+  if (previous) { return true; }
+  if (!await spendBucket(client, { type: 'ISSUE_SOURCE', key: `${input.cityId}:${actorScope}`,
+    previousKeys: formScopes.map((scope) => `${input.cityId}:${scope}`),
+    limit: ports.limits.issueSource })) { return false; }
+  if (!await spendBucket(client, { type: 'ISSUE_GLOBAL', key: 'F',
+    limit: ports.limits.issueGlobal })) { return false; }
+  return true;
+}
+
+export async function isPhoneBindRecorded(client: PoolClient, ports: PreliminaryPorts, input: {
+  readonly invitationId: string; readonly token: string;
+  readonly channel: Pick<P07ChannelContext, 'connectionId' | 'subject'>; readonly key: string;
+}): Promise<boolean> {
+  const probe = await invitationById(client, input.invitationId);
+  if (!probe || !invitationTokenMatches(ports.ring, probe, input.token)) { return false; }
+  const { rows: [ep] } = await client.query<{ id: string }>(
+    'SELECT id FROM foundation.channel_endpoints WHERE connection_id=$1 AND subject=$2',
+    [input.channel.connectionId, input.channel.subject]);
+  if (!ep) { return false; }
+  const { rows } = await client.query(
+    `SELECT 1 FROM foundation.request_events
+      WHERE request_id=$1 AND command='BindPhoneRequestEndpoint' AND actor_type='C'
+        AND actor_channel_endpoint_id=$2 AND idempotency_key=$3`,
+    [probe.request_id, ep.id, input.key]);
+  return rows.length > 0;
+}
+
 export async function spendInvitationQuota(client: PoolClient, _ports: PreliminaryPorts, input: {
   readonly type: 'INVITE_ISSUE' | 'INVITE_REDEEM'; readonly key: string; readonly limit: number | null;
 }): Promise<boolean> {
@@ -405,6 +440,7 @@ export interface CreatePreliminaryInput {
   readonly sessionRecheck: () => Promise<Date>;
   readonly draft: PreliminaryDraft;
   readonly publicationIds?: readonly string[];
+  readonly quotaCharged?: boolean;
 }
 
 const DRAFT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -474,7 +510,7 @@ function decodePreliminaryDraft(input: PreliminaryDraft, consent: PreliminaryDra
   }
 }
 
-function preliminaryPublicationIds(input: unknown): readonly string[] {
+export function preliminaryPublicationIds(input: unknown): readonly string[] {
   if (input === undefined) { return []; }
   if (!Array.isArray(input) || input.length > 16) { return deny('INVALID_REQUEST'); }
   const ids = [...input as unknown[]].map((id) =>
@@ -533,11 +569,13 @@ export async function createPreliminary(client: PoolClient, ports: PreliminaryPo
       version: replay.version, replayed: true };
   }
 
-  if (!await spendBucket(client, { type: 'ISSUE_SOURCE', key: `${city.cityId}:${actorScope}`,
-    previousKeys: formScopes.map((scope) => `${city.cityId}:${scope}`),
-    limit: ports.limits.issueSource })) { return deny('QUOTA'); }
-  if (!await spendBucket(client, { type: 'ISSUE_GLOBAL', key: 'F',
-    limit: ports.limits.issueGlobal })) { return deny('QUOTA'); }
+  if (input.quotaCharged !== true) {
+    if (!await spendBucket(client, { type: 'ISSUE_SOURCE', key: `${city.cityId}:${actorScope}`,
+      previousKeys: formScopes.map((scope) => `${city.cityId}:${scope}`),
+      limit: ports.limits.issueSource })) { return deny('QUOTA'); }
+    if (!await spendBucket(client, { type: 'ISSUE_GLOBAL', key: 'F',
+      limit: ports.limits.issueGlobal })) { return deny('QUOTA'); }
+  }
 
   const source = await resolveDraftSource(client, ports, city);
   let fileDeadline: number | undefined;
@@ -811,6 +849,8 @@ export async function listPreliminary(client: PoolClient, ports: PreliminaryPort
       to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at,purge_after
     FROM foundation.intake_preliminary_requests p
     WHERE city_id=$1 AND state='OPEN' AND purge_after > clock_timestamp()
+      AND EXISTS (SELECT FROM foundation.intake_call_codes c
+        WHERE c.preliminary_id=p.id AND c.state='ISSUED' AND c.expires_at > clock_timestamp())
       AND EXISTS (SELECT FROM foundation.intake_preliminary_payloads y
         WHERE y.preliminary_id=p.id AND y.key_id=ANY($3::varchar[]))
       ${cursor === undefined ? '' : 'AND (created_at,id) > ($4::timestamptz,$5::uuid)'}
@@ -1076,6 +1116,16 @@ async function auditMatch(client: PoolClient, input: { readonly id: string; read
 /* Cancel (А1.2)                                                               */
 /* -------------------------------------------------------------------------- */
 
+export const PRELIMINARY_CANCEL_REASONS = [
+  'CLIENT_DECLINED', 'DUPLICATE', 'UNREACHABLE', 'OUT_OF_SCOPE', 'SPAM', 'OTHER',
+] as const;
+export type PreliminaryCancelReason = (typeof PRELIMINARY_CANCEL_REASONS)[number];
+const PRELIMINARY_CANCEL_REASON_SET: ReadonlySet<string> = new Set(PRELIMINARY_CANCEL_REASONS);
+
+export function isPreliminaryCancelReason(value: unknown): value is PreliminaryCancelReason {
+  return typeof value === 'string' && PRELIMINARY_CANCEL_REASON_SET.has(value);
+}
+
 /**
  * §3 — Cancel. Only an OPEN draft, only by a manager of its city, and the aggregate
  * receipt is written because the draft has no `request_id`.
@@ -1084,6 +1134,7 @@ export async function cancelPreliminary(client: PoolClient, ports: PreliminaryPo
   readonly preliminaryId: string; readonly staffId: string; readonly key: string;
   readonly reason: string; readonly ifMatch: number;
 }): Promise<{ preliminaryId: string; state: PreliminaryState; version: number; replayed: boolean }> {
+  if (!isPreliminaryCancelReason(input.reason)) { return deny('INVALID_REQUEST'); }
   const actorScope = `STAFF:${input.staffId}`;
   const preliminaryId = input.preliminaryId.toLowerCase();
   const intent: PreliminaryJournalInput = { preliminaryId, operation: 'CANCEL',
@@ -1154,7 +1205,7 @@ export async function redeemPreliminary(client: PoolClient, ports: PreliminaryPo
   // be refused as a reused key.
   const intent: PreliminaryJournalInput = { preliminaryId, operation: 'REDEEM',
     actorScope, actorId: input.staffId, key: input.key,
-    body: { cityId, code: input.code, source: input.source, contact: input.contact,
+    body: { cityId, code: normalizeCode(input.code), source: input.source, contact: input.contact,
       ifMatch: input.ifMatch, manager: input.commandIntent ?? null },
     outcome: 'CONSUMED' };
   await client.query('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))',
@@ -1189,7 +1240,8 @@ export async function redeemPreliminary(client: PoolClient, ports: PreliminaryPo
   if (!code || !codeMatches(ports.ring, code, input.code)) { return deny('NOT_FOUND'); }
 
   const context = await lockLiveDraftConsent(client, row.id);
-  if (!context || !await withinDraftWindow(client, row, code)) { return deny('NOT_FOUND'); }  if (row.version !== input.ifMatch) { return deny('PRECONDITION_FAILED'); }
+  if (!context || !await withinDraftWindow(client, row, code)) { return deny('NOT_FOUND'); }
+  if (row.version !== input.ifMatch) { return deny('PRECONDITION_FAILED'); }
   if (context.publication_ids.length > 0 && ports.transferDraftFiles === undefined) { return deny('NOT_READY'); }
   const draft = await readPreliminaryPayload(client, ports, row);
   if (!draft) { return deny('NOT_FOUND'); }
@@ -1414,6 +1466,9 @@ export async function issuePhoneLink(client: PoolClient, ports: PreliminaryPorts
   }
   requireStaffPhoneMatch(request, input.ifMatch);
   await requirePhoneWorkflow(client, ports, request);
+  const { rows: existingOrigin } = await client.query(
+    'SELECT 1 FROM foundation.request_channel_origins WHERE request_id=$1', [request.id]);
+  if (existingOrigin.length > 0) { return deny('LINK_ALREADY_USED'); }
   // §4 п.3: issuance has its own bucket, so a busy queue of phone requests cannot be
   // starved by, or starve, the code-issuance and matching budgets. The attempt is spent
   // in T_quota, so a rollback of this command cannot hand it back.
@@ -1526,7 +1581,8 @@ export async function bindPhoneEndpoint(client: PoolClient, ports: PreliminaryPo
   // §2.6 / §4 п.7: an endpoint-scoped replay answers the ORIGINAL receipt, after the
   // live authorization above and before any fresh If-Match/TTL check.
   const replay = await replayBinding(client, ports, { requestId: probe.request_id,
-    invitationId: probe.id, endpointId: endpoint.id, key: input.key, ifMatch: input.ifMatch });
+    invitationId: probe.id, endpointId: endpoint.id, key: input.key, ifMatch: input.ifMatch,
+    consentEvidenceRef: input.consentEvidenceRef, consentDocumentVersionId: presentedVersion });
   if (replay !== undefined) { return replay; }
 
   // A first presentation of this invitation spends its own bucket (§4 п.3), keyed by
@@ -1580,16 +1636,11 @@ export async function bindPhoneEndpoint(client: PoolClient, ports: PreliminaryPo
   if (admittedNumber === undefined || !admittedNumber.equals(number.digest)) {
     return deny('NOT_FOUND');
   }
-  // The request's own ETag must describe the row this command changes (§1). It is
-  // checked AFTER the availability context above — never before it — so a 412 cannot
-  // confirm that this invitation, revision or number ever matched.
-  if (requestRepresentation('C', request, true).etag !== input.ifMatch) {
-    return deny('PRECONDITION_FAILED');
+  const wf = await ports.workflow(client, request.intake_policy_revision_id);
+  if (decide({ workflowVersion: wf, command: 'BindPhoneRequestEndpoint', actor: 'C',
+    status: request.status, type: request.type }).decision !== 'EXECUTABLE') {
+    return deny('NOT_FOUND');
   }
-
-  // The proof is the one the RESOLVER recorded. Writing it here as well would leave
-  // `decideContinuation` reading a pre-existing row, marking this action unqualified
-  // and silently skipping the identity activity bump (MUST 7).
   const proofId = decision.proofId;
   // The stored row is what gets consumed, so the presented snapshot must still BE that
   // row — including the admission window, not only the digest, method and sender. A row
@@ -1597,6 +1648,15 @@ export async function bindPhoneEndpoint(client: PoolClient, ports: PreliminaryPo
   // defect: it answers the same neutral `NOT_FOUND` as a missing invitation.
   if (!await presentedProofMatches(client, proofId, { channel: input.channel, proof: input.proof,
     endpointId: endpoint.id, digest: number.digest })) { return deny('NOT_FOUND'); }
+  const { rows: existingOrigin } = await client.query(
+    'SELECT 1 FROM foundation.request_channel_origins WHERE request_id=$1', [request.id]);
+  if (existingOrigin.length > 0) { return deny('NOT_FOUND'); }
+  // The request's own ETag must describe the row this command changes (§1). It is
+  // checked AFTER the availability context above — never before it — so a 412 cannot
+  // confirm that this invitation, revision or number ever matched.
+  if (requestRepresentation('C', request, true).etag !== input.ifMatch) {
+    return deny('PRECONDITION_FAILED');
+  }
 
   // D74: the binding creates its own channel consent, with the LIVE document version and
   // under the legal fence, so the version compared here cannot move before it is written.
@@ -1621,7 +1681,9 @@ export async function bindPhoneEndpoint(client: PoolClient, ports: PreliminaryPo
   const receipt: EffectReceipt = await writeEffect(client, ports.ring, next,
     { actor: { kind: 'C', id: endpoint.id }, command: 'BindPhoneRequestEndpoint',
       key: input.key, target: null, match: input.ifMatch,
-      body: { invitationId: invitation.id } },
+      body: { invitationId: invitation.id,
+        consentEvidenceRef: input.consentEvidenceRef.toLowerCase(),
+        consentDocumentVersionId: presentedVersion } },
     eventId, randomUUID());
   // 4. The terminal transition of the invitation, bound to that very event. The
   //    deadline is judged a SECOND time at the FINAL T0 — after the legal fence and the
@@ -1651,13 +1713,6 @@ export async function bindPhoneEndpoint(client: PoolClient, ports: PreliminaryPo
       (id,request_id,contact_revision_id,state,source,event_id,invitation_id,proof_id)
     VALUES ($1,$2,$3,'CLIENT_CONFIRMED','CHANNEL',$4,$5,$6)`,
   [randomUUID(), request.id, invitation.contact_revision_id, eventId, invitation.id, proofId]);
-  // The journal scope is the ENDPOINT, like the effect: two accounts of one connection
-  // are different principals, so a connection-scoped key would let one replay another.
-  const actorScope = `C:${endpoint.id}`;
-  await recordPreliminaryOperation(client, ports.ring, { preliminaryId: null,
-    requestId: request.id, operation: 'CONFIRM_CALLBACK', actorScope, actorId: endpoint.id,
-    key: input.key, body: { invitationId: invitation.id, ifMatch: input.ifMatch },
-    outcome: 'CONSUMED' });
   return { requestId: receipt.requestId, version: receipt.version, status: receipt.status,
     eventId: receipt.eventId, publicNumber: receipt.publicNumber, replayed: false };
 }
@@ -1797,10 +1852,13 @@ interface BindingReplay {
 async function replayBinding(client: PoolClient, ports: PreliminaryPorts, input: {
   readonly requestId: string; readonly invitationId: string; readonly endpointId: string;
   readonly key: string; readonly ifMatch: string;
+  readonly consentEvidenceRef: string; readonly consentDocumentVersionId: string;
 }): Promise<BindingReplay | undefined> {
   const cmd: CommandIdentity = { actor: { kind: 'C', id: input.endpointId },
     command: 'BindPhoneRequestEndpoint', key: input.key, target: null, match: input.ifMatch,
-    body: { invitationId: input.invitationId } };
+    body: { invitationId: input.invitationId,
+      consentEvidenceRef: input.consentEvidenceRef.toLowerCase(),
+      consentDocumentVersionId: input.consentDocumentVersionId.toLowerCase() } };
   const previous = await findEvent(client, cmd);
   if (!previous) { return undefined; }
   // Another request's receipt is not this one's, and the chain below is read by the
@@ -1961,7 +2019,10 @@ export async function confirmPhoneCallback(client: PoolClient, ports: Preliminar
     outcome: 'REPLAYED' };
   const alias = await findPreliminaryOperation(client, replayIntent);
   if (alias) { requireSameIntent(ports.ring, alias, replayIntent); }
-  else { requireStaffPhoneMatch(request, input.ifMatch); }
+  else {
+    requireStaffPhoneMatch(request, input.ifMatch);
+    await requirePhoneWorkflow(client, ports, request);
+  }
   const { rows: [attestation] } = await client.query<{ event_id: string; call_ref: string }>(`
     SELECT event_id,call_ref FROM foundation.request_contact_attestations
     WHERE request_id=$1 AND contact_revision_id=$2 AND state='MANAGER_CONFIRMED_CALLBACK'`,
@@ -1975,7 +2036,6 @@ export async function confirmPhoneCallback(client: PoolClient, ports: Preliminar
       contactRevisionId: input.contactRevisionId, replayed: true };
   }
   if (alias) { return deny('NOT_READY'); }
-  await requirePhoneWorkflow(client, ports, request);
   const next = await updateRequestRow(client, request, request.status, request.type,
     { contact: request.current_contact_revision_id, address: request.current_address_revision_id,
       appliance: request.current_appliance_revision_id, preference: request.current_preference_revision_id,

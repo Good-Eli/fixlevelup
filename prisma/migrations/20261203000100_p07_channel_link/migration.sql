@@ -89,7 +89,11 @@ CREATE TABLE foundation.channel_link_challenges (
             AND consumed_event_id IS NOT NULL AND consumed_at IS NOT NULL)
         OR (state IN ('EXPIRED','REVOKED')
             AND candidate_mask IS NULL
-            AND consumed_event_id IS NULL AND consumed_at IS NULL)
+            AND consumed_event_id IS NULL AND consumed_at IS NULL
+            AND ((candidate_version IS NULL AND candidate_endpoint_id IS NULL
+                  AND candidate_proof_id IS NULL AND candidate_digest IS NULL AND claimed_at IS NULL)
+              OR (candidate_version IS NOT NULL AND candidate_endpoint_id IS NOT NULL
+                  AND candidate_proof_id IS NOT NULL AND candidate_digest IS NOT NULL AND claimed_at IS NOT NULL)))
     )
 );
 
@@ -131,14 +135,14 @@ BEGIN
             RAISE EXCEPTION 'Channel link claim attempts cannot decrease' USING ERRCODE='23514';
         END IF;
         IF OLD.state IN ('CONFIRMED','EXPIRED','REVOKED') THEN
-            -- Terminal rows never reopen and never gain a second consumption. Only the
-            -- temporary mask of a candidate that never completed may be cleared.
+            -- Terminal rows never reopen, never gain a second consumption, and freeze
+            -- all candidate, mask, consumption, and attempt columns once terminal.
             IF NEW.state <> OLD.state
                 OR ROW(NEW.candidate_version,NEW.candidate_endpoint_id,NEW.candidate_proof_id,
-                       NEW.candidate_digest,NEW.claimed_at,NEW.consumed_event_id,NEW.consumed_at)
+                       NEW.candidate_digest,NEW.candidate_mask,NEW.claimed_at,NEW.consumed_event_id,NEW.consumed_at)
                    IS DISTINCT FROM
                    ROW(OLD.candidate_version,OLD.candidate_endpoint_id,OLD.candidate_proof_id,
-                       OLD.candidate_digest,OLD.claimed_at,OLD.consumed_event_id,OLD.consumed_at) THEN
+                       OLD.candidate_digest,OLD.candidate_mask,OLD.claimed_at,OLD.consumed_event_id,OLD.consumed_at) THEN
                 RAISE EXCEPTION 'Channel link is terminal' USING ERRCODE='23514';
             END IF;
             -- A terminal link keeps the budget it already spent: the counter is the
@@ -155,6 +159,12 @@ BEGIN
         END IF;
         IF OLD.state = 'CANDIDATE' AND NEW.state NOT IN ('CANDIDATE','CONFIRMED','EXPIRED','REVOKED') THEN
             RAISE EXCEPTION 'Channel link transition is not allowed' USING ERRCODE='23514';
+        END IF;
+        IF OLD.state = 'ISSUED' AND NEW.state IN ('EXPIRED','REVOKED')
+            AND (NEW.candidate_version IS NOT NULL OR NEW.candidate_endpoint_id IS NOT NULL
+                 OR NEW.candidate_proof_id IS NOT NULL OR NEW.candidate_digest IS NOT NULL
+                 OR NEW.candidate_mask IS NOT NULL OR NEW.claimed_at IS NOT NULL) THEN
+            RAISE EXCEPTION 'Unclaimed terminal link cannot carry candidate fields' USING ERRCODE='23514';
         END IF;
         -- A fixed candidate is never replaced: another endpoint needs a new Issue, which
         -- revokes this link and issues a new one with a new linkId. The claim instant and
@@ -174,10 +184,10 @@ BEGIN
         -- revokes this link and issues a new one with a new linkId.
         IF OLD.candidate_proof_id IS NOT NULL
             AND ROW(NEW.candidate_version,NEW.candidate_endpoint_id,NEW.candidate_proof_id,
-                    NEW.candidate_digest)
+                    NEW.candidate_digest,NEW.claimed_at)
                 IS DISTINCT FROM
                 ROW(OLD.candidate_version,OLD.candidate_endpoint_id,OLD.candidate_proof_id,
-                    OLD.candidate_digest) THEN
+                    OLD.candidate_digest,OLD.claimed_at) THEN
             RAISE EXCEPTION 'Channel link candidate is fixed' USING ERRCODE='23514';
         END IF;
         RETURN NEW;
@@ -316,7 +326,7 @@ CREATE TABLE foundation.channel_link_candidate_payloads (
     nonce bytea NOT NULL CHECK (octet_length(nonce) = 12),
     ciphertext bytea NOT NULL CHECK (octet_length(ciphertext) > 0),
     auth_tag bytea NOT NULL CHECK (octet_length(auth_tag) = 16),
-    aad_context varchar(128) NOT NULL,
+    aad_context varchar(128) NOT NULL CHECK (length(aad_context) BETWEEN 1 AND 128),
     format_version integer NOT NULL CHECK (format_version > 0),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     expires_at timestamptz NOT NULL,
@@ -835,18 +845,19 @@ GRANT SELECT(id, link_id, request_id, operation, actor_scope, actor_id, idempote
     ON foundation.channel_link_operations TO fixlevelup_runtime;
 
 REVOKE ALL ON FUNCTION foundation.channel_link_challenges_guard(),
+    foundation.channel_link_challenges_choice_guard(),
     foundation.channel_link_candidate_payloads_guard(),
     foundation.channel_link_completions_guard(),
-    foundation.channel_link_candidate_pair_guard() FROM PUBLIC, fixlevelup_runtime;
+    foundation.channel_link_candidate_pair_guard(),
+    foundation.request_channel_origins_chain_guard() FROM PUBLIC, fixlevelup_runtime;
 -- The only callable procedures of the slice, and the only runtime EXECUTEs.
 REVOKE ALL ON FUNCTION foundation.channel_link_clear_candidate(uuid) FROM PUBLIC, fixlevelup_runtime;
 GRANT EXECUTE ON FUNCTION foundation.channel_link_clear_candidate(uuid) TO fixlevelup_runtime;
 REVOKE ALL ON FUNCTION foundation.channel_link_expire(integer) FROM PUBLIC, fixlevelup_runtime;
 GRANT EXECUTE ON FUNCTION foundation.channel_link_expire(integer) TO fixlevelup_runtime;
 
--- The runtime never gains a table-level privilege on the new tables; DELETE is granted
--- column-wise above only on the temporary snapshot, and even there no table-level
--- DELETE exists.
+-- The runtime never gains a table-level privilege on the new tables; the temporary
+-- snapshot is deleted only through `channel_link_clear_candidate` and `channel_link_expire`.
 DO $$
 DECLARE leaked text;
 BEGIN
@@ -855,7 +866,7 @@ BEGIN
      WHERE n.nspname = 'foundation'
        AND c.relname IN ('channel_link_challenges','channel_link_completions',
                          'channel_link_candidate_payloads','channel_link_operations')
-       AND (has_table_privilege('fixlevelup_runtime', c.oid, 'SELECT,INSERT,UPDATE,TRUNCATE,REFERENCES,TRIGGER'));
+       AND (has_table_privilege('fixlevelup_runtime', c.oid, 'SELECT,INSERT,UPDATE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'));
     IF leaked IS NOT NULL THEN
         RAISE EXCEPTION 'P07-03 tables carry a table-level runtime privilege: %', leaked USING ERRCODE='42501';
     END IF;

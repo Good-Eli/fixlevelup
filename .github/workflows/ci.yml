@@ -369,6 +369,7 @@ jobs:
           test -s node_modules/.cache/ci-artifacts/p06/results/server-summary.json
           grep -q '"status":"passed"' node_modules/.cache/ci-artifacts/p06/results/server-summary.json
       - name: Verify the P07 database, restore and F/S and CRM compatibility
+        id: p07-verify
         if: ${{ !cancelled() && steps.p06-lab-up.outcome == 'success' }}
         run: |
           set -euo pipefail
@@ -383,7 +384,7 @@ jobs:
             sh -ec '
               corepack pnpm exec vitest run p07- --maxWorkers 1 \
                 --reporter=default --reporter=json --outputFile.json=/tmp/p07-db.json
-              node infra/ci/p06-results.mjs /tmp/p07-db.json 385 --total 385 --skipped 0
+              node infra/ci/p06-results.mjs /tmp/p07-db.json 403 --total 403 --skipped 0
               corepack pnpm exec vitest run apps/api/tests/p05-intake-http.test.ts \
                 --maxWorkers 1 --reporter=default --reporter=json --outputFile.json=/tmp/p07-https.json
               node infra/ci/p06-results.mjs /tmp/p07-https.json 51 --total 53 --skipped 2 \
@@ -396,7 +397,7 @@ jobs:
         run: node infra/p05-lab/lab.mjs down
       - name: Build pinned Chromium proof image from clean exact-SHA source
         id: p06-browser-image
-        if: ${{ !cancelled() && steps.p06-server.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.p06-server.outcome == 'success' && steps.p07-verify.outcome == 'success' }}
         run: |
           set -euo pipefail
           # Previous integration steps deliberately create ignored local lab state.
@@ -452,6 +453,7 @@ jobs:
           test "${{ steps.p06-image.outcome }}" = success
           test "${{ steps.p06-lab-up.outcome }}" = success
           test "${{ steps.p06-server.outcome }}" = success
+          test "${{ steps.p07-verify.outcome }}" = success
           test "${{ steps.p06-browser-image.outcome }}" = success
           test "${{ steps.p06-browser.outcome }}" = success
 

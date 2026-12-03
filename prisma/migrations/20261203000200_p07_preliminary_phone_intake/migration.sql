@@ -52,6 +52,9 @@ CREATE TABLE foundation.intake_preliminary_requests (
     CHECK ((state = 'CONSUMED') = (consumed_at IS NOT NULL)),
     CHECK ((state = 'CANCELLED') = (cancelled_at IS NOT NULL)),
     CHECK ((state = 'CANCELLED') = (cancelled_reason IS NOT NULL)),
+    CHECK (cancelled_reason IS NULL OR cancelled_reason IN (
+        'CLIENT_DECLINED','DUPLICATE','UNREACHABLE','OUT_OF_SCOPE','SPAM','OTHER'
+    )),
     -- Same-city immutable intake context, exactly as `requests` enforces it.
     FOREIGN KEY (city_id, city_version_id) REFERENCES foundation.service_city_versions(city_id, id)
 );
@@ -110,7 +113,7 @@ CREATE TABLE foundation.intake_preliminary_payloads (
     nonce bytea NOT NULL CHECK (octet_length(nonce) = 12),
     ciphertext bytea NOT NULL CHECK (octet_length(ciphertext) > 0),
     auth_tag bytea NOT NULL CHECK (octet_length(auth_tag) = 16),
-    aad_context varchar(128) NOT NULL,
+    aad_context varchar(256) NOT NULL CHECK (length(aad_context) BETWEEN 1 AND 256),
     format_version integer NOT NULL CHECK (format_version > 0),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
@@ -169,6 +172,9 @@ CREATE TRIGGER intake_preliminary_contexts_guard BEFORE INSERT OR UPDATE
     EXECUTE FUNCTION foundation.intake_preliminary_contexts_guard();
 CREATE INDEX intake_preliminary_contexts_publications_idx
     ON foundation.intake_preliminary_contexts USING gin (publication_ids);
+CREATE TRIGGER intake_preliminary_contexts_history BEFORE TRUNCATE
+    ON foundation.intake_preliminary_contexts FOR EACH STATEMENT
+    EXECUTE FUNCTION foundation.catalog_reject_history_change();
 
 CREATE FUNCTION foundation.intake_preliminary_payloads_guard() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
@@ -182,6 +188,9 @@ END $$;
 CREATE TRIGGER intake_preliminary_payloads_guard BEFORE INSERT
     ON foundation.intake_preliminary_payloads FOR EACH ROW
     EXECUTE FUNCTION foundation.intake_preliminary_payloads_guard();
+CREATE TRIGGER intake_preliminary_payloads_history BEFORE UPDATE OR TRUNCATE
+    ON foundation.intake_preliminary_payloads FOR EACH STATEMENT
+    EXECUTE FUNCTION foundation.catalog_reject_history_change();
 
 -- ---------------------------------------------------------------------------
 -- 3. The code (§3, D11).
@@ -203,7 +212,8 @@ CREATE TABLE foundation.intake_call_codes (
     consumed_by_staff_id uuid REFERENCES foundation.staff(id),
     CHECK (expires_at > issued_at),
     CHECK ((state = 'CONSUMED') = (consumed_at IS NOT NULL)),
-    CHECK ((state = 'CONSUMED') = (consumed_by_request_id IS NOT NULL))
+    CHECK ((state = 'CONSUMED') = (consumed_by_request_id IS NOT NULL)),
+    CHECK ((state = 'CONSUMED') = (consumed_by_staff_id IS NOT NULL))
 );
 -- One live code per digest: the same HMAC cannot be two active codes at once,
 -- and a rotated key still collides with its own historical rows.
@@ -233,6 +243,10 @@ BEGIN
     IF NEW.state <> 'ISSUED' THEN
         RAISE EXCEPTION 'Call code must be issued first' USING ERRCODE='23514';
     END IF;
+    IF NOT EXISTS (SELECT FROM foundation.intake_preliminary_requests p
+        WHERE p.id = NEW.preliminary_id AND p.state = 'OPEN') THEN
+        RAISE EXCEPTION 'Call code requires an OPEN preliminary draft' USING ERRCODE='23514';
+    END IF;
     RETURN NEW;
 END $$;
 CREATE TRIGGER intake_call_codes_guard BEFORE INSERT OR UPDATE
@@ -261,6 +275,22 @@ CREATE TABLE foundation.intake_call_throttle_buckets (
     counter integer NOT NULL DEFAULT 0 CHECK (counter >= 0),
     PRIMARY KEY (bucket_type, bucket_key, window_start)
 );
+CREATE FUNCTION foundation.intake_call_throttle_buckets_guard() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+BEGIN
+    IF ROW(NEW.bucket_type,NEW.bucket_key,NEW.window_start,NEW.window_length)
+       IS DISTINCT FROM
+       ROW(OLD.bucket_type,OLD.bucket_key,OLD.window_start,OLD.window_length) THEN
+        RAISE EXCEPTION 'Throttle bucket identity is immutable' USING ERRCODE='23514';
+    END IF;
+    IF NEW.counter < OLD.counter THEN
+        RAISE EXCEPTION 'Throttle bucket counter cannot decrease' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER intake_call_throttle_buckets_guard BEFORE UPDATE
+    ON foundation.intake_call_throttle_buckets FOR EACH ROW
+    EXECUTE FUNCTION foundation.intake_call_throttle_buckets_guard();
 CREATE TRIGGER intake_call_throttle_buckets_history BEFORE DELETE OR TRUNCATE
     ON foundation.intake_call_throttle_buckets FOR EACH STATEMENT
     EXECUTE FUNCTION foundation.catalog_reject_history_change();
@@ -480,6 +510,11 @@ BEGIN
                 RAISE EXCEPTION 'Consumed phone invitation requires its binding event'
                     USING ERRCODE='23514';
             END IF;
+            IF NOT EXISTS (SELECT FROM foundation.requests q
+                WHERE q.id = NEW.request_id AND q.current_contact_revision_id = NEW.contact_revision_id) THEN
+                RAISE EXCEPTION 'Consumed phone invitation must match the current contact revision'
+                    USING ERRCODE='23514';
+            END IF;
             -- The CLIENT_CONFIRMED attestation of this revision is deliberately NOT
             -- required HERE. The writer consumes the invitation first and inserts the
             -- attestation after it, while the attestation's own BEFORE INSERT guard
@@ -525,6 +560,7 @@ CREATE TABLE foundation.request_contact_attestations (
     invitation_id uuid REFERENCES foundation.request_phone_link_challenges(id),
     proof_id uuid REFERENCES foundation.channel_proofs(id),
     occurred_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (event_id),
     UNIQUE (request_id, contact_revision_id, state),
     UNIQUE (id, request_id),
     FOREIGN KEY (request_id, contact_revision_id)
@@ -552,11 +588,13 @@ CREATE FUNCTION foundation.request_contact_attestations_guard() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE target record;
 BEGIN
-    SELECT q.current_contact_revision_id AS revision INTO target FROM foundation.requests q WHERE q.id = NEW.request_id;
+    SELECT q.current_contact_revision_id AS revision, q.row_version AS version
+      INTO target FROM foundation.requests q WHERE q.id = NEW.request_id;
     IF NEW.state = 'MANAGER_ENTERED_UNVERIFIED' THEN
         -- Both 03 STAFF phone creation paths record the initial contact attestation.
         IF NOT EXISTS (SELECT FROM foundation.request_events e
             WHERE e.id = NEW.event_id AND e.request_id = NEW.request_id
+              AND e.resulting_version = target.version
               AND e.command = 'CreateRepair' AND e.actor_type = 'STAFF'
               AND e.actor_staff_id = NEW.staff_id
               AND e.details->>'p07_03' IN ('PHONE_INTAKE','PRELIMINARY_CONVERSION')) THEN
@@ -570,6 +608,7 @@ BEGIN
     IF NEW.state = 'MANAGER_CONFIRMED_CALLBACK' THEN
         IF NOT EXISTS (SELECT FROM foundation.request_events e
             WHERE e.id = NEW.event_id AND e.request_id = NEW.request_id
+              AND e.resulting_version = target.version
               AND e.command = 'ConfirmPhoneCallback' AND e.actor_type = 'STAFF'
               AND e.actor_staff_id = NEW.staff_id) THEN
             RAISE EXCEPTION 'Callback attestation requires its own staff command' USING ERRCODE='23514';
@@ -581,6 +620,9 @@ BEGIN
     END IF;
     -- CLIENT_CONFIRMED: the invitation must be a CONSUMED invitation of THIS
     -- request on THIS revision, spent by THIS event and THIS proof.
+    IF target.revision IS DISTINCT FROM NEW.contact_revision_id THEN
+        RAISE EXCEPTION 'Client confirmation must name the current contact revision' USING ERRCODE='23514';
+    END IF;
     IF NOT EXISTS (SELECT FROM foundation.request_phone_link_challenges c
         WHERE c.id = NEW.invitation_id AND c.request_id = NEW.request_id
           AND c.contact_revision_id = NEW.contact_revision_id
@@ -590,6 +632,7 @@ BEGIN
     END IF;
     IF NOT EXISTS (SELECT FROM foundation.request_events e
         WHERE e.id = NEW.event_id AND e.request_id = NEW.request_id
+          AND e.resulting_version = target.version
           AND e.command = 'BindPhoneRequestEndpoint' AND e.actor_type = 'C') THEN
         RAISE EXCEPTION 'Client confirmation requires the binding command' USING ERRCODE='23514';
     END IF;
@@ -988,6 +1031,7 @@ BEGIN
                       AND proof.connection_id = o.connection_id
                       AND ep.connection_id = conn.id
                       AND o.provider = conn.provider
+                      AND o.created_event_id IS NULL
                       AND (
                           EXISTS (SELECT FROM foundation.phone_identity_numbers n
                                   WHERE n.identity_id = o.identity_id
@@ -1098,6 +1142,7 @@ BEGIN
                      -- link was issued for; a provider switch is not a confirmation.
                      AND o.connection_id=ch.connection_id
                      AND o.provider=ch.provider
+                     AND o.created_event_id IS NULL
                 JOIN foundation.channel_proofs proof
                   ON proof.id=o.proof_id AND proof.endpoint_id=o.endpoint_id
                      AND proof.connection_id=o.connection_id
@@ -1162,6 +1207,9 @@ BEGIN
                   AND r.resulting_status=NEW.details->>'status'
                   AND r.resulting_status NOT IN ('CLOSED','CANCELLED'))
             OR NOT EXISTS (SELECT FROM foundation.request_phone_link_challenges c
+                JOIN foundation.request_contact_revisions crev
+                  ON crev.id=state.current_contact_revision_id
+                     AND crev.request_id=NEW.request_id AND crev.mode='PHONE'
                 JOIN foundation.request_contact_attestations a
                   ON a.request_id=c.request_id AND a.invitation_id=c.id AND a.event_id=NEW.id
                 JOIN foundation.request_channel_origins o
@@ -1280,14 +1328,16 @@ BEGIN
         IF foundation.intake_preliminary_purge(target.id) THEN changed := changed + 1; END IF;
     END LOOP;
     FOR target IN
-        SELECT p.id,c.id AS code_id FROM foundation.intake_call_codes c
-        JOIN foundation.intake_preliminary_requests p ON p.id=c.preliminary_id
+        SELECT p.id,c.id AS code_id FROM foundation.intake_preliminary_requests p
+        JOIN foundation.intake_call_codes c ON c.preliminary_id=p.id
         WHERE c.state='ISSUED' AND c.expires_at <= clock_timestamp()
-        ORDER BY c.expires_at,p.id LIMIT p_limit FOR UPDATE OF p SKIP LOCKED
+        ORDER BY c.expires_at,p.id LIMIT p_limit FOR UPDATE OF p, c SKIP LOCKED
     LOOP
         UPDATE foundation.intake_call_codes SET state='EXPIRED'
             WHERE id=target.code_id AND state='ISSUED' AND expires_at <= clock_timestamp();
         IF NOT FOUND THEN CONTINUE; END IF;
+        UPDATE foundation.intake_preliminary_requests SET state='EXPIRED'
+            WHERE id=target.id AND state='OPEN';
         INSERT INTO foundation.intake_call_operations
             (id,preliminary_id,operation,actor_scope,actor_id,idempotency_key,key_id,fingerprint,outcome,reason)
         VALUES (gen_random_uuid(),target.id,'EXPIRE','SYSTEM:worker','expiry',target.code_id,
@@ -1397,9 +1447,10 @@ GRANT SELECT(created_event_id), INSERT(created_event_id)
 -- The two erasing procedures: the payload purge of a due draft and nothing else.
 REVOKE ALL ON FUNCTION foundation.intake_preliminary_requests_guard(),
     foundation.intake_preliminary_payloads_guard(), foundation.intake_preliminary_contexts_guard(),
-    foundation.intake_call_codes_guard(),
+    foundation.intake_call_codes_guard(), foundation.intake_call_throttle_buckets_guard(),
     foundation.request_phone_link_challenges_guard(), foundation.request_contact_attestations_guard(),
-    foundation.intake_preliminary_conversions_guard(), foundation.request_files_preliminary_guard(),
+    foundation.intake_preliminary_conversions_guard(), foundation.intake_preliminary_consumption_guard(),
+    foundation.request_files_preliminary_guard(), foundation.request_channel_origins_chain_guard(),
     foundation.request_role_permissions_derived_only_guard()
     FROM PUBLIC, fixlevelup_runtime;
 REVOKE ALL ON FUNCTION foundation.intake_preliminary_purge(uuid),
@@ -1419,7 +1470,7 @@ BEGIN
                          'intake_preliminary_conversions','request_phone_link_challenges',
                          'request_contact_attestations','intake_call_operations','intake_preliminary_file_cleanup')
        AND has_table_privilege('fixlevelup_runtime', c.oid,
-             'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER');
+             'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN');
     IF leaked IS NOT NULL THEN
         RAISE EXCEPTION 'P07-03b tables carry a table-level runtime privilege: %', leaked
             USING ERRCODE='42501';

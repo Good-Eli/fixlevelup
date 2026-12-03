@@ -122,4 +122,55 @@ p07DatabaseIntegration('P07 upgrade from the exact populated S3 snapshot', () =>
       }))).toBe('23514');
     } finally { await fixture.close(); }
   }, 120_000);
+
+  it('upgrades a populated 033 P07-02 database cleanly through 034 and 035', async () => {
+    const fixture = await startP07Database({ stopBefore: '20261203000100_p07_channel_link' });
+    try {
+      const requestId = await createRequestWithEvent(fixture);
+      const session = await createWebSession(fixture);
+      const given = await fixture.asRuntime((client) => recordConsentGiven(client, {
+        session, purpose: 'REQUEST_PROCESSING', documentVersionId: fixture.consentDocumentVersionId,
+        accepted: true, evidenceRef: randomUUID(),
+      }));
+      const connectionId = randomUUID();
+      const endpointId = randomUUID();
+      const identityId = randomUUID();
+      const bindingId = randomUUID();
+      const proofId = randomUUID();
+      const digest = randomBytes(32);
+      await fixture.basis(async (client) => {
+        await client.query(`INSERT INTO foundation.channel_connections (id,provider,external_connection_id,environment,state)
+          VALUES ($1,'TG',$2,'SYNTHETIC','ACTIVE')`, [connectionId, `ext-${connectionId.slice(0, 8)}`]);
+        await client.query(`INSERT INTO foundation.channel_endpoints (id,connection_id,subject,state)
+          VALUES ($1,$2,'upgrade-033-sub','ACTIVE')`, [endpointId, connectionId]);
+        await client.query('INSERT INTO foundation.phone_identities (id) VALUES ($1)', [identityId]);
+        await client.query(`INSERT INTO foundation.phone_identity_numbers
+          (id,identity_id,number_digest,digest_key_id,number_key_id,number_nonce,number_cipher,number_tag,aad_context)
+          VALUES ($1,$2,$3,'num-2026-01','synthetic-kek',$4,$5,$6,'synthetic')`,
+        [randomUUID(), identityId, digest, randomBytes(12), randomBytes(24), randomBytes(16)]);
+        await client.query(`INSERT INTO foundation.endpoint_bindings
+          (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
+          VALUES ($1,$2,$3,1,'ACTIVE','ALLOWED','PLATFORM_UNRESTRICTED',NULL)`,
+        [bindingId, endpointId, identityId]);
+        await client.query(`INSERT INTO foundation.channel_proofs
+          (id,connection_id,endpoint_id,method,sender_link_kind,number_digest,payload_sha256,
+            issued_at,received_at,valid_until,state)
+          VALUES ($1,$2,$3,'SYNTHETIC_TEST','SYNTHETIC',$4,$5,
+            clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '1 hour','FRESH')`,
+        [proofId, connectionId, endpointId, digest, 'a'.repeat(64)]);
+      });
+      const applied = await fixture.continueChain();
+      expect(applied).toEqual(['20261203000100_p07_channel_link', '20261203000200_p07_preliminary_phone_intake']);
+      expect((await verifyOperatorMigrationHistory(fixture.migrator, p07FixtureMigrations)).ok).toBe(true);
+      const { rows: [kept] } = await fixture.migrator.query<{
+        req: number; consent: number; binding: number; perm: number;
+      }>(`SELECT
+        (SELECT count(*)::int FROM foundation.requests WHERE id=$1) AS req,
+        (SELECT count(*)::int FROM foundation.consent_records WHERE id=$2) AS consent,
+        (SELECT count(*)::int FROM foundation.endpoint_bindings WHERE id=$3 AND state='ACTIVE') AS binding,
+        (SELECT count(*)::int FROM foundation.permissions WHERE code='requests.preliminary.read' AND active) AS perm`,
+      [requestId, given.evidenceId, bindingId]);
+      expect(kept).toEqual({ req: 1, consent: 1, binding: 1, perm: 1 });
+    } finally { await fixture.close(); }
+  }, 120_000);
 });

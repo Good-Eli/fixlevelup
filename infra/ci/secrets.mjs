@@ -7,12 +7,12 @@ import { pathToFileURL } from 'node:url';
 
 // Gitleaks' default rules are pinned by the checksummed 8.30.1 binary. Never use
 // a repository baseline, custom allowlist or ambient GITLEAKS_* override.
-// Two owner-approved false positives and two historical test-fixture false positives
-// are declared in .gitleaksignore. Both link-ID exceptions are history-only and bind
-// one immutable commit/path/line/rule to the SHA-256 of that exact blob. They cannot
-// suppress a current-tree finding or a changed, relocated, copied, or differently
-// committed value. The first exception applies to the tracked tree and history;
-// every other exception is history-only.
+// Four owner-approved false positives are declared in .gitleaksignore (including the
+// two synthetic link-ID test-fixture exceptions approved by the owner on 03.12.2026).
+// Both link-ID exceptions are history-only and bind one immutable commit/path/line/rule
+// to the SHA-256 of that exact blob. They cannot suppress a current-tree finding or a
+// changed, relocated, copied, or differently committed value. The first exception applies
+// to the tracked tree and history; every other exception is history-only.
 export const APPROVED_EXCEPTION = Object.freeze({
   fingerprint: '5ff927854947a07605677ffe74a0fc5bac607640:info/Полный diff P02-06.patch:generic-api-key:203',
   commit: '5ff927854947a07605677ffe74a0fc5bac607640',

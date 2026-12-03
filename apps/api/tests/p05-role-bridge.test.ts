@@ -356,12 +356,30 @@ describe('P05 scoped command and clean read (P07-03b)', () => {
     expect(statements.some(({ sql }) => sql === 'SET LOCAL synchronous_commit=on')).toBe(false);
   });
 
-  it('keeps the read path authorized: a missing code is still a 403', async () => {
-    const { auth } = authorizationFixture({ grants: [p05('requests.read', 'GLOBAL')] });
+  it('keeps the read path authorized: a missing code is still a 403 and blocks mutating/config reads', async () => {
+    const { auth } = authorizationFixture({ grants: [p05('requests.read', 'GLOBAL'), p05('requests.review', 'GLOBAL')] });
     await expect(auth.withP05Read(crm, ['requests.preliminary.read'], async ({ authorizeCity }) => {
       await authorizeCity(cityA);
       return 'never';
     })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    for (const forbiddenRead of [
+      'SELECT foundation.cleanup_web_sessions()',
+      'SELECT foundation.U&"intake_preliminary_purg\\0065"($1)',
+      "SELECT set_config('synchronous_commit', 'off', true)",
+      "SELECT E'\\''; DELETE FROM foundation.requests; SELECT E'\\''",
+      "SELECT 1 AS \"'\"; DELETE FROM foundation.requests; SELECT 1 AS \"'\"",
+      "SELECT $é$'$é$; DELETE FROM foundation.requests; SELECT $é$'$é$",
+      "SELECT query_to_xml('SELECT 1', false, true, '')",
+      'SELECT lo_create(0)',
+      "SELECT pg_catalog.setval('some_seq', 1)",
+      'SELECT file_ledger.append($1)',
+    ]) {
+      await expect(auth.withP05Read(crm, ['requests.read'], async ({ client, authorizeCity }) => {
+        await authorizeCity(cityA);
+        await client.query(forbiddenRead);
+        return 'never';
+      })).rejects.toMatchObject({ status: 500 });
+    }
   });
 
   it('refuses a receipt target on the scoped path, which writes no receipt', async () => {
@@ -441,6 +459,40 @@ describe('P05 scoped command and clean read (P07-03b)', () => {
       .toBe(false);
     expect(isP05ScopedWriteStatement("DELETE FROM foundation.intake_preliminary_match_attempts WHERE id=$1"))
       .toBe(true);
+    // Hardened SQL guard: reject CTE smuggling, SQL comments, quoted/commented mutating procs, and SELECT INTO.
+    expect(isP05ScopedWriteStatement(
+      `WITH a AS (INSERT INTO foundation.intake_preliminary_match_attempts (id) VALUES ($1)) UPDATE /*c*/ "foundation"."requests" SET status='CLOSED'`,
+    )).toBe(false);
+    expect(isP05ScopedWriteStatement(
+      `WITH a AS (INSERT INTO foundation.intake_preliminary_match_attempts (id) VALUES ($1)) DELETE --\n FROM "foundation"."requests"`,
+    )).toBe(false);
+    expect(isP05ScopedWriteStatement('SELECT foundation."intake_preliminary_purge"($1)')).toBe(false);
+    expect(isP05ScopedWriteStatement('SELECT foundation.intake_preliminary_maintain/*c*/()')).toBe(false);
+    expect(isP05ScopedWriteStatement('SELECT id INTO TEMP TABLE t FROM foundation.requests')).toBe(false);
+    expect(isP05ScopedWriteStatement(
+      'INSERT INTO foundation.intake_call_throttle_buckets (bucket_type,bucket_key) VALUES ($1,$2) ON CONFLICT DO UPDATE SET counter=counter+1',
+    )).toBe(true);
+    // Round-3 SQL guard hardening: no-space quoted DML, literal spoofing, ONLY, cleanup procs, Unicode escapes, set_config.
+    expect(isP05ScopedWriteStatement(
+      `DELETE FROM"requests" WHERE 'update foundation.intake_call_throttle_buckets' <> ''`,
+    )).toBe(false);
+    expect(isP05ScopedWriteStatement(
+      `UPDATE"requests" SET status='CLOSED' WHERE $$update foundation.intake_call_throttle_buckets$$ <> ''`,
+    )).toBe(false);
+    expect(isP05ScopedWriteStatement('UPDATE ONLY "foundation"."requests" SET status=\'CLOSED\'')).toBe(false);
+    expect(isP05ScopedWriteStatement('SELECT foundation.cleanup_web_sessions()')).toBe(false);
+    expect(isP05ScopedWriteStatement('SELECT foundation.U&"intake_preliminary_purg\\0065"($1)')).toBe(false);
+    expect(isP05ScopedWriteStatement("SELECT set_config('synchronous_commit', 'off', true)")).toBe(false);
+    // Round-4 single-pass lexical scanner: E'...' escape strings, "'" identifiers, non-ASCII $tag$, built-ins & foreign schemas.
+    expect(isP05ScopedWriteStatement("SELECT E'\\''; DELETE FROM foundation.requests; SELECT E'\\''")).toBe(false);
+    expect(isP05ScopedWriteStatement("SELECT E'\\'', foundation.intake_preliminary_purge($1), E'\\''")).toBe(false);
+    expect(isP05ScopedWriteStatement('SELECT 1 AS "\'"; DELETE FROM foundation.requests; SELECT 1 AS "\'"')).toBe(false);
+    expect(isP05ScopedWriteStatement("SELECT $é$'$é$; DELETE FROM foundation.requests; SELECT $é$'$é$")).toBe(false);
+    expect(isP05ScopedWriteStatement("SELECT query_to_xml('SELECT 1', false, true, '')")).toBe(false);
+    expect(isP05ScopedWriteStatement('SELECT lo_create(0)')).toBe(false);
+    expect(isP05ScopedWriteStatement("SELECT pg_catalog.setval('some_seq', 1)")).toBe(false);
+    expect(isP05ScopedWriteStatement('SELECT file_ledger.append($1)')).toBe(false);
+    expect(isP05ScopedWriteStatement('INSERT INTO"foundation"."intake_call_throttle_buckets"(id) VALUES ($1)')).toBe(true);
   });
 });
 
@@ -562,6 +614,11 @@ describe('role writer bridge for P05', () => {
         [{ code: 'requests.preliminary.read', scope: 'CITY' }]);
     } catch (error) { retained = error; }
     expect(retained).toBeInstanceOf(DerivedOnlyGrantError);
+    // Revoking a derived-only capability via checkReplacement also throws DerivedOnlyGrantError.
+    let revokedDerived: unknown;
+    try { checkReplacement(actor(), custom, catalog, [], [], ['requests.preliminary.read']); }
+    catch (error) { revokedDerived = error; }
+    expect(revokedDerived).toBeInstanceOf(DerivedOnlyGrantError);
     // The seven ordinary codes keep the generic refusal, so nothing else changed.
     expect(() => { checkReplacement(actor(), custom, catalog, [], [{ code: 'requests.review', scope: 'CITY' }]); })
       .toThrow(ForbiddenException);

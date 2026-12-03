@@ -152,6 +152,7 @@ function linkPorts(fixture: Pick<P07Fixture, 'policyId' | 'consentDocumentId'>,
         'SELECT current_version_id FROM foundation.legal_documents WHERE id=$1', [fixture.consentDocumentId]);
       return row?.current_version_id ?? '';
     },
+    syntheticChannel: (channel) => channel.environment === 'SYNTHETIC',
   };
 }
 

@@ -80,6 +80,7 @@ function ports(fixture: P07Fixture, overrides: Partial<ChannelLinkPorts> = {}): 
         'SELECT current_version_id FROM foundation.legal_documents WHERE id=$1', [fixture.consentDocumentId]);
       return row?.current_version_id ?? '';
     },
+    syntheticChannel: (channel) => channel.environment === 'SYNTHETIC',
     ...overrides,
   };
 }
@@ -453,6 +454,16 @@ p07DatabaseIntegration('P07-03a web channel link', () => {
     await new Promise((resolve) => { setTimeout(resolve, 25); });
     expect(await claimRefusal(shortLived.linkId, shortLived.token, number())).toBe('NOT_FOUND');
     expect((await read(seed, shortLived.linkId)).state).toBe('EXPIRED');
+    // A second Issue revokes an open link; CLAIM answers NOT_FOUND and CONFIRM answers LINK_ALREADY_USED.
+    const toRevoke = await issue(seed);
+    await issue(seed);
+    expect(await claimRefusal(toRevoke.linkId, toRevoke.token, number())).toBe('NOT_FOUND');
+    expect((await read(seed, toRevoke.linkId)).state).toBe('REVOKED');
+    const ifMatch = await fixture.asRuntime((client) => etagOf(client, seed.requestId));
+    expect(await refusalRolledBack((client) => confirmChannelLink(client, ports(fixture), {
+      linkId: toRevoke.linkId, session: session(seed), candidateVersion: 1,
+      pairing: 'stale', confirmed: true, key: randomUUID(), ifMatch,
+    }))).toBe('LINK_ALREADY_USED');
   });
 
   it('requires an explicit acceptance of the terms before a claim', async () => {
@@ -1053,6 +1064,8 @@ p07DatabaseIntegration('P07-03a web channel link', () => {
     // A replay is an answer given under LIVE access, never a way to re-read a link whose
     // legal basis is gone.
     expect(await issueRefusal(seed, {}, { key })).toBe('CONSENT_REQUIRED');
+    // Fresh key with withdrawn consent + stale If-Match must also fail on CONSENT_REQUIRED, not PRECONDITION_FAILED.
+    expect(await issueRefusal(seed, {}, { key: randomUUID(), ifMatch: 'W/"stale"' })).toBe('CONSENT_REQUIRED');
   });
 
   /* ------------------------------------------------------------------------ */
@@ -1237,6 +1250,290 @@ p07DatabaseIntegration('P07-03a web channel link', () => {
     const { rows: origins } = await fixture.migrator.query(
       'SELECT 1 FROM foundation.request_channel_origins WHERE request_id=$1', [seed.requestId]);
     expect(origins).toHaveLength(0);
+  });
+
+  it('rejects stale or malformed consentDocumentVersionId at CLAIM without fixing a candidate', async () => {
+    const seed = await seedWaitingRequest(fixture);
+    const link = await issue(seed);
+    const raw = number();
+    const attempt1 = await fixture.asRuntime((client) => spendClaimAttempt(client, ports(fixture),
+      { linkId: link.linkId, token: link.token }));
+    const subject = `tg-${randomBytes(6).toString('hex')}`;
+    const staleCode = await refusalRolledBack((client) => claimChannelLink(client, ports(fixture), {
+      linkId: link.linkId, token: link.token, channel: context(tg.id, subject),
+      proof: proofFor({ connectionId: tg.id, subject, number: raw }),
+      key: randomUUID(), acceptedTerms: true, consentEvidenceRef: randomUUID(),
+      consentDocumentVersionId: randomUUID(), attempt: attempt1,
+    }));
+    expect(staleCode).toBe('CONSENT_REQUIRED');
+    expect((await read(seed, link.linkId)).state).toBe('PENDING');
+  });
+
+  it('updates identity_activity on CompleteChannelLink for an EXISTING identity', async () => {
+    const seed = await seedWaitingRequest(fixture);
+    const raw = number();
+    const { link, view } = await claimed(seed, raw);
+    const { rows: [ep] } = await fixture.migrator.query<{ candidate_endpoint_id: string }>(
+      'SELECT candidate_endpoint_id FROM foundation.channel_link_challenges WHERE id=$1', [link.linkId]);
+    if (!ep) { throw new Error('Missing candidate endpoint'); }
+    const digest = numberDigest(KEYS, 'SYNTHETIC', raw).digest;
+    const existing = await createIdentity(fixture.migrator, { digest });
+    await bindEndpoint(fixture.migrator, { endpointId: ep.candidate_endpoint_id,
+      identityId: existing.identityId, provider: 'TG' });
+    await fixture.basis(async (client) => {
+      await client.query(`INSERT INTO foundation.identity_activity (identity_id,last_qualified_at)
+        VALUES ($1,clock_timestamp() - interval '10 days')`, [existing.identityId]);
+    });
+    const before = (await fixture.migrator.query<{ ts: Date }>(
+      'SELECT last_qualified_at AS ts FROM foundation.identity_activity WHERE identity_id=$1',
+      [existing.identityId])).rows[0]?.ts;
+    await confirm(seed, link.linkId, { candidateVersion: view.candidateVersion ?? 0,
+      pairing: view.pairing ?? '', confirmed: true });
+    const after = (await fixture.migrator.query<{ ts: Date }>(
+      'SELECT last_qualified_at AS ts FROM foundation.identity_activity WHERE identity_id=$1',
+      [existing.identityId])).rows[0]?.ts;
+    expect(after && before && after.getTime() > before.getTime()).toBe(true);
+  });
+
+  it('checks pairing and candidateVersion before decideContinuation so keySlots are not orphaned', async () => {
+    const seed = await seedWaitingRequest(fixture);
+    const raw = number();
+    const { link, view } = await claimed(seed, raw);
+    const slotsBefore = await fixture.migrator.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM foundation.identity_activity');
+    const ifMatch = await fixture.asRuntime((client) => etagOf(client, seed.requestId));
+    const code = await refusalRolledBack((client) => confirmChannelLink(client, ports(fixture), {
+      linkId: link.linkId, session: session(seed), candidateVersion: view.candidateVersion ?? 0,
+      pairing: 'wrong-pairing-challenge', confirmed: true, key: randomUUID(), ifMatch,
+    }));
+    expect(code).toBe('LINK_CANDIDATE_CHANGED');
+    const slotsAfter = await fixture.migrator.query<{ count: string }>(
+      'SELECT count(*)::text AS count FROM foundation.identity_activity');
+    expect(slotsAfter.rows[0]?.count).toBe(slotsBefore.rows[0]?.count);
+  });
+
+  it('rejects mutated replay payload in spendClaimAttempt, fail-closed syntheticChannel, and AMBIGUOUS with active binding', async () => {
+    const seed = await seedWaitingRequest(fixture);
+    const link = await issue(seed);
+    // 034 guard: unclaimed ISSUED link cannot forge candidate fields on ISSUED -> EXPIRED/REVOKED
+    const forgedLink = await issue(await seedWaitingRequest(fixture));
+    const forgedCode = await fixture.asRuntimeTrial(async (client) => {
+      await client.query(`UPDATE foundation.channel_link_challenges
+        SET state='EXPIRED',candidate_version=1,claimed_at=clock_timestamp() WHERE id=$1`, [forgedLink.linkId]);
+    });
+    expect(forgedCode).toBe('23514');
+    const claimKey = randomUUID();
+    const subject = `tg-${randomBytes(6).toString('hex')}`;
+    const ctx = context(tg.id, subject);
+    const raw1 = number();
+    const raw2 = number();
+    const synthProof1: P07ChannelProof = {
+      ...proofFor({ connectionId: tg.id, subject, number: raw1 }),
+      method: 'SYNTHETIC_TEST',
+      senderLink: { kind: 'SYNTHETIC', synthetic: true },
+    };
+    const proof1 = proofFor({ connectionId: tg.id, subject, number: raw1 });
+    const proof2 = proofFor({ connectionId: tg.id, subject, number: raw2 });
+
+    // 1. Fail closed when syntheticChannel is omitted
+    const portsWithoutSynthetic = Object.fromEntries(
+      Object.entries(ports(fixture)).filter(([k]) => k !== 'syntheticChannel'),
+    ) as unknown as ChannelLinkPorts;
+    const attemptNoSynth = await fixture.asRuntime((client) => spendClaimAttempt(client, portsWithoutSynthetic, {
+      linkId: link.linkId, token: link.token, channel: ctx, key: claimKey, proof: synthProof1,
+      acceptedTerms: true, consentDocumentVersionId: fixture.consentDocumentVersionId,
+      consentEvidenceRef: randomUUID(),
+    }));
+    expect(attemptNoSynth.admitted).toBe(true);
+    expect(await refusalRolledBack((client) => claimChannelLink(client, portsWithoutSynthetic, {
+      linkId: link.linkId, token: link.token, channel: ctx, key: claimKey, proof: synthProof1,
+      acceptedTerms: true, consentDocumentVersionId: fixture.consentDocumentVersionId,
+      consentEvidenceRef: randomUUID(), attempt: attemptNoSynth,
+    }))).toBe('CHANNEL_PROOF_REQUIRED');
+
+    // 2. Claim cleanly, then send mutated replay under same key — MUST spend another attempt, not bypass
+    const attempt1 = await fixture.asRuntime((client) => spendClaimAttempt(client, ports(fixture), {
+      linkId: link.linkId, token: link.token, channel: ctx, key: claimKey, proof: proof1,
+      acceptedTerms: true, consentDocumentVersionId: fixture.consentDocumentVersionId,
+      consentEvidenceRef: randomUUID(),
+    }));
+    await fixture.asRuntime((client) => claimChannelLink(client, ports(fixture), {
+      linkId: link.linkId, token: link.token, channel: ctx, key: claimKey, proof: proof1,
+      acceptedTerms: true, consentDocumentVersionId: fixture.consentDocumentVersionId,
+      consentEvidenceRef: randomUUID(), attempt: attempt1,
+    }));
+    const countBefore = (await fixture.migrator.query<{ claim_attempts: number }>(
+      'SELECT claim_attempts FROM foundation.channel_link_challenges WHERE id=$1', [link.linkId])).rows[0]?.claim_attempts;
+    // Exact replay does NOT increment
+    await fixture.asRuntime((client) => spendClaimAttempt(client, ports(fixture), {
+      linkId: link.linkId, token: link.token, channel: ctx, key: claimKey, proof: proof1,
+      acceptedTerms: true, consentDocumentVersionId: fixture.consentDocumentVersionId,
+      consentEvidenceRef: randomUUID(),
+    }));
+    const countAfterSame = (await fixture.migrator.query<{ claim_attempts: number }>(
+      'SELECT claim_attempts FROM foundation.channel_link_challenges WHERE id=$1', [link.linkId])).rows[0]?.claim_attempts;
+    expect(countAfterSame).toBe(countBefore);
+    // Mutated number under same key DOES increment
+    await fixture.asRuntime((client) => spendClaimAttempt(client, ports(fixture), {
+      linkId: link.linkId, token: link.token, channel: ctx, key: claimKey, proof: proof2,
+      acceptedTerms: true, consentDocumentVersionId: fixture.consentDocumentVersionId,
+      consentEvidenceRef: randomUUID(),
+    }));
+    const countAfterMutated = (await fixture.migrator.query<{ claim_attempts: number }>(
+      'SELECT claim_attempts FROM foundation.channel_link_challenges WHERE id=$1', [link.linkId])).rows[0]?.claim_attempts;
+    expect(countAfterMutated).toBe((countBefore ?? 0) + 1);
+
+    // 3. AMBIGUOUS ownership verdict with an active binding refuses with IDENTITY_CONFLICT
+    const { rows: [ep] } = await fixture.migrator.query<{ candidate_endpoint_id: string }>(
+      'SELECT candidate_endpoint_id FROM foundation.channel_link_challenges WHERE id=$1', [link.linkId]);
+    if (!ep) { throw new Error('Missing candidate endpoint'); }
+    const existing = await createIdentity(fixture.migrator, { digest: numberDigest(KEYS, 'SYNTHETIC', raw1).digest });
+    await bindEndpoint(fixture.migrator, { endpointId: ep.candidate_endpoint_id,
+      identityId: existing.identityId, provider: 'TG' });
+    const view = await fixture.asRuntime((client) => readChannelLink(client, ports(fixture), {
+      linkId: link.linkId, requestId: seed.requestId, session: session(seed),
+    }));
+    const ifMatch = await fixture.asRuntime((client) => etagOf(client, seed.requestId));
+    const ambCode = await refusalRolledBack((client) => confirmChannelLink(client, ports(fixture, {
+      ownership: { resolve: () => Promise.resolve({ kind: 'AMBIGUOUS' }) },
+    }), {
+      linkId: link.linkId, session: session(seed), candidateVersion: view.candidateVersion ?? 0,
+      pairing: view.pairing ?? '', confirmed: true, key: randomUUID(), ifMatch,
+    }));
+    expect(ambCode).toBe('IDENTITY_CONFLICT');
+  });
+
+  it('does not publish an orphan key slot when confirmChannelLink refuses on E permits (CHANNEL_NOT_READY)', async () => {
+    const seed = await seedWaitingRequest(fixture);
+    const freshNumber = number();
+    const { link, view } = await claimed(seed, freshNumber);
+    const ifMatch = await fixture.asRuntime((client) => etagOf(client, seed.requestId));
+    const createSlot = vi.fn(() => Promise.resolve());
+    const trackedSlots: PayloadKeySlots = {
+      environment: ENVIRONMENT,
+      create: createSlot,
+      read: () => Promise.resolve({ keyId: 'payload-2026-01', wrappedDek: Buffer.alloc(60) }),
+    };
+
+    // 1. Refusal on 1st E-permit check + retry must leave 0 published slots.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(await refusalRolledBack((client) => confirmChannelLink(client, ports(fixture, {
+        keySlots: trackedSlots,
+        permits: () => Promise.resolve({ platform: false, optIn: true }),
+      }), {
+        linkId: link.linkId, session: session(seed), candidateVersion: view.candidateVersion ?? 0,
+        pairing: view.pairing ?? '', confirmed: true, key: randomUUID(), ifMatch,
+      }))).toBe('CHANNEL_NOT_READY');
+    }
+    expect(createSlot).not.toHaveBeenCalled();
+
+    // 2. Refusal on 2nd (pre-commit) E-permit check must also leave 0 published slots.
+    let permitCalls = 0;
+    expect(await refusalRolledBack((client) => confirmChannelLink(client, ports(fixture, {
+      keySlots: trackedSlots,
+      permits: () => { permitCalls += 1; return Promise.resolve({ platform: permitCalls === 1, optIn: true }); },
+    }), {
+      linkId: link.linkId, session: session(seed), candidateVersion: view.candidateVersion ?? 0,
+      pairing: view.pairing ?? '', confirmed: true, key: randomUUID(), ifMatch,
+    }))).toBe('CHANNEL_NOT_READY');
+    expect(createSlot).not.toHaveBeenCalled();
+
+    // 3. Successful confirm publishes exactly 1 slot.
+    const confirmed = await fixture.asRuntime((client) => confirmChannelLink(client, ports(fixture, {
+      keySlots: trackedSlots,
+    }), {
+      linkId: link.linkId, session: session(seed), candidateVersion: view.candidateVersion ?? 0,
+      pairing: view.pairing ?? '', confirmed: true, key: randomUUID(), ifMatch,
+    }));
+    expect(confirmed.state).toBe('CONFIRMED');
+    expect(createSlot).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns LINK_EXPIRED when candidate snapshot is cleared by concurrent expiry before confirm', async () => {
+    const seed = await seedWaitingRequest(fixture);
+    const link = await issue(seed, { linkTtlMs: 600 });
+    const raw = number();
+    const subject = `tg-${randomBytes(6).toString('hex')}`;
+    const ctx = context(tg.id, subject);
+    const attempt = await fixture.asRuntime((client) => spendClaimAttempt(client, ports(fixture),
+      { linkId: link.linkId, token: link.token }));
+    await fixture.asRuntime((client) => claimChannelLink(client, ports(fixture), {
+      linkId: link.linkId, token: link.token, channel: ctx,
+      proof: proofFor({ connectionId: tg.id, subject, number: raw }),
+      key: randomUUID(), acceptedTerms: true, consentEvidenceRef: randomUUID(),
+      consentDocumentVersionId: fixture.consentDocumentVersionId, attempt,
+    }));
+    const view = await fixture.asRuntime((client) => readChannelLink(client, ports(fixture),
+      { linkId: link.linkId, requestId: seed.requestId, session: session(seed) }));
+    expect(view.state).toBe('CLAIMED');
+    const ifMatch = await fixture.asRuntime((client) => etagOf(client, seed.requestId));
+
+    let injected = false;
+    const refusal = await refusalRolledBack(async (client) => {
+      const originalQuery = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+      (client as unknown as { query: (...args: unknown[]) => Promise<unknown> }).query = async (...args: unknown[]) => {
+        const sql = typeof args[0] === 'string' ? args[0] : '';
+        if (!injected && sql.includes('FROM foundation.channel_link_candidate_payloads')) {
+          injected = true;
+          await new Promise((resolve) => setTimeout(resolve, 700));
+          await fixture.runtime.query('SELECT foundation.channel_link_expire(10)');
+        }
+        return await originalQuery(...args);
+      };
+      return await confirmChannelLink(client, ports(fixture), {
+        linkId: link.linkId, session: session(seed), candidateVersion: view.candidateVersion ?? 0,
+        pairing: view.pairing ?? '', confirmed: true, key: randomUUID(), ifMatch,
+      });
+    });
+    expect(injected).toBe(true);
+    expect(refusal).toBe('LINK_EXPIRED');
+  });
+
+  it('logs LINK_SESSION_MISMATCH internally on foreign Read/Confirm while keeping public 404 NOT_FOUND', async () => {
+    const seed = await seedWaitingRequest(fixture);
+    const foreign = await seedWaitingRequest(fixture);
+    const { link, view } = await claimed(seed, number());
+    const ifMatch = await fixture.asRuntime((client) => etagOf(client, seed.requestId));
+    const attempts: unknown[] = [];
+
+    expect(await refusalRolledBack((client) => readChannelLink(client, ports(fixture, {
+      recordInternalAttempt: (attempt) => { attempts.push(attempt); },
+    }), { linkId: link.linkId, requestId: seed.requestId, session: session(foreign) }))).toBe('NOT_FOUND');
+
+    expect(await refusalRolledBack((client) => confirmChannelLink(client, ports(fixture, {
+      recordInternalAttempt: (attempt) => { attempts.push(attempt); },
+    }), {
+      linkId: link.linkId, session: session(foreign), candidateVersion: view.candidateVersion ?? 0,
+      pairing: view.pairing ?? '', confirmed: true, key: randomUUID(), ifMatch,
+    }))).toBe('NOT_FOUND');
+
+    expect(attempts).toEqual([
+      { operation: 'READ', linkId: link.linkId, actorSessionId: foreign.sessionId, reason: 'LINK_SESSION_MISMATCH' },
+      { operation: 'CONFIRM', linkId: link.linkId, actorSessionId: foreign.sessionId, reason: 'LINK_SESSION_MISMATCH' },
+    ]);
+
+    // Missing linkId must NOT emit LINK_SESSION_MISMATCH.
+    const missingAttempts: unknown[] = [];
+    expect(await refusalRolledBack((client) => readChannelLink(client, ports(fixture, {
+      recordInternalAttempt: (attempt) => { missingAttempts.push(attempt); },
+    }), { linkId: randomUUID(), requestId: seed.requestId, session: session(foreign) }))).toBe('NOT_FOUND');
+    expect(missingAttempts).toHaveLength(0);
+
+    // Sink errors (sync or async) must NEVER turn foreign 404 NOT_FOUND into 503 NOT_READY.
+    for (const failingSink of [
+      () => { throw new Error('sync sink down'); },
+      () => Promise.reject(new Error('async sink down')),
+    ]) {
+      expect(await refusalRolledBack((client) => readChannelLink(client, ports(fixture, {
+        recordInternalAttempt: failingSink,
+      }), { linkId: link.linkId, requestId: seed.requestId, session: session(foreign) }))).toBe('NOT_FOUND');
+      expect(await refusalRolledBack((client) => confirmChannelLink(client, ports(fixture, {
+        recordInternalAttempt: failingSink,
+      }), {
+        linkId: link.linkId, session: session(foreign), candidateVersion: view.candidateVersion ?? 0,
+        pairing: view.pairing ?? '', confirmed: true, key: randomUUID(), ifMatch,
+      }))).toBe('NOT_FOUND');
+    }
   });
 });
 

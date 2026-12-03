@@ -1,5 +1,7 @@
 # P07-04 — аудит готовности к написанию кода
 
+**Итог: документация P07-04 принята владельцем 03.12.2026** — контракт 04, контракт 04c и спецификация 04 редакции 0.5. Приёмка документов не является приёмкой кода: 04a/04b/04c не начаты. Журнал проходов ниже сохраняется как история.
+
 ## Итог · 02.12.2026
 
 **Вердикт: документы готовы к приёмке после закрытия блокирующих находок.** Ниже — проверка внешнего аудита, что подтвердилось, что исправлено и что осталось решением владельца.
@@ -192,3 +194,63 @@
 Единственный внешний блокер — **Q04c-7** — закрыт владельцем 02.12.2026: выбран вариант **A**, деактивация привязки с разрешённой перепривязкой. Правка 02 согласована и описана до предиката (§4.2 контракта).
 
 **Нормативная зависимость выката:** правка `everBound` в 02 идёт **не позже** включения деактивации в 04c. Если 04c выкатить раньше, первая уборка отзовёт привязку, которую `everBound` ещё считает, и человек блокируется навсегда. Уборка файлов от этой зависимости не зависит и работает в любом случае.
+
+
+---
+
+## 8. Повторный глубокий аудит от 03.12.2026
+
+После влития и исправлений `P07-03a/03b` (`034`, `035`) проведён повторный zero-trust аудит готовности к написанию кода `P07-04` (`04a`, `04b`, `04c`) тремя независимыми ветками со сверкой каждого пункта против реального кода (`apps/api/src/`, `packages/p03-contracts/`, `prisma/migrations/025..035`).
+
+### 8.1. Закрытые блокеры и мажоры
+
+1. **ACL и проба каталога `036`/`037`:** табличные `GRANT` заменены на строго поколоночные `GRANT SELECT(...)`, `INSERT(...)`, `UPDATE(...)` с `REVOKE ALL ON FUNCTION ...` и обязательным `DO $$` блоком проверки `has_table_privilege = false` для `probeP07Catalog`.
+2. **Блокировки без ABBA-дедлоков:** `p07_lock_identity` заменён на `IMMUTABLE SECURITY INVOKER` функцию `p07_identity_lock_key(uuid)` (`seed 734310`); установлен единый 10-шаговый порядок блокировок (`04 §3.4`, `04c §5.1`) с `p07_endpoint_lock_key` до `identity` и блокировкой только `legal_documents[CROSS_CHANNEL_IDENTITY]` на шаге 6; `p07_identity_lock_key` включён во все 5 мутаций `P07-02`.
+3. **Приглашения, перевыдача и приёмка `036`:** в `history_group_invitations_terminal_guard` добавлено выставление `closed_at` и `close_reason = 'ACCEPTED'` при `ACCEPTED`, а терминальные строки полностью заморожены; добавлены отсутствовавшие `membership_notices_terminal_guard` и `identity_visibility_settings_guard`; `expires_at - created_at = interval '72 hours'`; `PreviewInvitation` для незарегистрированного получателя опирается на предварительный bootstrap `continueHistory` (`02`); убран `identityId` из `VisibilitySettings`; `GetMyGroup` возвращает `pendingInvitations` для выполнимости D30; закрыт ПД-оракул `PreviewInvitationForInviter.visibleRequestCount`; исправлена достижимость `409 INVITATION_SUPERSEDED` и ротация `target_digest_key_id`; `channel_proofs_consumption_guard` переведён в `AFTER UPDATE` с обязательным предикатом `NOT EXISTS (channel_proof_consumptions)` в `01–03`.
+4. **Стыковка с `034`/`035` и таймлайн P06:** актуализированы `§2.1`, `§6.6`, `§7.0` под реальные `034`/`035` и `request-phone-history.ts`; в объём `04b` включено расширение allowlist `card/store.ts:77-81` на `BindPhoneRequestEndpoint` (`035`).
+5. **Клиентская проекция, `requestHandle` и TS-типы:** введены `GroupHistoryItem`/`GroupHistoryPage` с `requestHandle`; криптосхема приведена к `KeyPurpose = 'CLIENT_HANDLE_AEAD'` с `retiredAt` (окно 72 ч) и length-prefixed AAD; дополнена формула `accessEpoch` с обеими сторонами доступа; сведены с реальной БД все 13 полей карточки (`equipment.model` с `details.modelText`, `problemDescription` из `request_faults` + `DETAILS`, `desiredTime.windows: P07VisitWindow[]`, `address.line`, `messages: []` в `04b`, `timeline` как `TimelineEntry`); типизирован `InvitationIssued` при replay.
+6. **Restore Fence (§11.3):** добавлены локальные таблицы `restore_reconciliation_state` и `restore_unresolved_scopes` (без сетевых вызовов на чтении), `UPSERT` для `SETTINGS_HIDDEN`, `GREATEST` для `valid_to`, `scope_id = consent_id` для `CONSENT_WITHDRAWN`, вызов `PREPARE` до открытия блокирующей транзакции БД, и расширение на `'CLIENT_FILE'` / `'FILE_DETACHED'` для `04c`.
+7. **Контракт `04c` (`037`):** добавлено двухветвевое чтение (`F` + `C`) и открепление `F`-файлов через `request_file_client_detachments`; защищён участник `04a`, открытые `Б3.1`, пустая идентичность в `decideContinuation` и `recordReissue` при уборке черновика; устранён клин `generation`/ACK в `client_file_access_grants`; добавлены `client_file_quarantine_objects`, `client_file_delete_items`, `client_file_command_results`, `proof_id`, `selected_intent_ids` и `REJECTED` для PDF.
+
+### 8.2. Решения владельца (`Q04-11..Q04-16`, `/grill-me` от 03.12.2026)
+
+| ID | Вопрос | Решение владельца |
+|---|---|---|
+| **Q04-11** | Телефонные заявки А3 (`035`) в группе и других ботах | Первая связка А3 — через `IssuePhoneLink` + `BindPhoneRequestEndpoint` (защита от опечатки); после связки заявка видна во всех разрешённых ботах владельца и в группе на общих правилах `04a`, пока `current_contact_revision_id` не изменён |
+| **Q04-12** | Старые заявки участника после отвязки старого бота (D41) | Не-локальные заявки участника остаются видны группе, пока у него есть хотя бы одна активная привязка с `cross_basis IS NOT NULL`; локальные заявки (`LOCAL_ONLY`) не раскрываются |
+| **Q04-13** | Внешний журнал отзывов и Яндекс Облако в `04a` vs `P07-STORE` | В `04a` протокол `RevocationJournalPort` и сверка принимаются на локальном durable-адаптере `T`; живое подключение к Яндекс Облаку — в `P07-STORE` |
+| **Q04-14** | Поле `channel` для телефонных заявок А3 (`035`) | Добавлено пятое значение `'PHONE'`; `channel` отражает первичный источник (`'SITE'\|'PHONE'\|'TG'\|'VK'\|'MAX'`) |
+| **Q04-15** | Открепление старых веб-файлов (`F`) из бота в `04c` | Разрешено через отдельную append-only таблицу `request_file_client_detachments` и рост `access_epoch` без изменения `request_files` |
+| **Q04-16** | Лимит одновременных потоков чтения файла в группе (`04c`) | `1` активный поток на пару `(publication_id, reader_identity_id)` + общий потолок на публикацию/читателя |
+
+### 8.3. Независимый повторный аудит (раунды 1–2) — итоговый вердикт PASS
+
+После внесения исправлений по итогам 03.12.2026 проведены два раунда независимого zero-trust аудита тремя параллельными ветками (`04a + SPEC`, `04b + DDL 036 + TS-типы`, `04c + DDL 037 + Sync`):
+
+1. **Раунд 1:** выявил остаточные дефекты в `channel_proofs_consumption_guard()` (`client_intake_draft` из `037`), `target_anchor_at` при `REISSUE_INVITATION`, отсутствующие DDL-определения `membership_notices_expire` / `restore_reconcile_clear_unresolved`, `channel_proof_consumptions` ACL после `REVOKE ALL`, несуществующую `prior_binding_id` в `channel_link_confirmations` и запрет изменения `file_privacy_controls.access_epoch` для `F`-ветви. Все дефекты устранены.
+2. **Раунд 2:** все три независимые ветки вернули чистый **PASS (`0 BLOCKER, 0 MAJOR`)**; оставшиеся 5 мелких текстовых NIT/MINOR (`CreateCallback` в тексте §6.1, `lenPrefixed` в пояснении `settingsETag`, `attachmentIntentIds` в одном примере `04c §4`, строгий `CHECK` в `request_file_client_detachments` и уточнение формулировки `Q04-15`) дочищены сразу после раунда 2.
+
+**Итоговый статус готовности документов `P07-04` (`04a`, `04b`, `04c`) к написанию кода: PASS (`0 BLOCKER, 0 MAJOR, 0 MINOR`).**
+Старт кода, миграций и тестов требует отдельного указа владельца на соответствующий срез.
+
+---
+
+## 9. Проверка второго внешнего аудита от 03.12.2026 и раунд 3 независимой перепроверки
+
+После повторного внешнего аудита по обновлённым документам `04a`/`04b`/`04c` все 5 новых замечаний проверены по коду и контрактам и **подтвердились в полном объёме**:
+
+| Срез | Находка внешнего аудита | Вердикт проверки | Что исправлено |
+|---|---|---|---|
+| **04a** | Восстановление снимка с `runtime_ready = true` может открыть доступ до сверки отзывов; для `NUMBER`, `INVITATION`, `CLIENT_FILE` не задана блокировка при `UNRESOLVED`; нет теста приёмки «сразу после восстановления до сверки» | **Подтверждено** | Введён трёхслойный `RevocationRuntimeGate` (`DEFAULT false` + сброс на restore + `boot_token` процесса + `reconciled_db_oid` / `reconciled_postmaster_start` + `lastCommittedFenceId` в `restore_fence_applied`); добавлен `aux_request_id` в `restore_unresolved_scopes`, полная 7-строчная матрица блокировки `UNRESOLVED` в `04 §5.2` и обязательный тест до запуска сверки в `p07-restore-revoke.test.ts` |
+| **04b** | Свободный текст `DETAILS` (`modelText`, `description`, `otherDescription`) мог раскрывать скрытые контакты/адрес; в `§6.1` для адреса не было явной оговорки «собственные данные — всегда» | **Подтверждено** | По решению владельца **Q04-17** (`03.12.2026`): справочные поля (`type`, `catalogModelTitle`, `request_faults`) видны группе всегда, а свободный текст из `DETAILS` на чужой заявке раскрывается только при одновременных `contacts_visible = true AND address_visible = true` (с аудитом `P07_READ_CLIENT_CONTACT` + `P07_READ_CLIENT_ADDRESS`); в `§5.2`/`§6.1` явно закреплено, что собственный клиент (`readerIdentityId === ownerIdentityId`) всегда видит свой полный адрес, контакты, `DETAILS`, файлы и переписку |
+| **04c** | Конфликт расхода `proof_id` между `OpenDraft` (`INTAKE_DRAFT`) и `submitChannel` (`REQUEST_INTAKE`) в `036`/`channel.ts` | **Подтверждено** | В `04c §4` закреплена двухрежимная схема `channel.ts`, строгий порядок записи (`client_intake_draft` `OPEN → CONSUMED` строго перед `UPDATE channel_proofs`), проверка открытого `phone_identity_numbers` для защиты от Г3/Б4, точный PL/pgSQL `037` для `CREATE OR REPLACE FUNCTION channel_proofs_consumption_guard()` и отложенный `CONSTRAINT TRIGGER client_intake_draft_consume_final_guard` |
+| **04c** | Два противоречивых срока для догоняющих после подачи файлов (`intent.created_at + 24h` vs «срок черновика») | **Подтверждено** | Убрано противоречие в `04c §5.1` и `§8`: после перехода черновика в `CONSUMED` для выбранных `selected_intent_ids` действует единый 24-часовой срок `intent.expires_at = intent.created_at + interval '24 hours'`, а `draft.expires_at` не применяется; добавлен тест в `§12` |
+| **04c** | Не определены метаданные, список `files[]` и поведение открытого потока при отзыве `owner_consent_id` загрузившего участника группы | **Подтверждено** | В `04c §7`, `§9`, `§10` закреплено двойное условие (`origin_consent_id` заявки И `file_consent_id` файла), добавлены `origin_consent_id`/`file_consent_id` в `client_file_access_grants` с синхронным fencing (`fenced_at`) при отзыве согласия, `admitRead` перед каждым chunk проверяет оба согласия (`409 STALE_CLAIM`), а метаданные/список скрывают только этот файл (`404 NOT_FOUND`) без закрытия самой заявки; добавлен тест в `§12` |
+
+### Раунд 3 независимого повторного аудита (проведён после правок)
+- **Ветка 1 (`04a + Restore + SPEC`):** **PASS** (`0 BLOCKER, 0 MAJOR, 0 MINOR`). Подтверждены трёхслойный `RevocationRuntimeGate`, DDL/ACL `restore_reconciliation_state` и `restore_unresolved_scopes`, 7-строчная матрица `UNRESOLVED` и обязательный тест приёмки до запуска сверки.
+- **Ветка 2 (`04b + Card PII Q04-17 + DDL 036`):** **PASS** (`0 BLOCKER, 0 MAJOR, 2 MINOR`). Подтверждены `Q04-17`, явный доступ автора к собственным данным, аудит чтения `DETAILS` и поколоночные `GRANT` всех 12 таблиц `036`; оба редакционных `MINOR` (точные имена таблиц `foundation.catalog_directory_versions.title` и `foundation.service_city_versions.display_name` в §6.1) исправлены.
+- **Ветка 3 (`04c + Proof/TTL/Consent + Sync`):** **PASS** (`0 BLOCKER, 0 MAJOR, 2 MINOR`). Подтверждены переход `INTAKE_DRAFT → CONSUMED` в `channel.ts`/`037`, единый 24-часовой срок `intent.created_at + 24h` и закрытие метаданных/потока при отзыве `owner_consent_id`; оба редакционных `MINOR` (версии `0.5` в вводной части `P07-PLAN.md` и преамбуле `P07-04C-CONTRACT.md`) исправлены.
+
+**Итоговый вердикт готовности документов `P07-04` (`04a`, `04b`, `04c`) к написанию кода: PASS (`0 BLOCKER, 0 MAJOR, 0 MINOR`).**
+Старт кода, миграций и тестов требует отдельного указа владельца на соответствующий срез.

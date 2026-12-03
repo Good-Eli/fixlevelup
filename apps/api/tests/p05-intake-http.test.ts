@@ -21,6 +21,7 @@ import { checkedReceipt, requestRepresentation, writeEffect } from '../src/reque
 import { clonePhonePreference, requestRow, updateRequestRow, writeContact, writePhone, writePreference } from '../src/requests/intake/store.js';
 import { requestEffectsHistoryComplete } from '../src/infrastructure/database/request-phone-history.js';
 import type { RequestOffers, StaffEvidence, StaffEvidencePort } from '../src/requests/intake/basis.js';
+import type { ChannelLinkInternalAttempt } from '../src/requests/intake/channel-link.js';
 import { coverageEffects } from '../src/requests/intake/coverage-effects.js';
 import { parseRegistryQuery } from '../src/requests/registry/filters.js';
 import { readRegistrySearch, readVisibleRegistry } from '../src/requests/registry/store.js';
@@ -144,6 +145,8 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
   let renewAdminAfter = 0;
   const firstSearchKey = { generation:randomUUID(),key:randomBytes(32) };
   let dashboardClockOffset = 0;
+  let channelLinkAttempts: ChannelLinkInternalAttempt[] = [];
+  let failChannelLinkAttemptSink = false;
   let launchWithPolicy: (id: string, pins?: ReadonlyMap<string,string>, anchorTtlMs?: number,
     matrixOffers?: RequestOffers, searchKey?: { generation:string; key:Buffer } | null) => ReturnType<typeof startIsolatedIntake>;
   const historicalDigest = '3799c7e532579641d010675a229541c998f4d02bf85c3156fe167f79d33631cf';
@@ -246,6 +249,10 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
             // evidence read path. An absent permit leaves the request waiting.
             permits: () => Promise.resolve({ platform: true, optIn: true }),
             readiness: readinessOfSavedBasis(() => connectionId),
+            recordInternalAttempt: (attempt) => {
+              if (failChannelLinkAttemptSink) { throw new Error('synthetic attempt sink failure'); }
+              channelLinkAttempts.push(attempt);
+            },
           },
           // §2.4: А1 hands the P07-02 resolver a basis built only from already confirmed
           // origin/binding evidence, so a claim cannot vouch for itself. T supplies the
@@ -2621,7 +2628,8 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
       expect(link).toMatchObject({ state: 'PENDING', replayed: false });
       expect(link.token).toBeTruthy();
       const target = { requestId: request.id, linkId: link.linkId };
-      expect(await service.readChannelLink(fProof, target)).toMatchObject({ state: 'PENDING', nextAction: 'AWAIT_CLAIM' });
+      expect(await service.readChannelLink({ cookieHeader: form.cookie, selector: form.sid, csrf: '', source: '127.0.0.1' }, target))
+        .toMatchObject({ state: 'PENDING', nextAction: 'AWAIT_CLAIM' });
 
       const admission = syntheticTgAdmission(connectionId, '+15550100938');
       expect(await service.claimChannelLink({
@@ -2634,6 +2642,34 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
       if (candidate.candidateVersion === null || candidate.pairing === null) { throw new Error('Missing A1 pairing'); }
       const confirmation = { linkId: link.linkId, key: randomUUID(), ifMatch: tag(await readForm()), confirmed: true,
         candidateVersion: candidate.candidateVersion, pairing: candidate.pairing };
+      // Foreign F session must get neutral 404 NOT_FOUND on both Read and Confirm while
+      // the composition's structured receiver records LINK_SESSION_MISMATCH (even when the sink fails).
+      channelLinkAttempts = [];
+      failChannelLinkAttemptSink = false;
+      const foreign = await issue(a1Port);
+      const foreignReadProof = { cookieHeader: foreign.cookie, selector: foreign.sid, csrf: '', source: '127.0.0.1' };
+      const foreignConfirmProof = { cookieHeader: foreign.cookie, selector: foreign.sid, csrf: foreign.csrf, source: '127.0.0.1' };
+      const expectNotFound404 = async (run: () => Promise<unknown>) => {
+        try {
+          await run();
+          throw new Error('Expected NOT_FOUND refusal');
+        } catch (error) {
+          expect(error).toMatchObject({ code: 'NOT_FOUND' });
+          expect((error as { getStatus(): number }).getStatus()).toBe(404);
+        }
+      };
+      await expectNotFound404(() => service.readChannelLink(foreignReadProof, target));
+      await expectNotFound404(() => service.confirmChannelLink(foreignConfirmProof, confirmation));
+      expect(channelLinkAttempts).toEqual([
+        { operation: 'READ', linkId: link.linkId, actorSessionId: foreign.sid, reason: 'LINK_SESSION_MISMATCH' },
+        { operation: 'CONFIRM', linkId: link.linkId, actorSessionId: foreign.sid, reason: 'LINK_SESSION_MISMATCH' },
+      ]);
+      await expectNotFound404(() => service.readChannelLink(foreignReadProof, { requestId: request.id, linkId: randomUUID() }));
+      expect(channelLinkAttempts).toHaveLength(2);
+      failChannelLinkAttemptSink = true;
+      await expectNotFound404(() => service.readChannelLink(foreignReadProof, target));
+      await expectNotFound404(() => service.confirmChannelLink(foreignConfirmProof, confirmation));
+      failChannelLinkAttemptSink = false;
       const confirmed = await service.confirmChannelLink(fProof, confirmation);
       expect(confirmed).toEqual({ ...target, publicNumber, state: 'CONFIRMED', status: 'MANAGER_REVIEW', version: 2,
         replayed: false });
@@ -2646,24 +2682,30 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
       });
       expect(await db().count(`SELECT count(*)::int n FROM foundation.request_events
         WHERE request_id=$1 AND command='CompleteChannelLink'`, [request.id])).toBe(1);
-    } finally { await app.app.close(); }
+    } finally {
+      failChannelLinkAttemptSink = false;
+      channelLinkAttempts = [];
+      await app.app.close();
+    }
   }, 60000);
 
   it('P07 03b composes the F draft, city queue, conversion and STAFF phone commands', async () => {
     if (!testApp || !connectionId) { throw new Error('Missing isolated P07 composition'); }
     const { service } = testApp;
     const managerId = randomUUID();
-    const role = await db().systemRole('MANAGER');
+    const createOnlyRoleId = randomUUID();
     const client = await db().db.connect();
     try {
       await client.query('BEGIN');
       await lockAccessPolicy(client, 'write');
+      await client.query('INSERT INTO foundation.roles (id,code,name) VALUES ($1,$2,$3)',
+        [createOnlyRoleId, `CUSTOM_P07_CREATE_${createOnlyRoleId.slice(0, 8).toUpperCase()}`, 'P07 create-only manager']);
+      await client.query(`INSERT INTO foundation.role_permissions(role_id,permission_code,scope_type)
+        VALUES ($1,'requests.create','CITY')`, [createOnlyRoleId]);
       await client.query(`INSERT INTO foundation.staff(id,role,employment_state,auth_version)
         VALUES ($1,'MANAGER','ACTIVE',0)`, [managerId]);
       await client.query('INSERT INTO foundation.staff_role_assignments(id,staff_id,role_id) VALUES ($1,$2,$3)',
-        [randomUUID(), managerId, role]);
-      await client.query(`INSERT INTO foundation.role_permissions(role_id,permission_code,scope_type)
-        VALUES ($1,'requests.create','CITY') ON CONFLICT (role_id,permission_code) DO NOTHING`, [role]);
+        [randomUUID(), managerId, createOnlyRoleId]);
       await client.query('COMMIT');
     } finally { try { await client.query('ROLLBACK'); } finally { client.release(); } }
     const credentials = await db().credentials(managerId);
@@ -2672,6 +2714,34 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
     const manager = await db().login(managerId, credentials.login, credentials.password);
     const managerProof = { kind: 'staff-web' as const, token: manager.token };
     const adminProof = { kind: 'staff-web' as const, token: db().admin.token };
+    // A manager without `requests.read` opens the A1.2 queue, but is refused A3 request commands.
+    await expect(service.createPhoneIntake(managerProof, { cityId: fixture.cityId, key: randomUUID(), body: {} }))
+      .rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const noCreateManagerId = randomUUID();
+    const noCreateRoleId = randomUUID();
+    const noCreateClient = await db().db.connect();
+    try {
+      await noCreateClient.query('BEGIN');
+      await lockAccessPolicy(noCreateClient, 'write');
+      await noCreateClient.query('INSERT INTO foundation.roles (id,code,name) VALUES ($1,$2,$3)',
+        [noCreateRoleId, `CUSTOM_P07_NOCREATE_${noCreateRoleId.slice(0, 8).toUpperCase()}`, 'P07 queue-only manager']);
+      await noCreateClient.query(`INSERT INTO foundation.staff(id,role,employment_state,auth_version)
+        VALUES ($1,'MANAGER','ACTIVE',0)`, [noCreateManagerId]);
+      await noCreateClient.query('INSERT INTO foundation.staff_role_assignments(id,staff_id,role_id) VALUES ($1,$2,$3)',
+        [randomUUID(), noCreateManagerId, noCreateRoleId]);
+      await noCreateClient.query('COMMIT');
+    } finally { try { await noCreateClient.query('ROLLBACK'); } finally { noCreateClient.release(); } }
+    const noCreateCreds = await db().credentials(noCreateManagerId);
+    await db().db.query(`INSERT INTO foundation.staff_admin_city_assignments(id,staff_id,city_id,granted_by)
+      VALUES ($1,$2,$3,$4)`, [randomUUID(), noCreateManagerId, fixture.cityId, db().admin.id]);
+    const noCreateLogin = await db().login(noCreateManagerId, noCreateCreds.login, noCreateCreds.password);
+    const noCreateProof = { kind: 'staff-web' as const, token: noCreateLogin.token };
+    expect(await service.listPreliminary(noCreateProof, { cityId: fixture.cityId, limit: 10 })).toMatchObject({ items: [] });
+    await expect(service.redeemPreliminary(noCreateProof, {
+      cityId: fixture.cityId, key: randomUUID(), preliminaryId: randomUUID(), code: 'A123',
+      ifMatch: 1, evidenceId: randomUUID(),
+      contact: { mode: 'PHONE', name: contact.name, phone: contact.phone, phonePermission: true, phoneEvidenceId: randomUUID() },
+    })).rejects.toMatchObject({ code: 'FORBIDDEN' });
     const form = await issue();
     const fProof = { cookieHeader: form.cookie, selector: form.sid, csrf: form.csrf, source: '127.0.0.1' };
     const manual = await manualPrepared();
@@ -2745,6 +2815,8 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
     expect(bound).toMatchObject({ requestId: created.requestId, publicNumber: created.publicNumber, status: current.status,
       version: 3, replayed: false });
     expect(await service.bindPhoneRequestEndpoint(binding)).toEqual({ ...bound, replayed: true });
+    await expect(service.bindPhoneRequestEndpoint({ ...binding, token: 'wrong-token' }))
+      .rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(await service.readChannelHistory(admission.channel, clientHistory)).toEqual({
       items: [{ publicNumber: bound.publicNumber, clientStatus: 'ACCEPTED' }], nextCursor: null,
     });

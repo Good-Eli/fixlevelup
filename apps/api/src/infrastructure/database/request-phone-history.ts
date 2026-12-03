@@ -4,7 +4,7 @@ import type { PoolClient } from 'pg';
  * surrounding query supplies `e` (event) and `r` (exact joined receipt). This is
  * a structural check, not current call eligibility. Resolve the immutable
  * contact as of the event's version, not the request's current contact. */
-export const REQUEST_PHONE_HISTORY_COMPLETE = `((e.actor_type<>'F' OR e.command NOT IN ('ChooseCallback','WithdrawPhonePermission','CancelRequest')
+export const REQUEST_PHONE_HISTORY_COMPLETE = `((e.actor_type<>'F' OR e.command NOT IN ('ChooseCallback','WithdrawPhonePermission','CancelRequest','CompleteChannelLink')
     OR EXISTS (SELECT FROM foundation.request_session_submits s
       JOIN foundation.request_events intake ON (intake.id,intake.request_id,intake.command)=(s.event_id,s.request_id,s.submit_command)
       JOIN foundation.request_command_receipts original ON (original.event_id,original.request_id,original.version,original.correlation_id,original.command)
@@ -119,8 +119,17 @@ const CHANNEL_CREATE_HISTORY_COMPLETE = `((e.command='CreateRepair' AND r.result
       JOIN foundation.endpoint_bindings binding ON binding.id=origin.binding_id
         AND binding.endpoint_id=origin.endpoint_id AND binding.identity_id=origin.identity_id
       JOIN foundation.request_call_policies policy ON policy.request_id=origin.request_id AND policy.event_id=e.id
-      WHERE origin.request_id=e.request_id AND origin.endpoint_id=e.actor_channel_endpoint_id))
+      WHERE origin.request_id=e.request_id AND origin.endpoint_id=e.actor_channel_endpoint_id
+        AND origin.created_event_id IS NULL))
   OR (e.command='BindPhoneRequestEndpoint' AND ${REQUEST_CHANNEL_NO_PHONE}
+    AND r.resulting_status NOT IN ('CLOSED','CANCELLED')
+    AND EXISTS (
+      SELECT FROM foundation.request_events prior
+      JOIN foundation.request_command_receipts p ON (p.event_id,p.request_id,p.version,p.correlation_id,p.command)
+        =(prior.id,prior.request_id,prior.resulting_version,prior.correlation_id,prior.command)
+      WHERE prior.request_id=e.request_id AND prior.resulting_version=e.resulting_version-1
+        AND p.resulting_status=prior.details->>'status'
+        AND p.resulting_status=r.resulting_status)
     AND EXISTS (
       SELECT FROM foundation.request_channel_origins origin
       JOIN foundation.request_phone_link_challenges invitation
@@ -136,6 +145,10 @@ const CHANNEL_CREATE_HISTORY_COMPLETE = `((e.command='CreateRepair' AND r.result
         AND attestation.proof_id=origin.proof_id
         AND attestation.contact_revision_id=invitation.contact_revision_id
         AND attestation.state='CLIENT_CONFIRMED' AND attestation.source='CHANNEL'
+      JOIN foundation.request_contact_revisions crev
+        ON crev.id=attestation.contact_revision_id
+        AND crev.request_id=origin.request_id
+        AND crev.mode='PHONE'
       JOIN foundation.channel_proofs proof ON proof.id=origin.proof_id AND proof.state='CONSUMED'
         AND proof.consumed_by_request_id=origin.request_id AND proof.endpoint_id=origin.endpoint_id
         AND proof.connection_id=origin.connection_id
@@ -150,10 +163,61 @@ const CHANNEL_CREATE_HISTORY_COMPLETE = `((e.command='CreateRepair' AND r.result
           WHERE c.request_id=e.request_id AND c.revision<=e.resulting_version
           ORDER BY c.revision DESC LIMIT 1))))`;
 
+const P07_NON_C_EFFECT_COMPLETE = `(
+  (e.command<>'CompleteChannelLink' OR (
+    e.actor_type='F' AND r.resulting_status='MANAGER_REVIEW'
+    AND EXISTS (
+      SELECT FROM foundation.request_events prior
+      JOIN foundation.request_command_receipts p ON (p.event_id,p.request_id,p.version,p.correlation_id,p.command)
+        =(prior.id,prior.request_id,prior.resulting_version,prior.correlation_id,prior.command)
+      WHERE prior.request_id=e.request_id AND prior.resulting_version=e.resulting_version-1
+        AND p.resulting_status=prior.details->>'status'
+        AND p.resulting_status IN ('WAITING_TELEGRAM_LINK','WAITING_CHANNEL_LINK'))
+    AND EXISTS (
+      SELECT FROM foundation.channel_link_completions cmp
+      JOIN foundation.channel_link_challenges ch ON ch.id=cmp.challenge_id
+        AND ch.request_id=cmp.request_id AND ch.state='CONFIRMED'
+        AND ch.consumed_event_id=cmp.event_id AND ch.session_id=e.actor_session_id
+        AND ch.candidate_endpoint_id=cmp.endpoint_id AND ch.candidate_proof_id=cmp.proof_id
+      JOIN foundation.request_channel_origins o ON o.request_id=cmp.request_id
+        AND o.binding_id=cmp.binding_id AND o.endpoint_id=cmp.endpoint_id
+        AND o.proof_id=cmp.proof_id AND o.consent_id=cmp.consent_id
+        AND o.provider=ch.provider AND o.connection_id=ch.connection_id
+        AND o.created_event_id IS NULL
+      JOIN foundation.channel_proofs proof ON proof.id=o.proof_id AND proof.state='CONSUMED'
+        AND proof.consumed_by_request_id=o.request_id AND proof.endpoint_id=o.endpoint_id
+        AND proof.connection_id=o.connection_id AND proof.number_digest=ch.candidate_digest
+      JOIN foundation.consent_records consent ON consent.id=o.consent_id AND consent.source='CHANNEL'
+        AND consent.action='GIVEN' AND consent.purpose='REQUEST_PROCESSING'
+        AND consent.channel_endpoint_id=o.endpoint_id
+      JOIN foundation.endpoint_bindings binding ON binding.id=o.binding_id
+        AND binding.endpoint_id=o.endpoint_id AND binding.identity_id=o.identity_id
+      WHERE cmp.request_id=e.request_id AND cmp.event_id=e.id)))
+  AND (e.command<>'ConfirmPhoneCallback' OR (
+    e.actor_type='STAFF' AND r.resulting_status NOT IN ('CLOSED','CANCELLED')
+    AND EXISTS (
+      SELECT FROM foundation.request_events prior
+      JOIN foundation.request_command_receipts p ON (p.event_id,p.request_id,p.version,p.correlation_id,p.command)
+        =(prior.id,prior.request_id,prior.resulting_version,prior.correlation_id,prior.command)
+      WHERE prior.request_id=e.request_id AND prior.resulting_version=e.resulting_version-1
+        AND p.resulting_status=prior.details->>'status'
+        AND p.resulting_status=r.resulting_status)
+    AND EXISTS (
+      SELECT FROM foundation.request_contact_attestations a
+      JOIN foundation.request_contact_revisions c ON c.id=a.contact_revision_id
+        AND c.request_id=a.request_id AND c.mode='PHONE'
+      WHERE a.event_id=e.id AND a.request_id=e.request_id
+        AND a.state='MANAGER_CONFIRMED_CALLBACK' AND a.source='STAFF'
+        AND a.staff_id=e.actor_staff_id AND a.call_ref IS NOT NULL
+        AND a.contact_revision_id=(SELECT c2.id FROM foundation.request_contact_revisions c2
+          WHERE c2.request_id=e.request_id AND c2.revision<=e.resulting_version
+          ORDER BY c2.revision DESC LIMIT 1))))
+)`;
+
 /** Requires aliases e/r. Use the channel branch only on an admitted P07 schema. */
 export function requestEffectHistorySql(hasChannelRequests: boolean): string {
   return hasChannelRequests
-    ? `CASE WHEN e.actor_type='C' THEN ${CHANNEL_CREATE_HISTORY_COMPLETE} ELSE ${REQUEST_PHONE_HISTORY_COMPLETE} END`
+    ? `CASE WHEN e.actor_type='C' THEN ${CHANNEL_CREATE_HISTORY_COMPLETE} ELSE (${REQUEST_PHONE_HISTORY_COMPLETE} AND ${P07_NON_C_EFFECT_COMPLETE}) END`
     : REQUEST_PHONE_HISTORY_COMPLETE;
 }
 

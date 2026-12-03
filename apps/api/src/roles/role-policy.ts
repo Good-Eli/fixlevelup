@@ -111,6 +111,7 @@ export function permissionReplacement(body: unknown): PermissionReplacement {
   const revokeP05: P05Capability[] = [];
   for (const item of raw) {
     if (!isP05Capability(item) || revokeP05.includes(item)) { throw new BadRequestException(); }
+    if (isDerivedOnlyCapability(item)) { throw new DerivedOnlyGrantError(); }
     revokeP05.push(item);
   }
   return { grants, revokeP05 };
@@ -137,6 +138,8 @@ export function catalogEntry(row: { code: string; description: string; module: s
     return { ...row, code: row.code, scope: scopes[0], scopes };
   }
   if (isP05Capability(row.code)) {
+    // Derived-only capabilities are automatic per-city grants and never enter the role editor catalog.
+    if (isDerivedOnlyCapability(row.code)) { return null; }
     // The whole P05 contract lives in the exact `requests` module and is never protected.
     if (row.protected || row.module !== P05_MODULE) { return null; }
     const scopes = P05_SCOPE_CONTRACT[row.code];
@@ -161,6 +164,9 @@ export function checkReplacement(actor: AccessView, target: EffectiveRole, catal
   // target reasoning: the refusal names the rule, not a delegation the actor lacks.
   for (const grant of desired) {
     if (isDerivedOnlyCapability(grant.code)) { throw new DerivedOnlyGrantError(); }
+  }
+  for (const code of revokeP05) {
+    if (isDerivedOnlyCapability(code)) { throw new DerivedOnlyGrantError(); }
   }
   const targetAdmin = isSystemAdmin(target);
   if (targetAdmin && PROTECTED_CAPABILITIES.some((code) => !desired.some((g) => g.code === code))) { throw new ForbiddenException(); }

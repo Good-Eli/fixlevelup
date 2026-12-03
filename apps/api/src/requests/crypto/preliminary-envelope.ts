@@ -111,8 +111,15 @@ const MAX_PLAINTEXT_BYTES = 60000;
 /** The AAD domain of this envelope; deliberately NOT `p05/payload/v1`. */
 export const PRELIMINARY_AAD_DOMAIN = 'p05/preliminary/v1';
 const PRELIMINARY_WRAP_DOMAIN = 'p05/preliminary-wrap/v1';
+export const PRELIMINARY_SCHEMA = 'foundation';
+export const PRELIMINARY_KIND = 'PRELIMINARY';
 /** The format version of the envelope itself, persisted on the row. */
 export const PRELIMINARY_FORMAT_VERSION = 1;
+
+export interface PreliminaryEnvelopePort {
+  seal(ring: KeyringConfig, ref: PreliminaryEnvelopeRef, draft: PreliminaryDraft): SealedPreliminary;
+  open(ring: KeyringConfig, ref: PreliminaryEnvelopeRef, sealed: SealedPreliminary): PreliminaryDraft;
+}
 
 export type PreliminaryEnvelopeErrorCode = 'TAMPERED' | 'MISSING_KEY' | 'UNKNOWN_KEY' | 'MALFORMED'
   | 'DOMAIN_MISMATCH';
@@ -153,6 +160,8 @@ export interface PreliminaryEnvelopeRef {
   readonly preliminaryId: string;
   readonly cityId: string;
   readonly environment: string;
+  readonly schema?: string;
+  readonly kind?: string;
 }
 
 function component(value: string): string {
@@ -162,17 +171,24 @@ function component(value: string): string {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
 function aadOf(ref: PreliminaryEnvelopeRef): string {
+  const schema = ref.schema ?? PRELIMINARY_SCHEMA;
+  const kind = ref.kind ?? PRELIMINARY_KIND;
   if (!UUID.test(ref.preliminaryId) || !UUID.test(ref.cityId)
+    || schema !== PRELIMINARY_SCHEMA || kind !== PRELIMINARY_KIND
     || ref.environment.length < 1 || ref.environment.length > 24) {
     throw new PreliminaryEnvelopeError('MALFORMED');
   }
-  return [PRELIMINARY_AAD_DOMAIN, component(ref.environment), component(ref.cityId),
-    component(ref.preliminaryId), component(String(PRELIMINARY_FORMAT_VERSION))].join('/');
+  return [PRELIMINARY_AAD_DOMAIN, component(ref.environment), component(schema), component(kind),
+    component(ref.preliminaryId), component(ref.cityId),
+    component(String(PRELIMINARY_FORMAT_VERSION))].join('/');
 }
 
 function wrapAadOf(ref: PreliminaryEnvelopeRef, keyId: string): string {
-  return [PRELIMINARY_WRAP_DOMAIN, component(ref.environment), component(ref.cityId),
-    component(ref.preliminaryId), component(String(PRELIMINARY_FORMAT_VERSION)), component(keyId)].join('/');
+  const schema = ref.schema ?? PRELIMINARY_SCHEMA;
+  const kind = ref.kind ?? PRELIMINARY_KIND;
+  return [PRELIMINARY_WRAP_DOMAIN, component(ref.environment), component(schema), component(kind),
+    component(ref.preliminaryId), component(ref.cityId),
+    component(String(PRELIMINARY_FORMAT_VERSION)), component(keyId)].join('/');
 }
 
 function encrypt(key: Buffer, nonce: Buffer, plaintext: Buffer, aad: string): { ciphertext: Buffer;
@@ -250,7 +266,9 @@ function parseDraft(plaintext: Buffer): PreliminaryDraft {
   if (!value || typeof value !== 'object') { throw new PreliminaryEnvelopeError('MALFORMED'); }
   const draft = value as Record<string, unknown>;
   const keys = ['appliance', 'fault', 'address', 'preferredWindows', 'noCall', 'consent'] as const;
-  if (Object.keys(draft).length !== keys.length) { throw new PreliminaryEnvelopeError('MALFORMED'); }
+  if (Object.keys(draft).length !== keys.length || keys.some((key) => !Object.hasOwn(draft, key))) {
+    throw new PreliminaryEnvelopeError('MALFORMED');
+  }
   if (typeof draft['noCall'] !== 'boolean' || !Array.isArray(draft['preferredWindows'])) {
     throw new PreliminaryEnvelopeError('MALFORMED');
   }
@@ -258,7 +276,11 @@ function parseDraft(plaintext: Buffer): PreliminaryDraft {
   const consent = draft['consent'];
   if (!consent || typeof consent !== 'object') { throw new PreliminaryEnvelopeError('MALFORMED'); }
   const consentRecord = consent as Record<string, unknown>;
-  if (typeof consentRecord['documentVersionId'] !== 'string' || typeof consentRecord['evidenceId'] !== 'string') {
+  const consentKeys = ['documentVersionId', 'evidenceId'] as const;
+  if (Object.keys(consentRecord).length !== consentKeys.length
+    || consentKeys.some((key) => !Object.hasOwn(consentRecord, key))
+    || typeof consentRecord['documentVersionId'] !== 'string'
+    || typeof consentRecord['evidenceId'] !== 'string') {
     throw new PreliminaryEnvelopeError('MALFORMED');
   }
   return Object.freeze({

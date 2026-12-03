@@ -11,11 +11,11 @@
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
-  PRELIMINARY_AAD_DOMAIN, PreliminaryEnvelopeError, codeDigestFor, codeMatches,
-  isWellFormedCode, issuePreliminaryCode, normalizeCode, openPreliminaryDraft,
+  PRELIMINARY_AAD_DOMAIN, PRELIMINARY_KIND, PRELIMINARY_SCHEMA, PreliminaryEnvelopeError, codeDigestFor,
+  codeMatches, isWellFormedCode, issuePreliminaryCode, normalizeCode, openPreliminaryDraft,
   sealPreliminaryDraft,
 } from '../src/requests/crypto/preliminary-envelope.js';
-import type { PreliminaryDraft } from '../src/requests/crypto/preliminary-envelope.js';
+import type { PreliminaryDraft, PreliminaryEnvelopePort } from '../src/requests/crypto/preliminary-envelope.js';
 import type { KeyringConfig } from '../src/requests/crypto/keyring.js';
 import { ringKeys } from '../src/requests/crypto/keyring.js';
 import { readPreliminaryCursor, writePreliminaryCursor } from '../src/requests/intake/preliminary.js';
@@ -152,6 +152,30 @@ describe('P07-03b preliminary envelope', () => {
     const keys = ring();
     expect(() => sealPreliminaryDraft(keys, { ...REF, preliminaryId: 'not-a-uuid' }, DRAFT))
       .toThrow(PreliminaryEnvelopeError);
+    expect(() => sealPreliminaryDraft(keys, { ...REF, schema: 'public' }, DRAFT))
+      .toThrow(PreliminaryEnvelopeError);
+    expect(() => sealPreliminaryDraft(keys, { ...REF, kind: 'OTHER' }, DRAFT))
+      .toThrow(PreliminaryEnvelopeError);
+  });
+
+  it('binds schema and kind in AAD, supports 24-char environment and rejects partial drafts', () => {
+    const keys = ring();
+    const port: PreliminaryEnvelopePort = { seal: sealPreliminaryDraft, open: openPreliminaryDraft };
+    const longEnvRef = { ...REF, environment: 'E'.repeat(24), schema: PRELIMINARY_SCHEMA, kind: PRELIMINARY_KIND };
+    const sealed = port.seal(keys, longEnvRef, DRAFT);
+    expect(sealed.aadContext).toContain(`:${PRELIMINARY_SCHEMA}/`);
+    expect(sealed.aadContext).toContain(`:${PRELIMINARY_KIND}/`);
+    expect(sealed.aadContext.length).toBeGreaterThan(128);
+    expect(sealed.aadContext.length).toBeLessThanOrEqual(256);
+    expect(port.open(keys, longEnvRef, sealed)).toEqual(DRAFT);
+    expect(() => port.open(keys, { ...longEnvRef, schema: 'other' }, sealed)).toThrow(PreliminaryEnvelopeError);
+    expect(() => port.open(keys, { ...longEnvRef, kind: 'OTHER' }, sealed)).toThrow(PreliminaryEnvelopeError);
+
+    const missingKey = port.seal(keys, REF, {
+      appliance: DRAFT.appliance, fault: DRAFT.fault, address: DRAFT.address,
+      preferredWindows: DRAFT.preferredWindows, noCall: DRAFT.noCall, extra: true,
+    } as unknown as PreliminaryDraft);
+    expect(() => port.open(keys, REF, missingKey)).toThrow(PreliminaryEnvelopeError);
   });
 });
 
