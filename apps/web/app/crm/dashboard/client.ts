@@ -1,5 +1,5 @@
 import { boundedResponseText } from '../access/p0305-client';
-import { readRegistryItem, request } from '../requests/client';
+import { readCompactRequestItem, request } from '../requests/client';
 import {
   isSnapshotOffset, readyKeys, readyMetrics, snapshotCapacity, snapshotHref, snapshotPageSize, snapshotUuid, unavailableMetrics, uuid,
 } from './metrics';
@@ -71,7 +71,7 @@ function validateAppliedFilters(key: ReadyMetric, value: unknown, dayFrom: strin
 function readDashboardData(value: unknown) {
   const { snapshotId, asOf, definitionsVersion, cityId, cityVersionId, timezone, localDay, metrics } = object(value,
     ['snapshotId', 'asOf', 'definitionsVersion', 'cityId', 'cityVersionId', 'timezone', 'localDay', 'metrics']);
-  if (typeof snapshotId !== 'string' || !snapshotUuid.test(snapshotId) || definitionsVersion !== 'p06-v1'
+  if (typeof snapshotId !== 'string' || !snapshotUuid.test(snapshotId) || definitionsVersion !== 'p07-v1'
     || typeof cityId !== 'string' || !uuid.test(cityId) || typeof cityVersionId !== 'string' || !uuid.test(cityVersionId)
     || typeof timezone !== 'string') {
     invalidResponse();
@@ -140,7 +140,7 @@ export async function readSnapshot(query: SnapshotQuery, signal: AbortSignal) {
     || nextOffset !== (remaining > snapshotPageSize ? offset + snapshotPageSize : null)) {
     invalidResponse();
   }
-  const rows = items.map(readRegistryItem);
+  const rows = items.map(readCompactRequestItem);
   if (new Set(rows.map(row => row.id)).size !== rows.length) { invalidResponse(); }
   return { snapshot: context, items: rows, offset, nextOffset, refreshed };
 }

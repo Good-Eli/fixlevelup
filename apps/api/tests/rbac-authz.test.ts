@@ -2,7 +2,7 @@ import { ConflictException } from '@nestjs/common';
 import { describe, expect, it } from 'vitest';
 import type { Capability, GeoCapability, Scope } from '../src/authz/capability.js';
 import {
-  GEO_CAPABILITIES, GEO_SCOPE_CONTRACT, GLOBAL_SCOPE, isCapability, isGeoCapability, isPermissionCode,
+  CHANNEL_ADMIN_CAPABILITIES, GEO_CAPABILITIES, GEO_SCOPE_CONTRACT, GLOBAL_SCOPE, isCapability, isGeoCapability, isPermissionCode,
   isP04Capability, isP05Capability, P03_CAPABILITIES, P04_CAPABILITIES, P05_CAPABILITIES, PERMISSION_CONTRACT, PERMISSION_CODES,
   PROTECTED_CAPABILITIES, scopeMatches, STAFF_CAPABILITIES, staffScope,
 } from '../src/authz/capability.js';
@@ -18,6 +18,10 @@ describe('server permission contracts are not grants', () => {
       'staff.geography.read', 'staff.geography.manage']);
     expect(P03_CAPABILITIES).toHaveLength(18);
     expect(new Set(PERMISSION_CODES).size).toBe(53);
+    // P07-06a: the ten human channels.* codes are a separate contract, never PermissionCode.
+    expect(CHANNEL_ADMIN_CAPABILITIES).toHaveLength(10);
+    expect(CHANNEL_ADMIN_CAPABILITIES.some((code) => isPermissionCode(code)
+      || (PERMISSION_CODES as readonly string[]).includes(code))).toBe(false);
     expect(P04_CAPABILITIES).toEqual(['catalog.read', 'catalog.manage', 'pricing.rules.read', 'pricing.rules.manage',
       'pricing.read', 'pricing.manage', 'content.externalreviews.read', 'content.externalreviews.manage', 'content.externalreviews.publish']);
     expect(P04_CAPABILITIES.every((code) => isPermissionCode(code) && isP04Capability(code)
@@ -339,6 +343,22 @@ describe('inspectAccess projects individual geography grants for the UI', () => 
       ] }]);
     const view = await fx.service.inspectAccess(web);
     expect(view.geoPermissions).toEqual([{ code: 'geography.read', scope: 'GLOBAL' }]);
+  });
+  it('gates the P07-06a channels.* load of ADMIN on the 042 marker in inspectAccess and role writes', async () => {
+    const channelQuery = { contains: 'p.module=$3', rows: [{ code: 'channels.options.publish' }] };
+    const marked = (role: typeof adminRole | typeof managerRole, grants: { code: string; scope: string; protected?: boolean }[]) => ({
+      contains: 'FROM foundation.staff s', rows: policyRows(role, grants).map(row => ({ ...row, p07_admin_present: true })),
+    });
+    // Without the marker (S0/S3) the strict driver would fail on any extra statement.
+    const legacy = pool([...webIdentity('ADMIN'), { contains: 'FROM foundation.staff s', rows: policyRows(adminRole) }, bootstrapEmpty]);
+    expect(await legacy.service.inspectAccess(web)).not.toHaveProperty('channelPermissions');
+    const admin = pool([...webIdentity('ADMIN'), marked(adminRole, [{ code: 'roles.permissions.manage', scope: 'GLOBAL', protected: true }]),
+      bootstrapEmpty, channelQuery]);
+    expect((await admin.service.inspectAccess(web)).channelPermissions).toEqual(['channels.options.publish']);
+    await expect(admin.service.authorizeForWrite(web, 'roles.permissions.manage', GLOBAL_SCOPE,
+      ctx => Promise.resolve(ctx.channelPermissions))).resolves.toEqual(['channels.options.publish']);
+    const manager = pool([...webIdentity('MANAGER'), marked(managerRole, []), bootstrapEmpty]);
+    expect(await manager.service.inspectAccess(web)).not.toHaveProperty('channelPermissions');
   });
 });
 

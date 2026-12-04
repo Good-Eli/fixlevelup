@@ -115,6 +115,14 @@ describe('P03 authorization on one locked transaction', () => {
     expect(sql).not.toContain('staff_bootstrap_marker');
   });
 
+  it('probes migration 042 in the same policy lookup and never loads channels.* without it (P07-06a)', async () => {
+    const { auth, statements } = fixture({ mayEditRoles: true });
+    await expect(auth.inspectAccess(crm)).resolves.not.toHaveProperty('channelPermissions');
+    expect(statements.find((item) => item.startsWith('SELECT r.id, r.code, r.role_type')))
+      .toContain("to_regclass('foundation.channel_admin_command_results') IS NOT NULL AS p07_admin_present");
+    expect(statements.some((item) => item.includes('p.module=$3'))).toBe(false);
+  });
+
   it.each(['read', 'write'] as const)('checks the session clock after the last %s result and rolls back expired proof', async (mode) => {
     const { auth, statements } = fixture({ grants: [grant('content.read', 'GLOBAL')], expiresAfterCallback: true });
     await expect(auth.withP03(crm, mode, ['content.read'], company, async ({ client }) => {

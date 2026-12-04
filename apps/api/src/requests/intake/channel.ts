@@ -46,6 +46,7 @@ import type { EffectReceipt } from './effects.js';
 import { writeEffect } from './effects.js';
 import type { RequestRow } from './store.js';
 import { lockConsent } from './basis.js';
+import { lockConnectionShared, readConnectionGate } from './channel-availability.js';
 
 /** Space of the command lock; the number lock has its own (`734307`). */
 export const CHANNEL_COMMAND_LOCK_SPACE = 705024;
@@ -86,11 +87,10 @@ export interface ChannelConnection {
  * configuration defect, not a customer action, and it fails closed.
  */
 export async function lockConnection(client: PoolClient, context: P07ChannelContext): Promise<ChannelConnection> {
-  await client.query('SELECT pg_advisory_xact_lock_shared(foundation.p07_connection_lock_key($1::uuid))',
-    [context.connectionId]);
-  const { rows: [row] } = await client.query<{ id: string; provider: string; environment: string; state: string }>(
-    'SELECT id,provider,environment,state FROM foundation.channel_connections WHERE id=$1', [context.connectionId]);
-  if (!row || row.state !== 'ACTIVE') { return deny('CHANNEL_NOT_READY'); }
+  await lockConnectionShared(client, context.connectionId);
+  // P07-06 §4.4 п.6: `maintenance = true` closes admission exactly like SUSPENDED.
+  const row = await readConnectionGate(client, context.connectionId);
+  if (!row || row.state !== 'ACTIVE' || row.maintenance) { return deny('CHANNEL_NOT_READY'); }
   if (row.provider !== context.provider || row.environment !== context.environment) { return deny('CHANNEL_NOT_READY'); }
   return { id: row.id, provider: context.provider, environment: row.environment };
 }
@@ -107,11 +107,9 @@ export async function lockConnection(client: PoolClient, context: P07ChannelCont
  */
 export async function lockReadingConnection(client: PoolClient,
   context: P07ChannelContext): Promise<ChannelConnection> {
-  await client.query('SELECT pg_advisory_xact_lock_shared(foundation.p07_connection_lock_key($1::uuid))',
-    [context.connectionId]);
-  const { rows: [row] } = await client.query<{ id: string; provider: string; environment: string; state: string }>(
-    'SELECT id,provider,environment,state FROM foundation.channel_connections WHERE id=$1', [context.connectionId]);
-  if (!row || row.state !== 'ACTIVE') { return deny('NOT_FOUND'); }
+  await lockConnectionShared(client, context.connectionId);
+  const row = await readConnectionGate(client, context.connectionId);
+  if (!row || row.state !== 'ACTIVE' || row.maintenance) { return deny('NOT_FOUND'); }
   if (row.provider !== context.provider || row.environment !== context.environment) { return deny('NOT_FOUND'); }
   return { id: row.id, provider: context.provider, environment: row.environment };
 }
@@ -290,39 +288,69 @@ export async function resolveIdentity(client: PoolClient, input: {
 export interface Binding {
   readonly id: string;
   readonly identityId: string;
+  readonly version: number;
   readonly mode: 'ALLOWED' | 'CONSENT_REQUIRED' | 'LOCAL_ONLY';
+}
+
+/**
+ * Single binding-version allocator for all binding creation paths (04c §4.2).
+ * Must be called under `p07_endpoint_lock_key(connectionId, subject)`.
+ */
+export async function allocateBindingVersion(client: PoolClient, endpointId: string): Promise<number> {
+  const { rows: [row] } = await client.query<{ version: number }>(
+    `SELECT coalesce(max(binding_version), 0) + 1 AS version
+       FROM foundation.endpoint_bindings
+      WHERE endpoint_id = $1`,
+    [endpointId],
+  );
+  return row?.version ?? 1;
 }
 
 /** §5.2: the endpoint's active binding, created on first contact with its mode. */
 export async function resolveBinding(client: PoolClient, input: {
   readonly id: string; readonly endpointId: string; readonly identityId: string; readonly provider: P07Provider;
 }): Promise<Binding> {
-  const { rows: [binding] } = await client.query<{ id: string; identity_id: string; cross_channel_mode: string }>(
-    `SELECT id,identity_id,cross_channel_mode FROM foundation.endpoint_bindings
+  const { rows: [binding] } = await client.query<{
+    id: string; identity_id: string; binding_version: number; cross_channel_mode: string;
+  }>(
+    `SELECT id,identity_id,binding_version,cross_channel_mode FROM foundation.endpoint_bindings
       WHERE endpoint_id=$1 AND state='ACTIVE' FOR UPDATE`, [input.endpointId]);
   if (binding) {
     if (binding.identity_id !== input.identityId) { return deny('IDENTITY_CONFLICT'); }
-    return { id: binding.id, identityId: binding.identity_id, mode: binding.cross_channel_mode as Binding['mode'] };
+    return {
+      id: binding.id,
+      identityId: binding.identity_id,
+      version: binding.binding_version,
+      mode: binding.cross_channel_mode as Binding['mode'],
+    };
   }
   const spec = BINDING_MODE[input.provider];
+  const version = await allocateBindingVersion(client, input.endpointId);
   const { rows: [created] } = await client.query<{ id: string }>(`INSERT INTO foundation.endpoint_bindings
       (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis)
-    VALUES ($1,$2,$3,1,'ACTIVE',$4,$5) ON CONFLICT DO NOTHING RETURNING id`,
-  [input.id, input.endpointId, input.identityId, spec.mode, spec.basis]);
+    VALUES ($1,$2,$3,$4,'ACTIVE',$5,$6) ON CONFLICT DO NOTHING RETURNING id`,
+  [input.id, input.endpointId, input.identityId, version, spec.mode, spec.basis]);
   if (!created) {
     // The active-endpoint index refused a second ACTIVE binding for this endpoint.
     return deny('IDENTITY_CONFLICT');
   }
-  return { id: created.id, identityId: input.identityId, mode: spec.mode };
+  return { id: created.id, identityId: input.identityId, version, mode: spec.mode };
 }
 
 /** The reading side of §5.2: the binding plus its mode, locked for the whole read. */
 export async function lockReadingBinding(client: PoolClient, endpointId: string): Promise<Binding> {
-  const { rows: [row] } = await client.query<{ id: string; identity_id: string; cross_channel_mode: string }>(
-    `SELECT id,identity_id,cross_channel_mode FROM foundation.endpoint_bindings
+  const { rows: [row] } = await client.query<{
+    id: string; identity_id: string; binding_version: number; cross_channel_mode: string;
+  }>(
+    `SELECT id,identity_id,binding_version,cross_channel_mode FROM foundation.endpoint_bindings
       WHERE endpoint_id=$1 AND state='ACTIVE' FOR SHARE`, [endpointId]);
   if (!row) { return deny('BINDING_REVOKED'); }
-  return { id: row.id, identityId: row.identity_id, mode: row.cross_channel_mode as Binding['mode'] };
+  return {
+    id: row.id,
+    identityId: row.identity_id,
+    version: row.binding_version,
+    mode: row.cross_channel_mode as Binding['mode'],
+  };
 }
 
 export interface ChannelProofRow {
@@ -348,13 +376,16 @@ export async function recordProof(client: PoolClient, input: {
     ON CONFLICT (connection_id,endpoint_id,payload_sha256) DO NOTHING`,
   [input.id, input.connectionId, input.endpointId, input.method, input.number.digest, input.payloadSha256,
     input.senderLinkKind, input.issuedAt, input.receivedAt, input.validUntil]);
-  const { rows: [row] } = await client.query<ChannelProofRow & { number_digest: Buffer }>(`SELECT id,state,number_digest FROM foundation.channel_proofs
-    WHERE connection_id=$1 AND endpoint_id=$2 AND payload_sha256=$3`,
+  const { rows: [row] } = await client.query<ChannelProofRow & { number_digest: Buffer; consumed_externally: boolean }>(`
+    SELECT cp.id,cp.state,cp.number_digest,
+      EXISTS (SELECT 1 FROM foundation.channel_proof_consumptions cpc WHERE cpc.proof_id=cp.id) AS consumed_externally
+    FROM foundation.channel_proofs cp
+    WHERE cp.connection_id=$1 AND cp.endpoint_id=$2 AND cp.payload_sha256=$3`,
   [input.connectionId, input.endpointId, input.payloadSha256]);
   if (!row || !row.number_digest.equals(input.number.digest)) { return deny('CHANNEL_PROOF_REQUIRED'); }
-  if (row.state === 'CONSUMED') { return deny('CHANNEL_PROOF_REQUIRED'); }
+  if (row.state === 'CONSUMED' || row.consumed_externally) { return deny('CHANNEL_PROOF_REQUIRED'); }
   if (row.state === 'EXPIRED') { return deny('CHANNEL_PROOF_STALE'); }
-  return row;
+  return { id: row.id, state: row.state };
 }
 
 /**
@@ -450,14 +481,25 @@ export async function resolveChannelSource(client: PoolClient, provider: P07Prov
  * a legitimate retry a false `IDEMPOTENCY_KEY_REUSED`. `consent.documentVersionId`
  * stays, because a new edition of the legal text is a change of basis, not a retry.
  */
-export function channelFingerprintBody(form: P07ChannelForm): Readonly<Record<string, unknown>> {
-  return Object.freeze({
+export function channelFingerprintBody(
+  form: P07ChannelForm,
+  draft?: { readonly draftId: string; readonly attachmentIntentIds?: readonly string[] },
+): Readonly<Record<string, unknown>> {
+  const base = {
     appliance: form.appliance,
     fault: form.fault,
     address: form.address,
     preferredWindows: form.preferredWindows ?? [],
     noCall: form.noCall,
     consent: { documentVersionId: form.consent.documentVersionId },
+  };
+  if (draft === undefined) {
+    return Object.freeze(base);
+  }
+  return Object.freeze({
+    ...base,
+    draftId: draft.draftId,
+    attachmentIntentIds: [...(draft.attachmentIntentIds ?? [])].sort(),
   });
 }
 
@@ -484,9 +526,10 @@ export interface ChannelSubmitPorts {
   /** The immutable workflow package of the channel path. */
   readonly policyId: string;
   /** The versioned Б3 inactivity policy of this composition (contract §3.3). */
-  readonly activityPolicy: () => import('../identity/continuation.js').ActivityPolicy;
+  readonly activityPolicy: import('../identity/continuation.js').ActivityPolicyPort;
   /** §3.5: the trusted ownership basis, when the composition has one. */
   readonly ownership?: import('../identity/continuation.js').OwnershipBasisPort;
+  readonly revocationGate?: import('../../history/revocation/reconciler.js').RevocationRuntimeGate;
   readonly city: (client: PoolClient) => Promise<SingleCityContext>;
   readonly workflow: (client: PoolClient, policyId: string) => Promise<string>;
   /** `decision.target` for `CreateRepair` by actor `C`; `null` means not executable. */
@@ -515,18 +558,30 @@ export async function applyChannelSubmit(client: PoolClient, ports: ChannelSubmi
   submit: {
     readonly channel: P07ChannelContext; readonly proof: P07ChannelProof;
     readonly idempotencyKey: string; readonly form: P07ChannelForm;
+    readonly draftId?: string; readonly attachmentIntentIds?: readonly string[];
   }): Promise<ChannelSubmitOutcome> {
   const command: CommandName = 'CreateRepair';
+  const draftMeta = submit.draftId === undefined
+    ? undefined
+    : {
+        draftId: submit.draftId,
+        ...(submit.attachmentIntentIds === undefined ? {} : { attachmentIntentIds: submit.attachmentIntentIds }),
+      };
   const commandIdentity = (endpointId: string) => ({
     actor: { kind: 'C', id: endpointId } as const, command, key: submit.idempotencyKey,
-    target: null, match: null, body: channelFingerprintBody(submit.form),
+    target: null, match: null, body: channelFingerprintBody(submit.form, draftMeta),
   });
+  if (submit.draftId !== undefined) {
+    // Step 0: file_runtime_epochs FOR SHARE BEFORE lockConnection.
+    await client.query(`SELECT epoch FROM foundation.file_runtime_epochs FOR SHARE`);
+  }
   // 5. Serialise on the connection and on the command, then read the receipt.
   const connection = await lockConnection(client, submit.channel);
   await lockChannelCommand(client, { connectionId: connection.id, subject: submit.channel.subject,
     operation: command, key: submit.idempotencyKey });
   const replay = await findChannelEvent(client, connection.id, submit.channel.subject, submit.idempotencyKey);
   if (replay) {
+    if (ports.revocationGate) { await ports.revocationGate.assertRuntimeReady(client); }
     // §4.3 step 6: an endpoint or binding revoked after the original command must not
     // receive its result through the replay path. Liveness is checked BEFORE the
     // content comparison, because "your key was reused with different content" is
@@ -535,6 +590,15 @@ export async function applyChannelSubmit(client: PoolClient, ports: ChannelSubmi
     if (!live) { return deny('NOT_FOUND'); }
     const receipt = await checkedReceipt(client, live, replay.id, true);
     return { replayed: true, receipt: replayReceipt(ports.ring, commandIdentity(replay.endpoint_id), receipt) };
+  }
+  if (submit.draftId !== undefined) {
+    return applyChannelDraftSubmit(client, ports, connection, commandIdentity, {
+      channel: submit.channel,
+      idempotencyKey: submit.idempotencyKey,
+      form: submit.form,
+      draftId: submit.draftId,
+      attachmentIntentIds: submit.attachmentIntentIds ?? [],
+    });
   }
   // 6–10. The P07-02 decision (contract §3.2–§3.5): the proof is checked against this
   //     context and method, the number/endpoint locks are taken in the global order, and
@@ -545,6 +609,7 @@ export async function applyChannelSubmit(client: PoolClient, ports: ChannelSubmi
   //     resolver runs without one (§3.7) — the replay path above already answered.
   const decision = await decideContinuation(client, {
     ring: ports.ring, keySlots: ports.keySlots, activityPolicy: ports.activityPolicy,
+    ...(ports.revocationGate === undefined ? {} : { revocationGate: ports.revocationGate }),
     // §3.5: the trusted basis is part of the RULES, so А2 must use it too — otherwise a new
     // account could create a request in an ambiguous ownership state that the standalone
     // command would have isolated.
@@ -606,6 +671,270 @@ export async function applyChannelSubmit(client: PoolClient, ports: ChannelSubmi
   return { replayed: false, receipt };
 }
 
+async function applyChannelDraftSubmit(
+  client: PoolClient,
+  ports: ChannelSubmitPorts,
+  connection: { readonly id: string; readonly provider: P07Provider },
+  commandIdentity: (endpointId: string) => {
+    readonly actor: { readonly kind: 'C'; readonly id: string };
+    readonly command: CommandName;
+    readonly key: string;
+    readonly target: null;
+    readonly match: null;
+    readonly body: Readonly<Record<string, unknown>>;
+  },
+  input: {
+    readonly channel: P07ChannelContext;
+    readonly idempotencyKey: string;
+    readonly form: P07ChannelForm;
+    readonly draftId: string;
+    readonly attachmentIntentIds: readonly string[];
+  },
+): Promise<ChannelSubmitOutcome> {
+  if (ports.revocationGate) { await ports.revocationGate.assertRuntimeReady(client); }
+  // Step 2b + 3: endpoint lock & lookup (Step 0 file_runtime_epochs already acquired in applyChannelSubmit).
+  const endpoint = await lockChannelEndpoint(client, {
+    id: randomUUID(),
+    connectionId: connection.id,
+    subject: input.channel.subject,
+  });
+  // Step 4: active endpoint_binding FOR UPDATE.
+  const { rows: [binding] } = await client.query<{ id: string; identity_id: string }>(`
+    SELECT id, identity_id
+      FROM foundation.endpoint_bindings
+     WHERE endpoint_id = $1::uuid AND state = 'ACTIVE'
+       AND NOT EXISTS (
+         SELECT 1 FROM foundation.restore_unresolved_scopes u
+          WHERE u.scope_kind = 'BINDING' AND u.scope_id = endpoint_bindings.id
+       )
+     FOR UPDATE`,
+  [endpoint.id]);
+  if (!binding) { return deny('NOT_FOUND'); }
+
+  // Step 5: identity advisory lock.
+  const { lockIdentityKeys } = await import('../identity/continuation.js');
+  await lockIdentityKeys(client, [binding.identity_id]);
+
+  // Step 6: CROSS_CHANNEL_IDENTITY FOR SHARE (never lock legal_documents[REQUEST_PROCESSING] after endpoint_bindings).
+  await client.query(`
+    SELECT id FROM foundation.legal_documents
+     WHERE purpose = 'CROSS_CHANNEL_IDENTITY' AND kind = 'CONSENT_FORM'
+     FOR SHARE`);
+
+  // Step 9: lock draft FOR UPDATE.
+  const { rows: [draft] } = await client.query<{
+    id: string;
+    identity_id: string;
+    endpoint_id: string;
+    binding_id: string;
+    consent_id: string;
+    proof_id: string;
+    state: string;
+    expired: boolean;
+  }>(`
+    SELECT id, identity_id, endpoint_id, binding_id, consent_id, proof_id, state,
+           (expires_at <= clock_timestamp()) AS expired
+      FROM foundation.client_intake_draft
+     WHERE id = $1::uuid
+     FOR UPDATE`,
+  [input.draftId]);
+  if (!draft || draft.endpoint_id !== endpoint.id || draft.identity_id !== binding.identity_id
+    || draft.binding_id !== binding.id || draft.state !== 'OPEN' || draft.expired) {
+    return deny('NOT_FOUND');
+  }
+
+  // Verify draft consent_id is live on current legal_documents version.
+  const { rows: [consentOk] } = await client.query<{ ok: boolean }>(`
+    SELECT EXISTS (
+      SELECT 1
+        FROM foundation.consent_records c
+        JOIN foundation.legal_documents d ON d.id = c.document_id AND d.current_version_id = c.document_version_id
+       WHERE c.id = $1::uuid
+         AND c.channel_endpoint_id = $2::uuid
+         AND c.purpose = 'REQUEST_PROCESSING'
+         AND c.source = 'CHANNEL'
+         AND c.action = 'GIVEN'
+         AND c.document_version_id = $3::uuid
+         AND NOT EXISTS (SELECT 1 FROM foundation.consent_records r WHERE r.supersedes_id = c.id)
+         AND NOT EXISTS (SELECT 1 FROM foundation.restore_unresolved_scopes u WHERE u.scope_kind = 'CONSENT' AND u.scope_id = c.id)
+    ) AS ok`,
+  [draft.consent_id, endpoint.id, input.form.consent.documentVersionId]);
+  if (!consentOk?.ok) { return deny('CONSENT_REQUIRED'); }
+
+  // Verify draft proof_id is FRESH, reserved for INTAKE_DRAFT, and identity still holds open number period.
+  const { rows: [proofRow] } = await client.query<{
+    id: string;
+    number_digest: Buffer;
+    digest_valid: boolean;
+  }>(`
+    SELECT p.id, p.number_digest,
+           (p.state = 'FRESH' AND p.endpoint_id = $2::uuid
+            AND EXISTS (
+              SELECT 1 FROM foundation.channel_proof_consumptions c
+               WHERE c.proof_id = p.id AND c.consumer_kind = 'INTAKE_DRAFT' AND c.consumer_id = $3::uuid
+            )
+            AND EXISTS (
+              SELECT 1 FROM foundation.phone_identity_numbers pin
+               WHERE pin.identity_id = $4::uuid
+                 AND pin.number_digest = p.number_digest
+                 AND pin.valid_to IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM foundation.restore_unresolved_scopes u WHERE u.scope_kind = 'NUMBER' AND u.scope_id = pin.id)
+            )) AS digest_valid
+      FROM foundation.channel_proofs p
+     WHERE p.id = $1::uuid
+     FOR UPDATE OF p`,
+  [draft.proof_id, endpoint.id, draft.id, binding.identity_id]);
+  if (!proofRow || !proofRow.digest_valid) { return deny('CHANNEL_PROOF_REQUIRED'); }
+
+  // Read & lock selected attachment intents in deterministic UUID order.
+  const selectedIds = [...input.attachmentIntentIds];
+  const sortedSelectedIds = [...selectedIds].sort();
+  const readyIntents: { id: string; file_id: string | null }[] = [];
+  if (sortedSelectedIds.length > 0) {
+    const { rows: intents } = await client.query<{
+      id: string;
+      draft_id: string | null;
+      state: string;
+      file_id: string | null;
+    }>(`
+      SELECT i.id, i.draft_id, i.state, p.file_id
+        FROM foundation.client_file_intents i
+        LEFT JOIN foundation.client_file_publications p ON p.intent_id = i.id
+       WHERE i.id = ANY($1::uuid[])
+       ORDER BY i.id ASC
+       FOR UPDATE OF i`,
+    [sortedSelectedIds]);
+    if (intents.length !== sortedSelectedIds.length) {
+      return deny('UNPROCESSABLE');
+    }
+    for (const intent of intents) {
+      if (intent.draft_id !== draft.id || intent.state === 'REJECTED' || intent.state === 'EXPIRED' || intent.state === 'CANCELLED') {
+        return deny('UNPROCESSABLE');
+      }
+      readyIntents.push({ id: intent.id, file_id: intent.file_id });
+    }
+  }
+
+  // Decrypt current phone number for request contact revision.
+  const { rows: [pinCell] } = await client.query<{
+    id: string;
+    number_nonce: Buffer;
+    number_cipher: Buffer;
+    number_tag: Buffer;
+    aad_context: string;
+  }>(`
+    SELECT id, number_nonce, number_cipher, number_tag, aad_context
+      FROM foundation.p07_read_identity_phone_cell($1::uuid)`,
+  [binding.identity_id]);
+  if (!pinCell) { return deny('CHANNEL_PROOF_REQUIRED'); }
+  const { openManagedPayload } = await import('../crypto/payload-cipher.js');
+  const pinRef = {
+    environment: ports.keySlots.environment,
+    requestId: binding.identity_id,
+    cellId: pinCell.id,
+    kind: 'IDENTITY_PHONE' as const,
+    revision: 1,
+  };
+  const pinWrap = await ports.keySlots.read(pinRef);
+  let phonePlaintext: Buffer | undefined;
+  let phoneE164: string;
+  try {
+    phonePlaintext = openManagedPayload(pinRef, ports.ring, {
+      nonce: pinCell.number_nonce,
+      ciphertext: pinCell.number_cipher,
+      authTag: pinCell.number_tag,
+      aadContext: pinCell.aad_context,
+    }, pinWrap);
+    const parsed = JSON.parse(phonePlaintext.toString('utf8')) as { number?: unknown };
+    if (typeof parsed.number !== 'string') { return deny('DEPENDENCY_UNAVAILABLE'); }
+    phoneE164 = parsed.number;
+  } finally {
+    phonePlaintext?.fill(0);
+  }
+
+  const city = await ports.city(client);
+  const source = await resolveChannelSource(client, connection.provider);
+  const workflow = await ports.workflow(client, ports.policyId);
+  const target = ports.target(workflow);
+  if (target === null) { return deny('CONFLICT'); }
+
+  // Step A: create request, aggregate, provenance, request_channel_origins.
+  const ids = {
+    contact: randomUUID(),
+    preference: randomUUID(),
+    address: randomUUID(),
+    appliance: randomUUID(),
+    assessment: null,
+  };
+  const { createRequestRow } = await import('./store.js');
+  const row = await createRequestRow(client, {
+    id: randomUUID(),
+    customerId: randomUUID(),
+    cityId: city.cityId,
+    cityVersionId: city.cityVersionId,
+    policyId: ports.policyId,
+    type: 'REPAIR',
+    status: target,
+    revisions: ids,
+  });
+  const contact = { name: p07ContactName(input.channel.displayName), phone: phoneE164 };
+  await ports.aggregate(client, { row, contact, form: input.form, timezone: city.timezone });
+  await client.query(
+    `INSERT INTO foundation.request_intake_provenance (request_id, source_entry_id, source_version_id) VALUES ($1, $2, $3)`,
+    [row.id, source.entryId, source.versionId],
+  );
+  await client.query(`
+    INSERT INTO foundation.request_channel_origins
+      (request_id, provider, connection_id, endpoint_id, identity_id, proof_id, consent_id, binding_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+  [row.id, connection.provider, connection.id, endpoint.id, binding.identity_id, draft.proof_id, draft.consent_id, draft.binding_id]);
+
+  // Step B (STRICTLY FIRST): transition client_intake_draft OPEN -> CONSUMED.
+  const draftConsumed = await client.query(`
+    UPDATE foundation.client_intake_draft
+       SET state = 'CONSUMED',
+           consumed_by_request_id = $2::uuid,
+           consumed_at = clock_timestamp(),
+           selected_intent_ids = $3::uuid[]
+     WHERE id = $1::uuid AND state = 'OPEN' AND expires_at > clock_timestamp()`,
+  [draft.id, row.id, selectedIds]);
+  if (draftConsumed.rowCount !== 1) { return deny('NOT_FOUND'); }
+
+  // Step C (STRICTLY SECOND): transition channel_proofs FRESH -> CONSUMED.
+  const proofConsumed = await client.query(`
+    UPDATE foundation.channel_proofs
+       SET state = 'CONSUMED', consumed_by_request_id = $2::uuid
+     WHERE id = $1::uuid AND state = 'FRESH'`,
+  [draft.proof_id, row.id]);
+  if (proofConsumed.rowCount !== 1) { return deny('CHANNEL_PROOF_REQUIRED'); }
+
+  // Step D: attach already-READY publications from selected_intent_ids.
+  for (const intent of readyIntents) {
+    if (intent.file_id !== null) {
+      await client.query(`
+        INSERT INTO foundation.request_client_files
+          (request_id, file_id, intent_id, attached_by_identity_id, attached_by_endpoint_id, state)
+        VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, 'LIVE')
+        ON CONFLICT DO NOTHING`,
+      [row.id, intent.file_id, intent.id, binding.identity_id, endpoint.id]);
+    }
+  }
+
+  await ports.search?.setContact(client, row, contact, false);
+  const eventId = randomUUID();
+  const receipt = await writeEffect(client, ports.ring, row, commandIdentity(endpoint.id), eventId, randomUUID());
+  await client.query(
+    `INSERT INTO foundation.request_call_policies (request_id, mode, source, event_id) VALUES ($1, $2, 'CUSTOMER_CHANNEL', $3)`,
+    [row.id, input.form.noCall ? 'DO_NOT_CALL' : 'UNSPECIFIED', eventId],
+  );
+  await touchIdentityActivity(client, binding.identity_id);
+  if (source.validUntil !== null) {
+    const { dbClock } = await import('./basis.js');
+    if (source.validUntil.getTime() <= (await dbClock(client)).getTime()) { return deny('CONFLICT'); }
+  }
+  return { replayed: false, receipt };
+}
+
 /**
  * §4.3 step 6 and §3.7: a replay answers only for an account that is still lawfully connected
  * to the history the stored receipt belongs to.
@@ -633,6 +962,11 @@ Pick<RequestRow, 'id' | 'row_version'> | undefined> {
       JOIN foundation.channel_endpoints e ON e.id=o.endpoint_id
       JOIN foundation.endpoint_bindings b ON b.endpoint_id=e.id AND b.state='ACTIVE'
       WHERE r.id=$1 AND e.id=$2 AND e.state='ACTIVE'
+        AND NOT EXISTS (
+          SELECT 1 FROM foundation.restore_unresolved_scopes u
+           WHERE (u.scope_kind='BINDING' AND u.scope_id=b.id)
+              OR (u.scope_kind='CONSENT' AND u.scope_id=o.consent_id)
+        )
         AND (b.identity_id=o.identity_id OR EXISTS (
           SELECT FROM binding_chain chain WHERE chain.binding_id=b.id
             AND chain.endpoint_id=e.id AND chain.prior_identity_id=o.identity_id

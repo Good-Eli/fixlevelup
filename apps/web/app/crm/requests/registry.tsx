@@ -81,7 +81,7 @@ function RequestSearch() {
         ? <>Показаны первые {result.items.length} совпадений.</> : <>Найдено заявок: {result.items.length}.</>}</p>}
     </div>
     {view && view !== 'pending' && 'error' in view && <p role="alert">{view.error}</p>}
-    {result && result.items.length > 0 && <RequestTable items={result.items}/>}
+    {result && result.items.length > 0 && <RequestTable items={result.items} showSource={false}/>}
   </section>;
 }
 
@@ -176,7 +176,7 @@ export default function Registry() {
       {view && 'error' in view && <div role="alert"><p>{view.error}</p>
         <button onClick={() => { open(new URLSearchParams(filters)); }}>Повторить с первой страницы</button></div>}
       {page?.items.length === 0 && <p role="status">Заявок по выбранным фильтрам нет.</p>}
-      {page && page.items.length > 0 && <RequestTable items={page.items}/>}
+      {page && page.items.length > 0 && <RequestTable items={page.items} showSource/>}
       {nextCursor && <button onClick={() => {
         const next = new URLSearchParams(filters);
         next.set('cursor', nextCursor);

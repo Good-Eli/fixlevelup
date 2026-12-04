@@ -3,6 +3,7 @@ import type { SingleCityContext } from '../../settings/geography/city-context.js
 import type { StaffEvidence } from '../intake/basis.js';
 import { deny } from '../intake/errors.js';
 import { livePhonePermission, readRegistryEvidence, registryBasisJoins, registryVisibilitySql, registryVisibleFields } from '../registry/store.js';
+import { callAllowedSql } from '../registry/basis.js';
 import type { RegistryItem, RegistryRow } from '../registry/store.js';
 import { DASHBOARD_CAPACITY, QUEUE_STATUSES } from './contract.js';
 import type { ReadyMetric } from './contract.js';
@@ -34,7 +35,7 @@ export function dashboardClockSql(instant: string, timezone: string) {
 }
 
 function activeCallback(hasChannelRequests: boolean) {
-  return `request.status='${QUEUE_STATUSES.callbackRequired[0]}' AND ${livePhonePermission} AND ${registryVisibilitySql(true, hasChannelRequests)}`;
+  return `request.status='${QUEUE_STATUSES.callbackRequired[0]}' AND ${livePhonePermission} AND ${registryVisibilitySql(true, hasChannelRequests)}${hasChannelRequests ? ` AND ${callAllowedSql('request')}` : ''}`;
 }
 const queueStatuses = [...QUEUE_STATUSES.newRequests,...QUEUE_STATUSES.awaitingChannel,...QUEUE_STATUSES.readyForAssignment];
 

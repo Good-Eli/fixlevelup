@@ -44,7 +44,8 @@ import type { PayloadKeySlots } from '../crypto/payload-key-directory.js';
 import type { RequestStatus } from '../workflow/registry.js';
 import { decide } from '../workflow/registry.js';
 import { decideContinuation } from '../identity/continuation.js';
-import type { ActivityPolicy, ContinuationState, OwnershipBasisPort } from '../identity/continuation.js';
+import type { ActivityPolicyPort, ContinuationState, OwnershipBasisPort } from '../identity/continuation.js';
+import type { RevocationRuntimeGate } from '../../history/revocation/reconciler.js';
 import { deny, RequestFailure } from './errors.js';
 import { lockConnection, lockNumber, recordChannelConsent, requireProof } from './channel.js';
 import type { ChannelConnection, ResolvedNumber } from './channel.js';
@@ -90,6 +91,8 @@ export interface PreliminaryConversion {
   readonly status: RequestStatus;
   readonly version: number;
   readonly eventId: string;
+  readonly contactRevisionId: string;
+  readonly commandEtag: string;
   readonly replayed: boolean;
 }
 
@@ -115,6 +118,7 @@ export interface PhoneBindingResult {
 export interface PreliminaryPorts {
   readonly ring: KeyringConfig;
   readonly keySlots: PayloadKeySlots;
+  readonly revocationGate?: RevocationRuntimeGate;
   /**
    * ENVELOPE namespace: the environment the keyring and the sealed drafts belong to.
    * It is the AAD of `sealPreliminaryDraft`/`openPreliminaryDraft` and the namespace of
@@ -129,7 +133,7 @@ export interface PreliminaryPorts {
    * so an envelope label can never be read as a platform fact.
    */
   readonly channelEnvironment: P07Environment;
-  readonly activityPolicy: () => ActivityPolicy;
+  readonly activityPolicy: ActivityPolicyPort;
   readonly ownership?: OwnershipBasisPort;
   readonly policyId: string;
   readonly workflow: (client: PoolClient, policyId: string) => Promise<string>;
@@ -1222,10 +1226,14 @@ export async function redeemPreliminary(client: PoolClient, ports: PreliminaryPo
        WHERE preliminary_id=$1 AND request_id=$2 AND staff_id=$3`,
     [preliminaryId, converted.id, input.staffId]);
     if (!edge) { return deny('NOT_READY'); }
+    if (!converted.current_contact_revision_id) { return deny('NOT_READY'); }
     const receipt = await checkedReceipt(client, converted, edge.event_id);
     return { preliminaryId, requestId: receipt.request_id,
       publicNumber: receipt.public_number, status: receipt.status, version: receipt.version,
-      eventId: receipt.event_id, replayed: true };
+      eventId: receipt.event_id,
+      contactRevisionId: converted.current_contact_revision_id,
+      commandEtag: requestRepresentation('STAFF', converted, true).etag,
+      replayed: true };
   }
   if (!isWellFormedCode(input.code)) { return deny('NOT_FOUND'); }
 
@@ -1302,7 +1310,10 @@ export async function redeemPreliminary(client: PoolClient, ports: PreliminaryPo
   if (!await anchorLive(client, context.session_id)) { return deny('NOT_FOUND'); }
   return { preliminaryId: row.id, requestId: receipt.requestId,
     publicNumber: receipt.publicNumber, status: receipt.status,
-    version: receipt.version, eventId: receipt.eventId, replayed: false };
+    version: receipt.version, eventId: receipt.eventId,
+    contactRevisionId: request.current_contact_revision_id,
+    commandEtag: requestRepresentation('STAFF', request, true).etag,
+    replayed: false };
 }
 
 /**
@@ -1346,16 +1357,21 @@ export type ConvertedRequestWriter = (client: PoolClient, input: {
 export async function createPhoneIntake(client: PoolClient, input: { readonly staffId: string },
   write: (extraDetails: Readonly<Record<string, string>>) => Promise<{
     receipt: EffectReceipt; replayed: boolean;
-  }>): Promise<EffectReceipt & { replayed: boolean }> {
+  }>): Promise<EffectReceipt & { contactRevisionId: string; commandEtag: string; replayed: boolean }> {
   const { receipt, replayed } = await write({ p07_03: PHONE_INTAKE_MARKER });
+  const request = await requestRow(client, receipt.requestId, !replayed);
+  if (!request?.current_contact_revision_id) { return deny('NOT_READY'); }
   if (!replayed) {
-    const request = await requestRow(client, receipt.requestId, true);
-    if (!request?.current_contact_revision_id) { return deny('NOT_READY'); }
     if (await readContactMode(client, request) !== 'PHONE') { return deny('CONFLICT'); }
     await recordInitialPhoneAttestation(client, { requestId: request.id, eventId: receipt.eventId,
       contactRevisionId: request.current_contact_revision_id, staffId: input.staffId });
   }
-  return { ...receipt, replayed };
+  return {
+    ...receipt,
+    contactRevisionId: request.current_contact_revision_id,
+    commandEtag: requestRepresentation('STAFF', request, true).etag,
+    replayed,
+  };
 }
 
 export async function recordInitialPhoneAttestation(client: PoolClient, input: {
@@ -1787,6 +1803,7 @@ async function decideBinding(client: PoolClient, ports: PreliminaryPorts,
     return await decideContinuation(client, {
       ring: ports.ring, keySlots: ports.keySlots, activityPolicy: ports.activityPolicy,
       ...(ports.ownership === undefined ? {} : { ownership: ports.ownership }),
+      ...(ports.revocationGate === undefined ? {} : { revocationGate: ports.revocationGate }),
     }, { claim, creatingRequest: false });
   } catch (error) {
     if (error instanceof RequestFailure
@@ -1812,10 +1829,12 @@ async function presentedProofMatches(client: PoolClient, proofId: string, input:
 }): Promise<boolean> {
   const { rows: [stored] } = await client.query<{ endpoint_id: string; connection_id: string;
     method: string; sender_link_kind: string; payload_sha256: string; number_digest: Buffer;
-    issued_at: Date; received_at: Date; valid_until: Date }>(
-    `SELECT endpoint_id,connection_id,method,sender_link_kind,payload_sha256,number_digest,
-      issued_at,received_at,valid_until FROM foundation.channel_proofs WHERE id=$1`, [proofId]);
-  if (!stored) { return false; }
+    issued_at: Date; received_at: Date; valid_until: Date; state: string; consumed_externally: boolean }>(
+    `SELECT cp.endpoint_id,cp.connection_id,cp.method,cp.sender_link_kind,cp.payload_sha256,cp.number_digest,
+      cp.issued_at,cp.received_at,cp.valid_until,cp.state,
+      EXISTS (SELECT 1 FROM foundation.channel_proof_consumptions cpc WHERE cpc.proof_id=cp.id) AS consumed_externally
+     FROM foundation.channel_proofs cp WHERE cp.id=$1`, [proofId]);
+  if (!stored || stored.state !== 'FRESH' || stored.consumed_externally) { return false; }
   const instant = (value: Date): number => value.getTime();
   return stored.endpoint_id === input.endpointId
     && stored.connection_id === input.channel.connectionId
@@ -1997,7 +2016,7 @@ export async function cancelPhoneLink(client: PoolClient, ports: PreliminaryPort
  */
 export async function confirmPhoneCallback(client: PoolClient, ports: PreliminaryPorts,
   input: StaffPhoneTarget & { readonly callRef: string }): Promise<EffectReceipt & {
-    contactRevisionId: string; replayed: boolean;
+    contactRevisionId: string; commandEtag: string; replayed: boolean;
   }> {
   requireCallRef(input.callRef);
   const request = await lockStaffPhoneTarget(client, input);
@@ -2010,7 +2029,8 @@ export async function confirmPhoneCallback(client: PoolClient, ports: Preliminar
   if (previous) {
     if (previous.request_id !== request.id) { return deny('IDEMPOTENCY_KEY_REUSED'); }
     const receipt = replayReceipt(ports.ring, cmd, await checkedReceipt(client, request, previous.id, true));
-    return { ...receipt, contactRevisionId: input.contactRevisionId, replayed: true };
+    return { ...receipt, contactRevisionId: input.contactRevisionId,
+      commandEtag: requestRepresentation('STAFF', request, true).etag, replayed: true };
   }
   // A new key for the same conversation reserves its intent without a second effect.
   const replayIntent: PreliminaryJournalInput = { preliminaryId: null, requestId: request.id,
@@ -2033,7 +2053,8 @@ export async function confirmPhoneCallback(client: PoolClient, ports: Preliminar
     if (!alias) { await recordPreliminaryOperation(client, ports.ring, replayIntent); }
     return { eventId: prior.event_id, requestId: prior.request_id, version: prior.version,
       status: prior.status, publicNumber: prior.public_number, applied: true,
-      contactRevisionId: input.contactRevisionId, replayed: true };
+      contactRevisionId: input.contactRevisionId,
+      commandEtag: requestRepresentation('STAFF', request, true).etag, replayed: true };
   }
   if (alias) { return deny('NOT_READY'); }
   const next = await updateRequestRow(client, request, request.status, request.type,
@@ -2045,7 +2066,8 @@ export async function confirmPhoneCallback(client: PoolClient, ports: Preliminar
       (id,request_id,contact_revision_id,state,source,event_id,staff_id,call_ref)
     VALUES ($1,$2,$3,'MANAGER_CONFIRMED_CALLBACK','STAFF',$4,$5,$6)`,
   [randomUUID(), request.id, input.contactRevisionId, receipt.eventId, input.staffId, input.callRef]);
-  return { ...receipt, contactRevisionId: input.contactRevisionId, replayed: false };
+  return { ...receipt, contactRevisionId: input.contactRevisionId,
+    commandEtag: requestRepresentation('STAFF', next, true).etag, replayed: false };
 }
 
 /** A draft-derived address is needed by the request writer; kept here so the port stays narrow. */

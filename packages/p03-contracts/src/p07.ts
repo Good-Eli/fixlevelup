@@ -170,6 +170,9 @@ export interface P07ChannelSubmit {
   /** Command key in the verified account's namespace. */
   readonly idempotencyKey: string;
   readonly form: P07ChannelForm;
+  /** Optional 04c pre-submit draft id and selected attachment intent ids. */
+  readonly draftId?: string;
+  readonly attachmentIntentIds?: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -489,15 +492,291 @@ export function decodeP07ChannelForm(value: unknown, path = '$.form'): P07Channe
  * cannot hand it a half-decoded body.
  */
 export function decodeP07ChannelSubmit(value: unknown, path = '$'): P07ChannelSubmit {
-  const record = object(value, path, ['channel', 'proof', 'idempotencyKey', 'form'],
+  const record = object(value, path, ['channel', 'proof', 'idempotencyKey', 'form', 'draftId', 'attachmentIntentIds'],
     ['channel', 'proof', 'idempotencyKey', 'form']);
   const channel = decodeP07ChannelContext(record['channel'], `${path}.channel`);
   const proof = decodeP07ChannelProof(record['proof'], `${path}.proof`);
+  const draftId = record['draftId'] === undefined ? undefined : uuid(record['draftId'], `${path}.draftId`);
+  let attachmentIntentIds: readonly string[] | undefined;
+  if (record['attachmentIntentIds'] !== undefined) {
+    if (draftId === undefined) { return fail('SEMANTIC', 'BAD_VALUE', `${path}.attachmentIntentIds`); }
+    if (!Array.isArray(record['attachmentIntentIds'])) {
+      return fail('MALFORMED', 'BAD_TYPE', `${path}.attachmentIntentIds`);
+    }
+    if (record['attachmentIntentIds'].length > 32) {
+      return fail('SEMANTIC', 'OUT_OF_RANGE', `${path}.attachmentIntentIds`);
+    }
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const [index, entry] of record['attachmentIntentIds'].entries()) {
+      const id = uuid(entry, `${path}.attachmentIntentIds[${String(index)}]`);
+      if (seen.has(id)) { return fail('SEMANTIC', 'BAD_VALUE', `${path}.attachmentIntentIds[${String(index)}]`); }
+      seen.add(id);
+      ids.push(id);
+    }
+    attachmentIntentIds = freeze(ids);
+  }
   return freeze({
     channel,
     proof,
     idempotencyKey: uuid(record['idempotencyKey'], `${path}.idempotencyKey`),
     form: decodeP07ChannelForm(record['form'], `${path}.form`),
+    ...(draftId === undefined ? {} : { draftId }),
+    ...(attachmentIntentIds === undefined ? {} : { attachmentIntentIds }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// P07-04 · history groups, invitations, client projection and client files.
+// ---------------------------------------------------------------------------
+
+export const P07_MEMBERSHIP_STATES = Object.freeze(['ACTIVE', 'LEFT'] as const);
+export type MembershipState = (typeof P07_MEMBERSHIP_STATES)[number];
+
+export const P07_INVITATION_STATES = Object.freeze([
+  'PENDING', 'ACCEPTED', 'DECLINED', 'REVOKED', 'EXPIRED', 'SUPERSEDED',
+] as const);
+export type InvitationState = (typeof P07_INVITATION_STATES)[number];
+
+export const P07_NOTICE_STATES = Object.freeze(['PENDING', 'SENT', 'FAILED', 'UNDELIVERABLE'] as const);
+export type NoticeState = (typeof P07_NOTICE_STATES)[number];
+
+export type RequestHandle = string;
+
+export interface HistoryGroup {
+  readonly id: string;
+  readonly createdAt: string;
+  readonly originIdentityId: string;
+  readonly stateVersion: number;
+}
+
+export interface GroupMembership {
+  readonly id: string;
+  readonly groupId: string;
+  readonly identityId: string;
+  readonly joinedAt: string;
+  readonly leftAt: string | null;
+  readonly membershipVersion: number;
+  readonly state: MembershipState;
+}
+
+export interface GroupInvitation {
+  readonly id: string;
+  readonly destinationKind: 'EXISTING_GROUP' | 'NEW_GROUP';
+  readonly destinationVersion: number;
+  readonly inviterIdentityId: string;
+  readonly inviterEndpointId: string;
+  readonly targetNumberDigest: Uint8Array;
+  readonly expectedIdentityId: string | null;
+  readonly state: InvitationState;
+  readonly expiresAt: string;
+  readonly consumedAt: string | null;
+}
+
+export type InvitationIssued =
+  | {
+    readonly replayed: false;
+    readonly invitationId: string;
+    readonly expiresAt: string;
+    readonly linkToken: string;
+  }
+  | {
+    readonly replayed: true;
+    readonly invitationId: string;
+    readonly expiresAt: string;
+    readonly linkToken: null;
+    readonly tokenNotReplayable: true;
+  };
+
+export interface VisibilitySettings {
+  readonly addressVisible: boolean;
+  readonly contactsVisible: boolean;
+  readonly filesVisible: boolean;
+  readonly messagesVisible: boolean;
+  readonly manageAllowed: boolean;
+  readonly notifyOthers: boolean;
+  readonly version: number;
+}
+
+export interface PendingGroupInvitationItem {
+  readonly invitationId: string;
+  readonly targetNumberMasked: string;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+  readonly isInitiator: boolean;
+}
+
+export interface MyGroupResponse {
+  readonly groupId: string | null;
+  readonly compositionVersion: string;
+  readonly stateVersion: number;
+  readonly members: readonly {
+    readonly targetIdentityId: string;
+    readonly maskedNumber: string;
+    readonly joinedAt: string;
+  }[];
+  readonly pendingInvitations: readonly PendingGroupInvitationItem[];
+  readonly allowedCommands: readonly string[];
+  readonly manageAllowed: boolean;
+}
+
+export interface GroupHistoryItem {
+  readonly publicNumber: string;
+  readonly clientStatus: ClientStatus;
+  readonly createdAt: string;
+  readonly isOwnRequest: boolean;
+  readonly requestHandle: RequestHandle;
+}
+
+export interface GroupHistoryPage {
+  readonly items: readonly GroupHistoryItem[];
+  readonly nextCursor: string | null;
+}
+
+export const P07_CLIENT_CHANNELS = Object.freeze(['SITE', 'PHONE', 'TG', 'VK', 'MAX'] as const);
+export type ClientChannel = (typeof P07_CLIENT_CHANNELS)[number];
+
+export interface ClientProjection {
+  readonly requestHandle: RequestHandle;
+  readonly publicNumber: string;
+  readonly clientStatus: ClientStatus;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly type: string;
+  readonly facts: {
+    readonly urgency: string | null;
+    readonly coverage: string | null;
+  };
+  readonly equipment: {
+    readonly type: string | null;
+    readonly model: string | null;
+  };
+  readonly problemDescription: string | null;
+  readonly desiredTime: {
+    readonly windows: readonly P07VisitWindow[];
+    readonly urgency: string | null;
+  };
+  readonly channel: ClientChannel;
+  readonly address: {
+    readonly city: string | null;
+    readonly district: string | null;
+    readonly line: string | null;
+  };
+  readonly contact: {
+    readonly name: string;
+    readonly phone: string;
+  } | null;
+  readonly files: readonly {
+    readonly id: string;
+    readonly mime: string;
+    readonly bytes: number;
+  }[] | null;
+  readonly messages: readonly {
+    readonly id: string;
+    readonly createdAt: string;
+    readonly body: string;
+  }[] | null;
+  readonly timeline: readonly {
+    readonly version: number;
+    readonly command: string;
+    readonly actorKind: 'F' | 'STAFF' | 'C';
+    readonly actorChannel: P07Provider | null;
+    readonly createdAt: string;
+  }[];
+  readonly allowedCommands: readonly string[];
+  readonly compositionVersion: string;
+  readonly visibilityVersion: string;
+}
+
+export interface InvitationPreview {
+  readonly destinationKind: 'EXISTING_GROUP' | 'NEW_GROUP';
+  readonly inviter: {
+    readonly maskedNumber: string;
+    readonly provider: P07Provider;
+  };
+  readonly destinationVersion: number;
+  readonly visibleRequestCount: number;
+  readonly ownSettings: VisibilitySettings;
+  readonly settingsETag: string;
+  readonly canAccept: boolean;
+  readonly blockingReason: 'GROUP_CONFLICT' | 'ALREADY_IN_GROUP' | null;
+}
+
+export interface InvitationPreviewForInviter {
+  readonly invitationId: string;
+  readonly maskedTargetNumber: string;
+  readonly destinationKind: 'EXISTING_GROUP' | 'NEW_GROUP';
+  readonly destinationVersion: number;
+  readonly expiresAt: string;
+  readonly visibleRequestCount: number;
+  readonly settingsETag: string;
+  readonly blockingReason: 'ALREADY_IN_GROUP' | null;
+}
+
+export interface RemovalPreview {
+  readonly maskedTargetNumber: string;
+  readonly compositionVersion: string;
+  readonly hiddenFromReaderCount: number;
+  readonly hiddenFromOthersCount: number;
+  readonly noticeDeliverable: boolean;
+}
+
+export interface P07IntakeDraftResult {
+  readonly draftId: string;
+  readonly expiresAt: string;
+  readonly bindingVersion: number;
+}
+
+export interface ClientFileIntentDto {
+  readonly intentId: string;
+  readonly state: 'REGISTERED' | 'QUARANTINED' | 'SANITIZING' | 'READY' | 'REJECTED';
+  readonly expiresAt: string;
+  readonly fileId: string | null;
+}
+
+export interface ClientFileMetadataDto {
+  readonly id: string;
+  readonly mime: string;
+  readonly bytes: number;
+  readonly sourceKind: 'F' | 'C';
+}
+
+export interface ClientFileReadClaimDto {
+  readonly claimId: string;
+  readonly issueGeneration: number;
+  readonly expiresAt: string;
+  readonly mime: string;
+  readonly bytes: number;
+}
+
+export interface DetachRequestFileDto {
+  readonly requestHandle: RequestHandle;
+  readonly fileId: string;
+  readonly confirm: true;
+}
+
+export function decodeVisibilitySettingsPatch(value: unknown, path = '$'): Omit<VisibilitySettings, 'version'> {
+  const record = object(value, path,
+    ['addressVisible', 'contactsVisible', 'filesVisible', 'messagesVisible', 'manageAllowed', 'notifyOthers'],
+    ['addressVisible', 'contactsVisible', 'filesVisible', 'messagesVisible', 'manageAllowed', 'notifyOthers']);
+  return freeze({
+    addressVisible: boolean(record['addressVisible'], `${path}.addressVisible`),
+    contactsVisible: boolean(record['contactsVisible'], `${path}.contactsVisible`),
+    filesVisible: boolean(record['filesVisible'], `${path}.filesVisible`),
+    messagesVisible: boolean(record['messagesVisible'], `${path}.messagesVisible`),
+    manageAllowed: boolean(record['manageAllowed'], `${path}.manageAllowed`),
+    notifyOthers: boolean(record['notifyOthers'], `${path}.notifyOthers`),
+  });
+}
+
+export function decodeDetachRequestFile(value: unknown, path = '$'): DetachRequestFileDto {
+  const record = object(value, path, ['requestHandle', 'fileId', 'confirm'], ['requestHandle', 'fileId', 'confirm']);
+  const confirm = boolean(record['confirm'], `${path}.confirm`);
+  if (!confirm) { return fail('SEMANTIC', 'BAD_VALUE', `${path}.confirm`); }
+  return freeze({
+    requestHandle: text(record['requestHandle'], `${path}.requestHandle`, 10, 2048),
+    fileId: uuid(record['fileId'], `${path}.fileId`),
+    confirm: true as const,
   });
 }
 
@@ -523,3 +802,162 @@ export function p07ContactName(displayName: string | undefined): string {
   }
   return normalized;
 }
+
+
+// ---------------------------------------------------------------------------
+// P07-05 · Adapter & Notification / Contact Task contracts (docs/P07-05-CONTRACT.md §7, P07-ADAPTER-CONTRACT.md §2)
+// ---------------------------------------------------------------------------
+
+export type SendOutcome = 'SENT' | 'FAILED' | 'UNKNOWN';
+export type SendFailureKind = 'RATE_LIMIT' | 'TEMPORARY' | 'PERMANENT' | 'BLOCKED' | 'UNKNOWN_OUTCOME';
+export type DeliveryStatus = 'DELIVERED' | 'NOT_DELIVERED' | 'UNKNOWN';
+
+export interface SendRoute {
+  readonly provider: P07Provider;
+  readonly connectionId: string;
+  readonly endpointId: string;
+  readonly address: string;
+  readonly purpose: 'SERVICE' | 'AUTH' | 'INTERACTIVE';
+  readonly routingGeneration: number;
+  readonly idempotencyRef: string;
+}
+
+export interface OutboundMessage {
+  readonly templateCode: string;
+  readonly templateVersion: number;
+  readonly body: Uint8Array;
+  readonly actionTokens: readonly string[];
+  readonly reconciliationKey: string;
+}
+
+export interface SendResult {
+  readonly outcome: SendOutcome;
+  readonly externalMessageId: string | null;
+  readonly retryAfterMs: number | null;
+  readonly failureKind: SendFailureKind | null;
+}
+
+export interface DeliveryQuery {
+  readonly reconciliationKey: string;
+  readonly externalMessageId: string | null;
+}
+
+export interface AdapterCapabilities {
+  readonly provider: P07Provider;
+  readonly contactProof: {
+    readonly available: boolean;
+    readonly method: ChannelProofMethod | null;
+    readonly requiresPrivateChat: boolean;
+    readonly requiresUserAction: boolean;
+    readonly requiresSignedLaunchParams: boolean;
+  };
+  readonly dedupe: {
+    readonly key: readonly string[];
+    readonly monotonic: false;
+    readonly scope: 'CONNECTION';
+  };
+  readonly answer: {
+    readonly supported: boolean;
+    readonly tokenTtlSeconds: number | null;
+  };
+  readonly send: {
+    readonly maxBytes: number;
+    readonly idempotency: 'PLATFORM_ID' | 'NONE';
+  };
+  readonly deliveryStatusQuery: boolean;
+  readonly reconciliationKeySupport: boolean;
+  readonly rateLimitHints: boolean;
+}
+
+export type AttemptKind = 'PRIMARY' | 'RESERVE';
+export type AttemptState = 'PENDING' | 'SENT' | 'FAILED' | 'UNKNOWN';
+export type NotificationPurpose =
+  | 'REQUEST_ACCEPTED'
+  | 'STATUS_CHANGED'
+  | 'STAFF_MESSAGE'
+  | 'INQUIRY_REPLY'
+  | 'REMOVED_FROM_GROUP';
+export type AttemptFailureCode =
+  | 'PERMANENT'
+  | 'BLOCKED'
+  | 'RETRY_EXHAUSTED'
+  | 'NO_ENDPOINT'
+  | 'REVOKED'
+  | 'CHANNEL_NOT_READY'
+  | 'CONSENT_REVOKED'
+  | 'QUEUE_EXHAUSTED'
+  | 'NOT_DELIVERED'
+  | 'NOTICE_EXPIRED';
+export type SettledBy = 'SEND' | 'RECONCILE' | 'PRECHECK' | 'RECOVERY' | 'SWEEPER';
+
+export interface DeliveryKey {
+  readonly sourceId: string;
+  readonly recipientIdentityId: string;
+  readonly purpose: NotificationPurpose;
+  readonly attemptKind: AttemptKind;
+}
+
+export interface NotificationAttempt extends DeliveryKey {
+  readonly id: string;
+  readonly requestId: string | null;
+  readonly endpointId: string | null;
+  readonly connectionId: string | null;
+  readonly state: AttemptState;
+  readonly inFlight: boolean;
+  readonly externalMessageId: string | null;
+  readonly failureCode: AttemptFailureCode | null;
+  readonly settledBy: SettledBy | null;
+  readonly correlationId: string;
+  readonly createdAt: string;
+  readonly settledAt: string | null;
+}
+
+export type DeliveryOutcome =
+  | { readonly kind: 'SENT'; readonly externalMessageId: string }
+  | { readonly kind: 'FAILED'; readonly failureCode: AttemptFailureCode }
+  | { readonly kind: 'RETRY' }
+  | { readonly kind: 'UNKNOWN'; readonly externalMessageId: string | null };
+
+export interface NotificationSettings {
+  readonly reserveOptIn: boolean;
+  readonly available: boolean;
+  readonly effective: boolean;
+  readonly version: number;
+}
+
+export type MessageVisibility = 'CLIENT' | 'INTERNAL';
+export type MessageAuthorKind = 'C' | 'STAFF';
+
+export interface RequestMessage {
+  readonly id: string;
+  readonly requestId: string;
+  readonly visibility: MessageVisibility;
+  readonly authorKind: MessageAuthorKind;
+  readonly requestVersion: number;
+  readonly createdAt: string;
+  readonly body: string;
+}
+
+export type ContactTaskState = 'OPEN' | 'ASSIGNED' | 'CLOSED' | 'CANCELLED';
+export type CityRoutingSource = 'REQUEST' | 'LAST_REQUEST' | 'CLIENT_CHOICE';
+export type CallbackOutcome = 'REACHED' | 'NOT_REACHED' | 'DUPLICATE';
+export type InquiryOutcome = 'ANSWERED' | 'DUPLICATE';
+
+interface ContactTaskFields {
+  readonly id: string;
+  readonly identityId: string;
+  readonly endpointId: string;
+  readonly cityId: string;
+  readonly citySource: CityRoutingSource;
+  readonly state: ContactTaskState;
+  readonly assigneeStaffId: string | null;
+  readonly version: number;
+  readonly createdAt: string;
+  readonly closedAt: string | null;
+}
+
+export type ContactTask = ContactTaskFields & (
+  | { readonly kind: 'CALLBACK'; readonly requestId: string | null; readonly callPolicyOverride: boolean }
+  | { readonly kind: 'GENERAL_INQUIRY'; readonly requestId: null }
+  | { readonly kind: 'REQUEST_INQUIRY'; readonly requestId: string }
+);

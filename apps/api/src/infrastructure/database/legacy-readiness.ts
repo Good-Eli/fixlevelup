@@ -7,13 +7,16 @@ const S3_CATALOG_PIN = 'a1400f3e7e922fedeee48fac1cc409937869bd6311d4f451cf9fb78f
 /**
  * The SAME measurement on a P07 schema.
  *
- * Migration 035 adds the derived-only storage ban as a `BEFORE INSERT OR UPDATE`
- * trigger on `role_permissions` (§3, O4), and this fingerprint covers exactly that
- * trigger. A third accepted value is the honest shape: an S3 database still matches
- * the S3 pin, a P07 database matches only a schema where the ban is present, and
- * neither can be admitted by the other's value.
+ * `P07_CATALOG_PIN` covers the full P07 schema through P07-06 (`040–042`), where
+ * `20261206000300_p07_channel_admin_acl` adds `channel_role_permissions_admin_only_guard`
+ * on `role_permissions` in addition to migration 035's derived-only storage ban trigger
+ * (§3, O4). `P07_035_CATALOG_PIN` covers the pre-P07-05/06 P07-04 snapshot at migration
+ * 035 (admitted only when `channel_role_permissions_admin_only_guard`, `channels.*`
+ * permissions, and `identity_notification_settings` are absent). An S3 database still
+ * matches only `S3_CATALOG_PIN`, and neither family can be admitted by the other's value.
  */
-const P07_CATALOG_PIN = '2422a61db8856ae0bbe2c2471a752267fb7e090f1f62e70abb8dfd27f945d2fc';
+const P07_CATALOG_PIN = '07c161c69774c2c4d01174e5c6e008eb1ac430a6c3645d3d0134ed4f08bf0ecf';
+const P07_035_CATALOG_PIN = '2422a61db8856ae0bbe2c2471a752267fb7e090f1f62e70abb8dfd27f945d2fc';
 
 export interface ReadinessRow {
   database: string;
@@ -658,9 +661,20 @@ export class LegacyReadinessProbes {
   /** P04 has its own mechanical gate; legacy readiness never depends on this probe. */
   async catalogManagementReady(): Promise<boolean> {
     const m = await this.measureCatalogManagement();
-    return m?.compatible === true && (m.metadata === '00a7323a31b502c1bb375aa3ca84cdc570da9bbffd4b87da5e4e0c463964725c'
-      || m.metadata === S3_CATALOG_PIN
-      || (this.schemaProfile === 'P07' && m.metadata === P07_CATALOG_PIN));
+    if (m?.compatible !== true) { return false; }
+    if (m.metadata === '00a7323a31b502c1bb375aa3ca84cdc570da9bbffd4b87da5e4e0c463964725c'
+      || m.metadata === S3_CATALOG_PIN) {
+      return true;
+    }
+    if (this.schemaProfile !== 'P07') { return false; }
+    if (m.metadata === P07_CATALOG_PIN) { return true; }
+    if (m.metadata !== P07_035_CATALOG_PIN) { return false; }
+    const { rows: [postCheck] } = await this.client.query<{ p07_04_only: boolean }>(
+      `SELECT (to_regprocedure('foundation.channel_role_permissions_admin_only_guard()') IS NULL
+        AND NOT EXISTS (SELECT 1 FROM foundation.permissions WHERE code LIKE 'channels.%')
+        AND to_regclass('foundation.identity_notification_settings') IS NULL) AS p07_04_only`,
+    );
+    return postCheck?.p07_04_only === true;
   }
 
   async measureCatalogManagement() {

@@ -6,10 +6,12 @@ import type { Pool, PoolClient } from 'pg';
 import { P03_REFERENCE_TYPES } from '@fixlevelup/p03-contracts';
 import type { P03Target } from '@fixlevelup/p03-contracts';
 import type { Principal, StaffWebPrincipal } from './principal.js';
-import type { Capability, GeoCapability, GeoGrant, P03Capability, P03Grant, P05Capability, P05Grant, Scope } from './capability.js';
+import type {
+  Capability, ChannelAdminCapability, GeoCapability, GeoGrant, P03Capability, P03Grant, P05Capability, P05Grant, Scope,
+} from './capability.js';
 import {
-  GEO_CAPABILITIES, GEO_SCOPE_CONTRACT, isCapability, isGeoCapability, isP03Capability, isP05Capability, PERMISSION_CONTRACT,
-  PROTECTED_CAPABILITIES, scopeMatches,
+  CHANNEL_ADMIN_CAPABILITIES, CHANNEL_ADMIN_MODULE, GEO_CAPABILITIES, GEO_SCOPE_CONTRACT, isCapability, isChannelAdminCapability,
+  isGeoCapability, isP03Capability, isP05Capability, PERMISSION_CONTRACT, PROTECTED_CAPABILITIES, scopeMatches,
 } from './capability.js';
 import { activeAdminCityIds, effectiveP03Grants } from './p03-grants.js';
 import { effectiveP04Grants } from './p04-grants.js';
@@ -54,6 +56,9 @@ export interface AccessView {
   readonly p05Permissions?: readonly P05Grant[];
   /** Own active P04 CITY assignments for UI affordances; never used as authorization. */
   readonly p04PricingWriteCityIds?: readonly string[];
+  /** P07-06a · the caller's effective `channels.*` codes (SYSTEM ADMIN, GLOBAL only). Present
+   * only when migration 042 is installed and the set is non-empty; absent means no grant. */
+  readonly channelPermissions?: readonly ChannelAdminCapability[];
 }
 export interface StaffWriteContext extends AccessView { readonly client: PoolClient; readonly principal: Principal }
 type Command<T> = (ctx: StaffWriteContext) => Promise<T>;
@@ -94,6 +99,52 @@ export interface P04Context {
 export interface P04AuthorizationApi {
   withP04<T>(proof: SessionProof, mode: 'read' | 'write', required: readonly P04Capability[], target: P04Target,
     callback: (ctx: P04Context) => Promise<T>): Promise<T>;
+}
+
+/** P07-06a · the 403 of the administrative channel surface (contract §7). Every FORBIDDEN
+ * decided by `withChannelAdmin` becomes this code; 401 (stale session) is unchanged. */
+export const CHANNEL_EVIDENCE_FORBIDDEN = 'CHANNEL_EVIDENCE_FORBIDDEN' as const;
+export class ChannelEvidenceForbidden extends HttpException {
+  readonly code = CHANNEL_EVIDENCE_FORBIDDEN;
+  constructor() { super(CHANNEL_EVIDENCE_FORBIDDEN, 403); this.name = 'ChannelEvidenceForbidden'; }
+}
+/** What a P07-ADM command sees after `withChannelAdmin`: the locked transaction, the live
+ * CRM principal of the exact SYSTEM ADMIN and its effective `channels.*` codes. */
+export interface ChannelAdminContext {
+  readonly client: PoolClient;
+  readonly principal: StaffWebPrincipal;
+  readonly staffId: string;
+  readonly role: EffectiveRole;
+  readonly channelPermissions: readonly ChannelAdminCapability[];
+}
+export interface ChannelAdminAuthorizationApi {
+  /** Each required code is checked independently (`publish` never implies `attest`). An
+   * empty or unknown `requiredCapabilities` is a programming error (400 before any IO). */
+  withChannelAdmin<T>(proof: SessionProof, requiredCapabilities: readonly ChannelAdminCapability[],
+    fn: (ctx: ChannelAdminContext) => Promise<T>): Promise<T>;
+}
+
+/**
+ * P07-06a · the dedicated loader of `channels.*` authority (§4.1 rule 2).
+ *
+ * `policy()` reads only `PERMISSION_CONTRACT` codes, so a `channels.*` row never becomes
+ * authority there. This loader is the only source: a CRM principal, the exact SYSTEM
+ * ADMIN role, an active ordinary (never protected) catalog row in the `channels` module
+ * and an enabled GLOBAL grant on the CURRENT role. Anything else is no grant, and a
+ * non-admin role or a Telegram principal does not even reach the query.
+ */
+export async function effectiveChannelAdminGrants(client: PoolClient, principal: Principal,
+  role: EffectiveRole): Promise<readonly ChannelAdminCapability[]> {
+  if (principal.kind !== 'staff-web' || !isSystemAdmin(role)) { return Object.freeze([]); }
+  const { rows } = await client.query<{ code: string }>(
+    `SELECT p.code FROM foundation.role_permissions rp
+     JOIN foundation.permissions p ON p.code=rp.permission_code
+     WHERE rp.role_id=$1 AND rp.permission_code=ANY($2::text[]) AND p.module=$3
+       AND NOT p.protected AND p.active AND rp.enabled AND rp.scope_type='GLOBAL'
+     ORDER BY p.code`, [role.id, CHANNEL_ADMIN_CAPABILITIES, CHANNEL_ADMIN_MODULE]);
+  const codes = new Set<ChannelAdminCapability>();
+  for (const row of rows) { if (isChannelAdminCapability(row.code)) { codes.add(row.code); } }
+  return Object.freeze([...codes]);
 }
 
 /** Narrow P05 staff port. The callback resolves the persisted target under its own
@@ -390,7 +441,7 @@ interface LockedProof {
 }
 interface PolicyRow {
   id: string; code: string; role_type: string; permission_code: string | null;
-  scope_type: string | null; protected: boolean | null; p04_present?: boolean;
+  scope_type: string | null; protected: boolean | null; p04_present?: boolean; p07_admin_present?: boolean;
 }
 interface GeoGrantRow { code: string; scope: string; source: string }
 export function isSystemAdmin(role: EffectiveRole): boolean { return role.type === 'SYSTEM' && role.code === 'ADMIN'; }
@@ -419,7 +470,8 @@ function effectiveGeoGrant(code: unknown, scope: unknown, role: EffectiveRole, s
 /** No permission cache, plain unchecked read callback or channel-derived grants. A guard preflight
  * is not authority for a later read/write: every protected projection and command takes
  * the policy lock, verifies the specific session and reads the role on its own transaction. */
-export class AuthorizationService implements AuthorizationServiceApi, GeographyAuthorizationApi, P03AuthorizationApi, P04AuthorizationApi, P05AuthorizationApi {
+export class AuthorizationService implements AuthorizationServiceApi, GeographyAuthorizationApi, P03AuthorizationApi, P04AuthorizationApi, P05AuthorizationApi,
+  ChannelAdminAuthorizationApi {
   constructor(private readonly pool: Pick<Pool, 'connect'>) {}
 
   private async transaction<T>(mode: 'read' | 'write', fn: (client: PoolClient) => Promise<T>, receiptCommitMode: ReceiptCommitMode = false): Promise<T> {
@@ -468,13 +520,18 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     } finally { client?.release(discard); }
   }
 
-  private async policy(client: PoolClient, principal: Principal, includeP04 = false): Promise<AccessView & { geoPermissions: readonly GeoGrant[] }> {
+  private async policy(client: PoolClient, principal: Principal, includeP04 = false,
+    includeChannels = false): Promise<AccessView & { geoPermissions: readonly GeoGrant[] }> {
     // Legacy projections keep their statement sequence: detect 021 via pg_catalog in
     // the existing lookup, and never reference the new source relation on 018–020.
     const p04Marker = includeP04 && principal.kind === 'staff-web'
       ? ", to_regclass('foundation.p04_bootstrap_permissions') IS NOT NULL AS p04_present" : '';
+    // P07-06a: the same pg_catalog probe for migration 042, so S0/S3 schemas and strict
+    // SQL doubles never see the extra `channels.*` statement.
+    const p07Marker = includeChannels && principal.kind === 'staff-web'
+      ? ", to_regclass('foundation.channel_admin_command_results') IS NOT NULL AS p07_admin_present" : '';
     const result = await client.query<PolicyRow>(
-      `SELECT r.id, r.code, r.role_type, p.code AS permission_code, rp.scope_type, p.protected${p04Marker}
+      `SELECT r.id, r.code, r.role_type, p.code AS permission_code, rp.scope_type, p.protected${p04Marker}${p07Marker}
        FROM foundation.staff s
        JOIN foundation.staff_role_assignments a ON a.staff_id=s.id AND a.revoked_at IS NULL
        JOIN foundation.roles r ON r.id=a.role_id AND r.status='ACTIVE'
@@ -505,8 +562,11 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     }
     const geoPermissions = await this.geoGrants(client, principal.staffId, role);
     const p04Permissions = includeP04 && first.p04_present === true ? await effectiveP04Grants(client, principal, role) : [];
+    const channelPermissions = includeChannels && first.p07_admin_present === true && isSystemAdmin(role)
+      ? await effectiveChannelAdminGrants(client, principal, role) : [];
     return { staffId: principal.staffId, role, permissions, geoPermissions,
-      ...(p04Permissions.length ? { p04Permissions } : {}) };
+      ...(p04Permissions.length ? { p04Permissions } : {}),
+      ...(channelPermissions.length ? { channelPermissions } : {}) };
   }
 
   /** Geography grants on the same locked snapshot. Role grants come from the live role;
@@ -622,7 +682,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
   }
   async inspectAccess(proof: SessionProof): Promise<AccessView> {
     return this.withProof('read', proof, async (client, principal) => {
-      const view = await this.policy(client, principal, true);
+      const view = await this.policy(client, principal, true, true);
       const p03Permissions = await effectiveP03Grants(client, principal, view.role);
       const pricingRead = view.p04Permissions?.find(grant => grant.code === 'pricing.read');
       const pricingManage = view.p04Permissions?.find(grant => grant.code === 'pricing.manage');
@@ -641,8 +701,10 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
   }
   private async execute<T>(mode: 'read' | 'write', proof: SessionProof, capability: Capability, scope: Scope, operation: Command<T>): Promise<T> {
     return this.withProof(mode, proof, async (client, principal) => {
-      const view = await this.policy(client, principal, mode === 'write' &&
-        (capability === 'roles.permissions.manage' || capability === 'staff.role.assign' || capability === 'staff.create'));
+      // P07-06a: the role editor and the role assignment must see the actor's own
+      // `channels.*` codes (RolesService.replacePermissions, StaffService.assign).
+      const roleWrite = mode === 'write' && (capability === 'roles.permissions.manage' || capability === 'staff.role.assign');
+      const view = await this.policy(client, principal, roleWrite || (mode === 'write' && capability === 'staff.create'), roleWrite);
       requirePermission(view, capability, scope);
       const p03Permissions = await effectiveP03Grants(client, principal, view.role);
       return operation({ ...view, p03Permissions, client, principal });
@@ -653,6 +715,34 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
   }
   authorizeForWrite<T>(proof: SessionProof, capability: Capability, scope: Scope, write: Command<T>): Promise<T> {
     return this.execute('write', proof, capability, scope, write);
+  }
+
+  /**
+   * P07-06a · the single authorization port of the administrative channel surface
+   * (§4.1 rule 2, D89). The live CRM session is verified on this transaction under the
+   * SHARED policy lock (`withProof('read')`), the role is read from the locked snapshot,
+   * and `channels.*` authority comes only from `effectiveChannelAdminGrants`. Every
+   * required code must be held independently. Any FORBIDDEN — no assignment, a non-admin
+   * role, a Telegram principal, a missing code, or one raised by the callback — becomes
+   * `CHANNEL_EVIDENCE_FORBIDDEN` (403); a stale session stays 401.
+   */
+  async withChannelAdmin<T>(proof: SessionProof, requiredCapabilities: readonly ChannelAdminCapability[],
+    fn: (ctx: ChannelAdminContext) => Promise<T>): Promise<T> {
+    const required = [...requiredCapabilities];
+    if (!required.length || required.some((code) => !isChannelAdminCapability(code))) { throw new BadRequestException(); }
+    try {
+      return await this.withProof('read', proof, async (client, principal) => {
+        if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+        const view = await this.policy(client, principal);
+        if (!isSystemAdmin(view.role)) { throw new AuthorizationError('FORBIDDEN'); }
+        const channelPermissions = await effectiveChannelAdminGrants(client, principal, view.role);
+        if (required.some((code) => !channelPermissions.includes(code))) { throw new AuthorizationError('FORBIDDEN'); }
+        return fn(Object.freeze({ client, principal, staffId: principal.staffId, role: view.role, channelPermissions }));
+      });
+    } catch (error) {
+      if (error instanceof AuthorizationError && error.code === 'FORBIDDEN') { throw new ChannelEvidenceForbidden(); }
+      throw error;
+    }
   }
 
   private async p03Policy(client: PoolClient, principal: Principal): Promise<P03PolicyContext> {

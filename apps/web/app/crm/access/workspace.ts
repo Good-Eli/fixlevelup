@@ -1,7 +1,8 @@
 import { isP03Capability, P03_CAPABILITY_METADATA, type P03Scope } from '@fixlevelup/p03-contracts';
-import { isP04Capability, p04Scopes, type Access, type Client, type Grant, type P04Capability, type Person, type Permission, type Role } from './api';
+import { isChannelAdminCapability, isP04Capability, p04Scopes, type Access, type Client, type Grant, type P04Capability, type Person, type Permission, type Role } from './api';
 
 export function has(a: Access, code: string) { return a.permissions.includes(code); }
+function isSystemAdminRole(r: { type: 'SYSTEM' | 'CUSTOM'; code: string }) { return r.type === 'SYSTEM' && r.code === 'ADMIN'; }
 /** An individual geography grant as resolved by the server session (bootstrap or role). */
 export function hasGeo(a: Access, code: string, scope?: 'GLOBAL' | 'CITY') {
   return (a.geoPermissions ?? []).some(g => g.code === code && (scope === undefined || g.scope === scope));
@@ -62,6 +63,8 @@ export function canTarget(a: Access, person: Person) {
 export function allowedScopes(r: Role, p: Permission) {
   if (isP04Capability(p.code)) { return p04Scopes(r, p.code).filter(s => p.scopes.includes(s)); }
   if (isP03Capability(p.code)) { return p03Scopes(r, p.code).filter(s => p.scopes.includes(s)); }
+  // P07-06a (D89): `channels.*` belongs to the SYSTEM ADMIN role at GLOBAL only.
+  if (isChannelAdminCapability(p.code)) { return isSystemAdminRole(r) ? ['GLOBAL' as const] : []; }
   if (p.scopes.length === 1) { return p.scopes; }
   const targetAdmin = r.type === 'SYSTEM' && r.code === 'ADMIN';
   if ((r.type === 'SYSTEM' && r.code === 'TECHNICIAN') || (p.code === 'geography.publish' && !targetAdmin)) { return []; }
@@ -71,6 +74,7 @@ export function delegable(a: Access, r: Role) {
   return r.status === 'ACTIVE' && validP04Grants(r, r.permissions) && r.permissions.every(g => {
     if (isP04Capability(g.code)) { return holdsGlobalP04(a, g.code); }
     if (isP03Capability(g.code)) { return g.scope !== 'SELF' && p03Scopes(r, g.code).includes(g.scope) && hasP03(a, g.code, 'GLOBAL'); }
+    if (isChannelAdminCapability(g.code)) { return g.scope === 'GLOBAL' && Boolean(a.channelPermissions?.includes(g.code)); }
     return has(a, g.code) || (g.scope === 'SELF' && ['staff.self.read','staff.self.update','staff.self.deactivate'].includes(g.code)) ||
       (g.scope !== 'SELF' && hasGeo(a, g.code, 'GLOBAL') && (g.scope === 'CITY' || (r.type === 'SYSTEM' && r.code === 'ADMIN')) &&
         (g.code !== 'geography.publish' || (r.type === 'SYSTEM' && r.code === 'ADMIN')));
@@ -93,6 +97,7 @@ export function canEditGrant(a: Access, r: Role, grant: Permission | string, man
     const scopes = typeof grant === 'string' ? p03Scopes(r, code) : allowedScopes(r, grant);
     return scopes.length > 0 && (hasP03(a, code, 'GLOBAL') || (a.role.id !== r.id && r.permissions.some(g => g.code === code && scopes.includes(g.scope as P03Scope))));
   }
+  if (isChannelAdminCapability(code)) { return isSystemAdminRole(r) && (Boolean(a.channelPermissions?.includes(code)) || retained); }
   if (typeof grant === 'string' || grant.scopes.length === 1) { return has(a, code) || retained; }
   const retainedAtAllowedScope = r.permissions.some(g => g.code === code && allowedScopes(r, grant).includes(g.scope));
   return (hasGeo(a, code, 'GLOBAL') || retainedAtAllowedScope) && allowedScopes(r, grant).length > 0;

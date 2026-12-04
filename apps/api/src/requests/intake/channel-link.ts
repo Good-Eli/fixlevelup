@@ -37,9 +37,10 @@ import type { PayloadKeySlotRef, PayloadKeySlots, PayloadKeyWrap } from '../cryp
 import type { RequestStatus } from '../workflow/registry.js';
 import { decide } from '../workflow/registry.js';
 import { decideContinuation, hasContradictoryProof } from '../identity/continuation.js';
-import type { ActivityPolicy, OwnershipBasisPort } from '../identity/continuation.js';
+import type { ActivityPolicyPort, OwnershipBasisPort } from '../identity/continuation.js';
+import type { RevocationRuntimeGate } from '../../history/revocation/reconciler.js';
 import { deny, RequestFailure } from './errors.js';
-import { lockConnection, lockNumber, recordChannelConsent, recordProof, requireProof,
+import { lockNumber, recordChannelConsent, recordProof, requireProof,
   touchChannelEndpoint } from './channel.js';
 import type { ChannelConnection } from './channel.js';
 import { boundConsent, dbClock, lockConsent, submitEdge } from './basis.js';
@@ -47,6 +48,7 @@ import type { SessionSubmit } from './basis.js';
 import { requestRow, updateRequestRow } from './store.js';
 import { requestRepresentation, writeEffect } from './effects.js';
 import type { EffectReceipt } from './effects.js';
+import { lockConnectionShared, readConnectionGate } from './channel-availability.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
@@ -278,9 +280,16 @@ export function maskNumber(e164: string): string {
  * Everything the link state machine needs from the composition. None of these is
  * a database handle, so no function here can open its own transaction.
  */
+/** The SAVED `request_channel_choices` row a readiness/peek port resolves (P07-06 §4.6). */
+export interface SavedChoiceInput {
+  readonly provider: P07Provider; readonly catalogVersionId: string;
+  readonly optionVersionId: string; readonly readinessBasisId: string;
+}
+
 export interface ChannelLinkPorts {
   readonly ring: KeyringConfig;
   readonly keySlots: PayloadKeySlots;
+  readonly revocationGate?: RevocationRuntimeGate;
   /**
    * ENVELOPE namespace: the environment the keyring and the sealed snapshots belong
    * to. It is the AAD of `sealCandidateSnapshot`/`openCandidateSnapshot` and the
@@ -297,7 +306,7 @@ export interface ChannelLinkPorts {
    * a composition label from being mistaken for a platform fact.
    */
   readonly channelEnvironment: P07Environment;
-  readonly activityPolicy: () => ActivityPolicy;
+  readonly activityPolicy: ActivityPolicyPort;
   readonly ownership?: OwnershipBasisPort;
   /** The immutable workflow package of this composition. */
   readonly policyId: string;
@@ -330,10 +339,15 @@ export interface ChannelLinkPorts {
    * active connection of this provider" (a guess that silently binds a customer to
    * whichever connection happened to be created first).
    */
-  readonly readiness: (client: PoolClient, input: {
-    readonly provider: P07Provider; readonly catalogVersionId: string;
-    readonly optionVersionId: string; readonly readinessBasisId: string;
-  }) => Promise<{ readonly connectionId: string } | undefined>;
+  readonly readiness: (client: PoolClient, input: SavedChoiceInput) => Promise<{ readonly connectionId: string } | undefined>;
+  /**
+   * P07-06 §4.4: a NON-blocking peek of the connection the saved choice resolves to (no `FOR SHARE`,
+   * no `readiness`), used by `issueChannelLink` BEFORE node (2) `p07_connection_lock_key` so the
+   * blocking `readiness` (`(5)+(6) FOR SHARE`) is only ever called after nodes (2), (3), (4).
+   * Optional: when absent, `readiness` is used (legacy stubs with an empty 040 catalog).
+   */
+  readonly peekChoiceConnection?: (client: PoolClient, input: SavedChoiceInput)
+    => Promise<{ readonly connectionId: string } | undefined>;
   /** The document version of the consent text the customer was shown at CONFIRM. */
   readonly consentDocumentVersion: (client: PoolClient) => Promise<string>;
   /** Composition gate for `SYNTHETIC_TEST` channel proofs. */
@@ -477,7 +491,7 @@ interface SavedChoice {
  * ready choice is `CHANNEL_NOT_READY`, not a fallback to another connection.
  */
 async function savedChoice(client: PoolClient, ports: ChannelLinkPorts,
-  requestId: string): Promise<SavedChoice & { readonly connection_id: string }> {
+  requestId: string, mode: 'PEEK' | 'READY' = 'READY'): Promise<SavedChoice & { readonly connection_id: string }> {
   const { rows: [choice] } = await client.query<{
     provider: P07Provider; catalog_version_id: string; option_version_id: string;
     readiness_basis_id: string;
@@ -486,7 +500,9 @@ async function savedChoice(client: PoolClient, ports: ChannelLinkPorts,
   if (!choice) { return deny('CHANNEL_NOT_READY'); }
   // D21: VK proof is closed, so a VK link cannot be issued even for a legacy wait.
   if (choice.provider === 'VK') { return deny('CHANNEL_NOT_READY'); }
-  const resolved = await ports.readiness(client, { provider: choice.provider,
+  // P07-06 §4.4: the PEEK never blocks; only the READY call takes (5)+(6) FOR SHARE.
+  const resolve = mode === 'PEEK' ? ports.peekChoiceConnection ?? ports.readiness : ports.readiness;
+  const resolved = await resolve(client, { provider: choice.provider,
     catalogVersionId: choice.catalog_version_id, optionVersionId: choice.option_version_id,
     readinessBasisId: choice.readiness_basis_id });
   if (!resolved) { return deny('CHANNEL_NOT_READY'); }
@@ -567,13 +583,11 @@ export async function issueChannelLink(client: PoolClient, ports: ChannelLinkPor
   if (preview.status !== 'WAITING_TELEGRAM_LINK' && preview.status !== 'WAITING_CHANNEL_LINK') {
     return deny('LINK_ALREADY_USED');
   }
-  const previewChoice = await savedChoice(client, ports, input.requestId);
-  await client.query('SELECT pg_advisory_xact_lock_shared(foundation.p07_connection_lock_key($1::uuid))',
-    [previewChoice.connection_id]);
-  const { rows: [conn] } = await client.query<{ state: string; environment: string; provider: string }>(
-    'SELECT state, environment, provider FROM foundation.channel_connections WHERE id=$1',
-    [previewChoice.connection_id]);
-  if (!conn || conn.state !== 'ACTIVE' || conn.environment !== ports.channelEnvironment
+  const previewChoice = await savedChoice(client, ports, input.requestId, 'PEEK');
+  await lockConnectionShared(client, previewChoice.connection_id);
+  // P07-06 §4.4 п.6 / §4.6: maintenance and SUSPENDED are both CHANNEL_NOT_READY on Issue.
+  const conn = await readConnectionGate(client, previewChoice.connection_id);
+  if (!conn || conn.state !== 'ACTIVE' || conn.maintenance || conn.environment !== ports.channelEnvironment
     || conn.provider !== previewChoice.provider) {
     return deny('CHANNEL_NOT_READY');
   }
@@ -889,7 +903,8 @@ export async function spendClaimAttempt(client: PoolClient, ports: ChannelLinkPo
     const replay = await findLinkOperation(client, { operation: 'CLAIM', actorScope: scope, key: input.key });
     if (replay && replay.link_id === probe.id) {
       try {
-        const number = requireProof(ports.ring, input.channel, input.proof);
+        if (ports.revocationGate) { await ports.revocationGate.assertRuntimeReady(client); }
+  const number = requireProof(ports.ring, input.channel, input.proof);
         if (sameIntentMatches(ports.ring, replay, {
           operation: 'CLAIM',
           requestId: probe.request_id,
@@ -966,6 +981,7 @@ export async function claimChannelLink(client: PoolClient, ports: ChannelLinkPor
   if (!input.acceptedTerms) { return deny('LINK_CONFIRMATION_REQUIRED'); }
   if (!UUID_RE.test(input.consentDocumentVersionId)) { return deny('CONSENT_REQUIRED'); }
   if (!UUID_RE.test(input.consentEvidenceRef)) { return deny('INVALID_REQUEST'); }
+  if (ports.revocationGate) { await ports.revocationGate.assertRuntimeReady(client); }
   const number = requireProof(ports.ring, input.channel, input.proof);
   // §2.2 and the global order of §5.1.2: the CONNECTION is fenced and proven ACTIVE
   // before the number and the endpoint. `lockConnection` takes the shared advisory
@@ -1025,6 +1041,12 @@ export async function claimChannelLink(client: PoolClient, ports: ChannelLinkPor
       linkId: row.id, body: claimIntentBody });
     return { accepted: true };
   }
+  // P07-06 §4.6 (matrix): only a NEW claim is judged against the live channel —
+  // maintenance/SUSPENDED is the neutral 404 (as `lockClaimConnection` always answered),
+  // a saved choice that no longer resolves to THIS connection is 409 CHANNEL_NOT_READY.
+  if (!connection.open) { return deny('NOT_FOUND'); }
+  const claimChoice = await savedChoice(client, ports, row.request_id);
+  if (claimChoice.connection_id !== row.connection_id) { return deny('CHANNEL_NOT_READY'); }
   // The candidate is fixed once: the same endpoint re-claiming is a no-op answer.
   if (row.candidate_endpoint_id !== null) { return { accepted: true }; }
   const currentDocVersion = await ports.consentDocumentVersion(client);
@@ -1088,17 +1110,19 @@ export async function claimChannelLink(client: PoolClient, ports: ChannelLinkPor
  * are told apart by re-reading the row under the lock `lockConnection` already took.
  */
 async function lockClaimConnection(client: PoolClient,
-  channel: P07ChannelContext): Promise<ChannelConnection> {
-  try { return await lockConnection(client, channel); }
-  catch (error) {
-    if (!(error instanceof RequestFailure) || error.code !== 'CHANNEL_NOT_READY') { throw error; }
-    const { rows: [row] } = await client.query<{ provider: string; environment: string }>(
-      'SELECT provider,environment FROM foundation.channel_connections WHERE id=$1', [channel.connectionId]);
-    if (row && (row.provider !== channel.provider || row.environment !== channel.environment)) {
-      return deny('CHANNEL_NOT_READY');
-    }
-    return deny('NOT_FOUND');
+  channel: P07ChannelContext): Promise<ChannelConnection & { readonly open: boolean }> {
+  // P07-06 §4.6: node (2) SHARED, then the row. The ACTIVE/maintenance verdict is NOT
+  // applied here: §4.6 requires the idempotent replay (`findLinkOperation`) to answer the
+  // committed claim regardless of maintenance/SUSPENDED, so the caller judges `open` only
+  // for a NEW execution — with the same neutral `NOT_FOUND`.
+  await lockConnectionShared(client, channel.connectionId);
+  const row = await readConnectionGate(client, channel.connectionId);
+  if (!row) { return deny('NOT_FOUND'); }
+  if (row.provider !== channel.provider || row.environment !== channel.environment) {
+    return deny('CHANNEL_NOT_READY');
   }
+  return { id: row.id, provider: channel.provider, environment: row.environment,
+    open: row.state === 'ACTIVE' && !row.maintenance };
 }
 
 /**
@@ -1239,7 +1263,7 @@ function sameKeySlotRef(left: PayloadKeySlotRef, right: PayloadKeySlotRef): bool
  * deferred constraint, and live session recheck has succeeded. Prevents orphan external key
  * slots when `confirmChannelLink` rolls back (e.g. `CHANNEL_NOT_READY`).
  */
-function stageKeySlots(target: PayloadKeySlots): {
+export function stageKeySlots(target: PayloadKeySlots): {
   readonly slots: PayloadKeySlots;
   flush(): Promise<void>;
   wipe(): void;
@@ -1310,6 +1334,7 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   // and before the fresh If-Match/TTL checks.
   const previous = await findLinkOperation(client, { operation: 'CONFIRM', actorScope, key: input.key });
   if (previous) {
+    if (ports.revocationGate) { await ports.revocationGate.assertRuntimeReady(client); }
     // §2.4: a replay is answered only under the LIVE basis of the original submission.
     // The document lock it takes is held alone — a replay writes nothing — so it cannot
     // take part in a lock cycle.
@@ -1392,6 +1417,7 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
     const decision = await decideContinuation(client, {
       ring: ports.ring, keySlots: stagedSlots.slots, activityPolicy: ports.activityPolicy,
       ...(ports.ownership === undefined ? {} : { ownership: ports.ownership }),
+      ...(ports.revocationGate === undefined ? {} : { revocationGate: ports.revocationGate }),
     }, { claim: { context, proof: presented }, creatingRequest: true });
     // §2.4 accepts EXISTING, CREATED, CONTINUED and ISOLATED with a live binding.
     if (!decision.result.identityId || !decision.bindingId) { return deny('IDENTITY_CONFLICT'); }
@@ -1455,11 +1481,13 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   // The proof must still be the one the candidate was fixed on and still FRESH.
   const { rows: [proof] } = await client.query<{ id: string; state: string; endpoint_id: string;
     connection_id: string; number_digest: Buffer; payload_sha256: string; method: string;
-    sender_link_kind: string; issued_at: Date; received_at: Date; valid_until: Date }>(
-    `SELECT id,state,endpoint_id,connection_id,number_digest,payload_sha256,
-      method,sender_link_kind,issued_at,received_at,valid_until
-     FROM foundation.channel_proofs WHERE id=$1 FOR UPDATE`, [link.candidate_proof_id]);
-  if (!proof || proof.state !== 'FRESH') { return deny('CHANNEL_PROOF_REQUIRED'); }
+    sender_link_kind: string; issued_at: Date; received_at: Date; valid_until: Date;
+    consumed_externally: boolean }>(
+    `SELECT cp.id,cp.state,cp.endpoint_id,cp.connection_id,cp.number_digest,cp.payload_sha256,
+      cp.method,cp.sender_link_kind,cp.issued_at,cp.received_at,cp.valid_until,
+      EXISTS (SELECT 1 FROM foundation.channel_proof_consumptions cpc WHERE cpc.proof_id=cp.id) AS consumed_externally
+     FROM foundation.channel_proofs cp WHERE cp.id=$1 FOR UPDATE`, [link.candidate_proof_id]);
+  if (!proof || proof.state !== 'FRESH' || proof.consumed_externally) { return deny('CHANNEL_PROOF_REQUIRED'); }
   if (proof.endpoint_id !== link.candidate_endpoint_id || proof.connection_id !== link.connection_id
     || !proof.number_digest.equals(link.candidate_digest)) { return deny('LINK_CANDIDATE_CHANGED'); }
   if (snapshot.payloadSha256 !== proof.payload_sha256 || snapshot.method !== proof.method
@@ -1483,6 +1511,12 @@ export async function confirmChannelLink(client: PoolClient, ports: ChannelLinkP
   const t0 = await dbClock(client);
   if (link.expires_at.getTime() <= t0.getTime()) { return deny('LINK_EXPIRED'); }
   if (effectiveState(link, t0) !== 'CANDIDATE') { return deny('LINK_CANDIDATE_CHANGED'); }
+
+  // P07-06 §4.6: the saved choice must STILL be ready (B, C-tech, C-live, D) and resolve to
+  // THIS link's connection. Taken after (4) requests FOR UPDATE and the challenge lock, so
+  // the (5)+(6) FOR SHARE of `readiness` keeps the DAG order; before any effect is written.
+  const confirmChoice = await savedChoice(client, ports, row.id);
+  if (confirmChoice.connection_id !== link.connection_id) { return deny('CHANNEL_NOT_READY'); }
 
   // §2.5: BOTH E permits for THIS connection, endpoint and request, asked at the FINAL
   // decision boundary — after every fence and every wait — and asked AGAIN right before

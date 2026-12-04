@@ -32,12 +32,26 @@ const buildConfig = resolve(api, 'tsconfig.build.json');
 const EXCLUDED = [
   'form-session', // P05 F-session service/controller (isolated T only) — whole subtree
   'requests', // P05 intake service/controller and coverage use cases — whole subtree
+  'channels', // P07 admin / channel control surface (isolated T only) — whole subtree
+  'history', // P07 client history HTTP & projection (isolated T only) — whole subtree
+  'notifications', // P07 client notifications & D80 prompts (isolated T only) — whole subtree
+  'contact-tasks', // P07 client/staff contact tasks & messages (isolated T only) — whole subtree
+  'files/client-files', // P07-04c client file intake & streaming (isolated T only) — whole subtree
+  'files/file-restore/p07-client-restore', // P07-04c client restore drill (isolated T only)
   'files/file-access/ready-attachment', // P05 in-transaction READY admission
   'infrastructure/admission/launcher', // launcher-side supervision (test/operator contour)
   'infrastructure/admission/registry', // control-DB launch registry
   'infrastructure/admission/control-contour', // control contour provisioning
 ] as const;
-const EXCLUDED_DIRECTORIES = new Set(['form-session', 'requests']);
+const EXCLUDED_DIRECTORIES = new Set([
+  'form-session',
+  'requests',
+  'channels',
+  'history',
+  'notifications',
+  'contact-tasks',
+  'files/client-files',
+]);
 
 /** The canonical P05 route surface, derived from the shared contract (16 routes). */
 const P05_PATHS = P05_OPERATIONS.map((operation) =>
@@ -112,11 +126,19 @@ describe('P05 release composition boundary (static, clean override build)', () =
     expect(relativeEmitted.some((file) => /test-only-issuer|fixture|synthetic/i.test(file))).toBe(false);
   });
 
-  it('contains no isolated P05, S2 or CRM route literal anywhere in the emitted artifact', () => {
+  it('contains no isolated P05, S2, P07 or CRM route literal anywhere in the emitted artifact', () => {
     const sources = emitted.map((path) => ({ path: relative(outDir, path).split('\\').join('/'),
       text: readFileSync(path, 'utf8') }));
-    for (const route of [...P05_PATHS, ...S2_PATHS, '/api/v1/requests/filters', 'requests/:id/card',
-      'requests/:id/events', 'requests/:id/comments', 'requests/:id/contact-details', 'requests/search', 'crm/dashboard']) {
+    for (const route of [
+      ...P05_PATHS, ...S2_PATHS, '/api/v1/requests/filters', 'requests/:id/card',
+      'requests/:id/events', 'requests/:id/comments', 'requests/:id/contact-details', 'requests/search', 'crm/dashboard',
+      '/api/v1/admin/channels', '/api/v1/client/', '/api/v1/crm/contact-tasks',
+      'requests/:id/messages', 'requests/:id/undelivered-notifications',
+      'crm/preliminary-intakes', 'crm/preliminary-intakes/matches', 'crm/preliminary-intakes/:id/redeem',
+      'crm/preliminary-intakes/:id/cancel', 'crm/phone-intakes',
+      'requests/:id/phone-callbacks/confirm', 'requests/:id/phone-links', 'requests/:id/phone-links/:invitationId/cancel',
+      'channel-connections', 'customer-channel-options', 'public/customer-channels',
+    ]) {
       const hits = sources.filter(({ text }) => text.includes(route)).map(({ path }) => path);
       expect({ route, hits }).toEqual({ route, hits: [] });
     }
@@ -125,19 +147,28 @@ describe('P05 release composition boundary (static, clean override build)', () =
     expect(sources.some(({ text }) => text.includes('matchP05Route'))).toBe(false);
   });
 
-  it('registers no P05 controller and no P05 outbox consumer in the R composition', () => {
+  it('registers no P05 or P07 controller and no P05/P07 outbox consumer in the R composition', () => {
     const appModule = readFileSync(resolve(outDir, 'app.module.js'), 'utf8');
     const workerModule = readFileSync(resolve(outDir, 'worker.module.js'), 'utf8');
     const factories = readFileSync(resolve(outDir, 'bootstrap/factories.js'), 'utf8');
     const outboxWorker = readFileSync(resolve(outDir, 'infrastructure/outbox/outbox-worker.js'), 'utf8');
-    for (const marker of ['FormSessionController', 'RequestIntakeController', 'REQUEST_INTAKE_HTTP', 'FormSessionService']) {
+    for (const marker of [
+      'FormSessionController', 'RequestIntakeController', 'REQUEST_INTAKE_HTTP', 'FormSessionService',
+      'ChannelAdminController', 'PublicCustomerChannelsController', 'ClientHistoryController',
+      'createWorkerNotificationPort', 'createNotificationHandlers',
+    ]) {
       expect(appModule).not.toContain(marker);
       expect(factories).not.toContain(marker);
     }
     expect(factories).not.toContain('startIsolatedIntake');
-    // The worker registers an empty handler map in R: no P05 event type can be leased.
+    // The worker registers an empty handler map in R: no P05/P07 event type can be leased.
     expect(workerModule).toContain('new Map()');
-    for (const type of ['REQUEST_CALLBACK_INTENT', 'REQUEST_READY_FOR_ASSIGNMENT', 'REQUEST_EFFECT_RECORDED']) {
+    for (const type of [
+      'REQUEST_CALLBACK_INTENT', 'REQUEST_READY_FOR_ASSIGNMENT', 'REQUEST_EFFECT_RECORDED',
+      'P07_NOTIFICATION_RECONCILE', 'P07_NOTIFICATION_RESERVE', 'P07_CLIENT_MESSAGE',
+      'P07_INQUIRY_REPLY', 'P07_NOTIFICATION_COPY', 'P07_MEMBERSHIP_REMOVED_NOTICE',
+      'P07_CHANNEL_CATALOG_PUBLISHED',
+    ]) {
       expect(workerModule).not.toContain(type);
       expect(outboxWorker).not.toContain(type);
     }

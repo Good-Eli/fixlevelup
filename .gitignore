@@ -23,6 +23,7 @@ build/
 coverage/
 playwright-report/
 test-results/
+/.vitest/
 *.tsbuildinfo
 apps/api/src/generated/
 *.log

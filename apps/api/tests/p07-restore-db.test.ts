@@ -1,18 +1,33 @@
 import { spawnSync } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { describe, expect, it } from 'vitest';
+import type { P07ChannelContext } from '@fixlevelup/p03-contracts/p07';
+import { openClientIntakeDraft } from '../src/files/client-files/draft.js';
+import {
+  createClientFileIntent,
+  processAndPublishClientFile,
+  uploadClientFileAttempt,
+} from '../src/files/client-files/lifecycle.js';
 import {
   admitReadyAttachments, captureReadyPreliminaryFiles, lockAttachmentRuntime,
   transferReadyPreliminaryFiles,
 } from '../src/files/file-access/ready-attachment.js';
+import { P07_036_TABLES } from '../src/files/file-restore/p05-inventory.js';
+import { P07_037_RESTORE_INVENTORY, P07_04_RESTORE_INVENTORY } from '../src/files/file-restore/p07-client-restore.js';
 import { fenceRead } from '../src/catalog/transaction.js';
+import { getVisibilitySettings, updateVisibilitySettings } from '../src/history/access/settings.js';
+import { getMyGroup, removeMember } from '../src/history/groups/service.js';
+import { acceptInvitation, inviteToGroup, revokeInvitation } from '../src/history/invitations/service.js';
+import { readGroupHistory } from '../src/history/projection/history.js';
+import { LocalDurableRevocationJournal } from '../src/history/revocation/port.js';
+import { RevocationReconciler, RevocationRuntimeGate } from '../src/history/revocation/reconciler.js';
 import { canonicalJson } from '../src/infrastructure/admission/proof.js';
 import { loadPreliminaryKeyAvailability, runPreliminaryMaintenance } from '../src/infrastructure/database/preliminary-maintenance.js';
 import { loadKeyring } from '../src/requests/crypto/keyring.js';
 import type { KeyPurpose, KeyringConfig } from '../src/requests/crypto/keyring.js';
-import { openManagedPayload } from '../src/requests/crypto/payload-cipher.js';
+import { openManagedPayload, sealManagedPayload } from '../src/requests/crypto/payload-cipher.js';
 import type { PayloadCiphertext } from '../src/requests/crypto/payload-cipher.js';
 import { openPayloadKeyDirectory } from '../src/requests/crypto/payload-key-directory.js';
 import type { PayloadKeySlots } from '../src/requests/crypto/payload-key-directory.js';
@@ -22,7 +37,7 @@ import type { SealedPreliminary } from '../src/requests/crypto/preliminary-envel
 import { digestMatches, normalizeE164, numberDigest } from '../src/requests/identity/number.js';
 import { activeReference, confirmEvidence, geoFence, staffEvidenceLive } from '../src/requests/intake/basis.js';
 import type { StaffEvidencePort, StaffEvidencePurpose } from '../src/requests/intake/basis.js';
-import { lockNumber, resolveIdentity } from '../src/requests/intake/channel.js';
+import { applyChannelSubmit, lockNumber, resolveIdentity } from '../src/requests/intake/channel.js';
 import {
   claimChannelLink, confirmChannelLink, issueChannelLink, readChannelLink, spendClaimAttempt,
 } from '../src/requests/intake/channel-link.js';
@@ -55,10 +70,14 @@ import { png, seedReadFixture, wireStore } from './file-lifecycle-fixture.js';
 import { newConsentedAnchor, proof } from './file-reservations-fixture.js';
 import type { FileReservationsFixture } from './file-reservations-fixture.js';
 import {
-  bindEndpoint, createChannelConsent, createConnection, createEndpoint, createProof,
+  bindEndpoint, createCatalog, createChannelConsent, createConnection, createEndpoint, createProof,
   createRequestWithEvent, seedWaitingRequest, sqlStateOf, startP07Database,
 } from './p07-fixture.js';
 import type { P07Fixture, Sql } from './p07-fixture.js';
+import {
+  createHistoryAudit, createTestClientFileLedger, createTestClientFileSanitizer,
+  createTestClientFileStorage, makeProof as make04Proof, seedChannelConnection,
+} from './p07-04-test-helpers.js';
 import {
   channelContext, channelProof, createDraftBasis, createFormSession, harness,
   sampleDraft, syntheticNumber as freshNumber,
@@ -767,6 +786,255 @@ async function openIdentityNumber(row: IdentityNumber, ring: KeyringConfig, slot
   } finally { plaintext.fill(0); }
 }
 
+async function populateP07_04Slice(fixture: P07Fixture, slots: PayloadKeySlots) {
+  const hashHex = (seed: string) => createHash('sha256').update(seed, 'utf8').digest('hex');
+  const ring04 = loadKeyring({
+    kek: [{ keyId: 'kek-2026-01', secretHex: hashHex('p07-04-restore-kek') }],
+    hmac: [{ keyId: 'hmac-2026-01', secretHex: hashHex('p07-04-restore-hmac') }],
+    numberDigest: [{ keyId: 'num-2026-01', secretHex: hashHex('p07-04-restore-num') }],
+    preliminaryCode: [{ keyId: 'code-2026-01', secretHex: hashHex('p07-04-restore-code') }],
+    clientHandle: [{ keyId: 'handle-2026-02', secretHex: hashHex('p07-04-restore-handle') }],
+    activeKekId: 'kek-2026-01',
+    activeHmacKeyId: 'hmac-2026-01',
+    activeNumberDigestKeyId: 'num-2026-01',
+    activePreliminaryCodeKeyId: 'code-2026-01',
+    activeClientHandleKeyId: 'handle-2026-02',
+  });
+  const journal = new LocalDurableRevocationJournal();
+  const gate = new RevocationRuntimeGate();
+  await new RevocationReconciler().reconcile(fixture.runtime, journal, gate);
+  const audit = createHistoryAudit(fixture.runtime);
+  const policy = { months: 6, revision: 'p07-restore-04' };
+  const invPorts = { ring: ring04, keySlots: slots, gate, audit, journal, activityPolicy: () => policy };
+  const grpPorts = { ring: ring04, keySlots: slots, gate, audit, journal };
+
+  const seed04Account = async (phone: string) => {
+    const connId = await seedChannelConnection(fixture, 'TG', 'SYNTHETIC');
+    const subject = `tg04-${randomUUID().slice(0, 8)}`;
+    const context: P07ChannelContext = { provider: 'TG', connectionId: connId, subject, displayName: 'Archive04', environment };
+    const e164 = normalizeE164(phone);
+    const dig = numberDigest(ring04, environment, e164);
+    const identityId = randomUUID();
+    const numberId = randomUUID();
+    const endpointId = randomUUID();
+    const bindingId = randomUUID();
+    const consentId = randomUUID();
+    await fixture.asRuntime(async (client) => {
+      await client.query(`INSERT INTO foundation.phone_identities(id) VALUES ($1)`, [identityId]);
+      const ref = { environment, requestId: identityId, cellId: numberId, kind: 'IDENTITY_PHONE' as const, revision: 1 };
+      const plaintext = Buffer.from(JSON.stringify({ number: e164 }), 'utf8');
+      const sealed = sealManagedPayload(ref, ring04, plaintext);
+      plaintext.fill(0);
+      await slots.create(ref, { keyId: sealed.keyId, wrappedDek: sealed.wrappedDek });
+      await client.query(
+        `INSERT INTO foundation.phone_identity_numbers
+           (id, identity_id, number_digest, digest_key_id, number_key_id, number_nonce, number_cipher, number_tag, aad_context)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [numberId, identityId, dig.digest, dig.keyId, sealed.keyId, sealed.nonce, sealed.ciphertext, sealed.authTag, sealed.aadContext],
+      );
+      await client.query(`INSERT INTO foundation.channel_endpoints (id, connection_id, subject, state) VALUES ($1, $2, $3, 'ACTIVE')`,
+        [endpointId, connId, subject]);
+      await client.query(
+        `INSERT INTO foundation.endpoint_bindings
+           (id, endpoint_id, identity_id, binding_version, state, cross_channel_mode, cross_channel_basis, cross_channel_consent_id)
+         VALUES ($1, $2, $3, 1, 'ACTIVE', 'ALLOWED', 'PLATFORM_UNRESTRICTED', NULL)`,
+        [bindingId, endpointId, identityId],
+      );
+      await client.query(
+        `INSERT INTO foundation.consent_records
+           (id, channel_endpoint_id, document_id, document_version_id, purpose, action, legal_basis, source, evidence_ref)
+         SELECT $1, $2, v.document_id, v.id, 'REQUEST_PROCESSING', 'GIVEN', v.legal_basis, 'CHANNEL', $4
+           FROM foundation.legal_document_versions v WHERE v.id = $3`,
+        [consentId, endpointId, fixture.consentDocumentVersionId, randomUUID()],
+      );
+    });
+    return { context, identityId, endpointId, consentId };
+  };
+
+  const a = await seed04Account('+79996100001');
+  const bPhone = '+79996100002';
+  const b = await seed04Account(bPhone);
+  const cPhone = '+79996100003';
+  const c = await seed04Account(cPhone);
+
+  const invB = await inviteToGroup(fixture.runtime, invPorts, {
+    context: a.context,
+    destinationKind: 'NEW_GROUP',
+    targetNumber: bPhone,
+    idempotencyKey: randomUUID(),
+  });
+  if (invB.replayed) { throw new Error('expected fresh invB'); }
+  await acceptInvitation(fixture.runtime, invPorts, {
+    claim: { context: b.context, proof: make04Proof(b.context, bPhone) },
+    token: invB.linkToken,
+    ifMatch: '0',
+    idempotencyKey: randomUUID(),
+  });
+
+  const grp = await fixture.asRuntime((tx) => getMyGroup(tx, grpPorts, a.context));
+  if (!grp.groupId) { throw new Error('Expected groupId for a'); }
+  const invC = await inviteToGroup(fixture.runtime, invPorts, {
+    context: a.context,
+    destinationKind: 'EXISTING_GROUP',
+    groupId: grp.groupId,
+    targetNumber: cPhone,
+    ifMatch: grp.compositionVersion,
+    idempotencyKey: randomUUID(),
+  });
+  if (invC.replayed) { throw new Error('expected fresh invC'); }
+  await revokeInvitation(fixture.runtime, invPorts, {
+    context: a.context,
+    invitationId: invC.invitationId,
+    ifMatch: String(grp.stateVersion + 1),
+    idempotencyKey: randomUUID(),
+  });
+
+  const grp2 = await fixture.asRuntime((tx) => getMyGroup(tx, grpPorts, a.context));
+  await removeMember(fixture.runtime, grpPorts, {
+    context: a.context,
+    targetIdentityId: b.identityId,
+    idempotencyKey: randomUUID(),
+    ifMatch: grp2.compositionVersion,
+    confirm: true,
+  });
+
+  const curVis = await fixture.asRuntime((tx) => getVisibilitySettings(tx, gate, a.context));
+  await updateVisibilitySettings(fixture.runtime, audit, ring04, gate, journal, {
+    context: a.context,
+    idempotencyKey: randomUUID(),
+    ifMatch: curVis.settingsETag,
+    patch: {
+      addressVisible: false,
+      contactsVisible: true,
+      filesVisible: true,
+      messagesVisible: true,
+      manageAllowed: true,
+      notifyOthers: true,
+    },
+  });
+
+  // Leave one PREPARED fence so restore_unresolved_scopes is also populated & reconciled.
+  await journal.prepare({
+    correlationId: randomUUID(),
+    scopeKind: 'SETTINGS',
+    scopeId: c.identityId,
+    fenceKind: 'SETTINGS_HIDDEN',
+    fenceValue: '1',
+  });
+  await new RevocationReconciler().reconcile(fixture.runtime, journal, gate);
+
+  // 037 writers: draft, intent, attempt, quarantine, sanitized, publication, request_client_files, privacy_controls.
+  const catalog04 = await createCatalog(fixture);
+  const sub = await fixture.asRuntime((client) =>
+    applyChannelSubmit(client, {
+      ring: ring04,
+      keySlots: slots,
+      policyId: fixture.policyId,
+      activityPolicy: () => policy,
+      city: () => Promise.resolve({ cityId: fixture.cityId, cityVersionId: fixture.cityVersionId, timezone: 'Europe/Moscow' }),
+      workflow: () => Promise.resolve('wf-r2-p05-v1'),
+      target: () => 'NEW',
+      aggregate: async (tx, input) => {
+        const cfg = { ring: ring04, keySlots: slots, environment };
+        if (!input.row.current_contact_revision_id || !input.row.current_preference_revision_id
+          || !input.row.current_address_revision_id || !input.row.current_appliance_revision_id) {
+          throw new Error('Missing revision ids');
+        }
+        await writeContact(tx, cfg, input.row.id, input.row.current_contact_revision_id, 1, 'MESSENGER', input.contact);
+        await writePreference(tx, input.row.id, input.row.current_preference_revision_id, 1, 'MESSENGER', input.timezone, undefined, undefined, input.form.preferredWindows);
+        await writeAddress(tx, cfg, input.row, input.row.current_address_revision_id, 1, input.form.address);
+        await writeAppliance(tx, cfg, input.row.id, input.row.current_appliance_revision_id, 1, input.form.appliance, input.form.fault);
+      },
+    }, {
+      channel: a.context,
+      proof: make04Proof(a.context, '+79996100001'),
+      idempotencyKey: randomUUID(),
+      form: {
+        appliance: { categoryId: catalog04.categoryId, modelText: 'Archive04 Washer' },
+        fault: { faultIds: [catalog04.faultId], description: 'Archive04' },
+        address: { street: 'ул. Мира', building: '5' },
+        preferredWindows: [{ from: '2026-12-06T10:00:00.000Z', to: '2026-12-06T12:00:00.000Z' }],
+        noCall: false,
+        consent: { documentVersionId: fixture.consentDocumentVersionId, evidenceRef: randomUUID() },
+      },
+    }),
+  );
+  const hist = await fixture.asRuntime((tx) => readGroupHistory(tx, { ring: ring04, gate }, { context: a.context, cursor: null }));
+  const reqHandle = hist.items.find((i) => i.publicNumber === sub.receipt.publicNumber)?.requestHandle;
+  if (!reqHandle) { throw new Error('Missing requestHandle for 037 archive'); }
+
+  const cfPorts = {
+    ring: ring04,
+    keySlots: slots,
+    environment,
+    gate,
+    storage: createTestClientFileStorage(),
+    quarantineBucket: 'quarantine-bucket',
+    sanitizedBucket: 'sanitized-bucket',
+    ledger: createTestClientFileLedger(),
+    sanitizer: createTestClientFileSanitizer(),
+    audit,
+    journal,
+    activityPolicy: () => policy,
+    limits: { maxFilesPerDraft: 5, maxFilesPerRequest: 5, maxFileBytes: 1024 * 1024, intentTtlSeconds: 3600 },
+  };
+  const draft = await openClientIntakeDraft(fixture.runtime, cfPorts, {
+    context: a.context,
+    proof: make04Proof(a.context, '+79996100001'),
+    documentVersionId: fixture.consentDocumentVersionId,
+    evidenceRef: randomUUID(),
+    idempotencyKey: randomUUID(),
+  });
+  const draftIntent = await createClientFileIntent(fixture.runtime, cfPorts, {
+    context: a.context,
+    draftId: draft.draftId,
+    declaredMime: 'image/png',
+    declaredBytes: 32,
+    idempotencyKey: randomUUID(),
+  });
+  await uploadClientFileAttempt(fixture.runtime, cfPorts, {
+    context: a.context,
+    intentId: draftIntent.intentId,
+    rawBytes: Buffer.alloc(32, 0x11),
+  });
+  await processAndPublishClientFile(fixture.runtime, cfPorts, draftIntent.intentId);
+
+  const reqIntent = await createClientFileIntent(fixture.runtime, cfPorts, {
+    context: a.context,
+    targetRequestHandle: reqHandle,
+    declaredMime: 'image/png',
+    declaredBytes: 32,
+    consentId: a.consentId,
+    idempotencyKey: randomUUID(),
+  });
+  await uploadClientFileAttempt(fixture.runtime, cfPorts, {
+    context: a.context,
+    intentId: reqIntent.intentId,
+    rawBytes: Buffer.alloc(32, 0x22),
+  });
+  await processAndPublishClientFile(fixture.runtime, cfPorts, reqIntent.intentId);
+}
+
+async function archiveP07_04Slice(db: Sql) {
+  const projections = P07_04_RESTORE_INVENTORY.map((t) => `(SELECT count(*)::int FROM foundation.${t}) AS "${t}"`);
+  const { rows: [counts] } = await db.query<Record<string, number>>(`SELECT ${projections.join(', ')}`);
+  const { rows: [details] } = await db.query<Record<string, unknown>>(`SELECT
+    (SELECT jsonb_agg(to_jsonb(g) ORDER BY g.id) FROM foundation.history_groups g) AS groups,
+    (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM foundation.history_group_memberships m) AS memberships,
+    (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM foundation.history_group_invitations i) AS invitations,
+    (SELECT jsonb_agg(to_jsonb(n) ORDER BY n.id) FROM foundation.membership_notices n) AS notices,
+    (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.identity_id) FROM foundation.identity_visibility_settings s) AS settings,
+    (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM foundation.identity_visibility_setting_events e) AS setting_events,
+    (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM foundation.history_group_command_results c) AS command_results,
+    (SELECT jsonb_agg(to_jsonb(u) ORDER BY u.correlation_id) FROM foundation.restore_unresolved_scopes u) AS unresolved,
+    (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM foundation.client_intake_draft d) AS drafts,
+    (SELECT jsonb_agg(to_jsonb(ci) ORDER BY ci.id) FROM foundation.client_file_intents ci) AS intents,
+    (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.file_id) FROM foundation.client_file_publications p) AS publications,
+    (SELECT jsonb_agg(to_jsonb(rcf) ORDER BY rcf.request_id, rcf.file_id) FROM foundation.request_client_files rcf) AS request_client_files,
+    (SELECT jsonb_agg(to_jsonb(pc) ORDER BY pc.intent_id) FROM foundation.client_file_privacy_controls pc) AS privacy_controls`);
+  return { counts, details };
+}
+
 async function snapshot(db: Sql, facts: ArchivedChannel, documentId: string) {
   const { rows: [data] } = await db.query<Record<string, unknown>>(`SELECT
     (SELECT to_jsonb(p) FROM foundation.channel_proofs p WHERE p.id=$1) AS proof,
@@ -847,6 +1115,7 @@ describe.runIf(enabled)('P07 isolated PostgreSQL archive restore', () => {
       try {
         const preliminary = await archivePreliminary(source);
         const facts = await populate(source, previous, original.slots, files, wire);
+        await populateP07_04Slice(source, original.slots);
         // The consumed invitation names a REAL binding effect, and that effect is the
         // one the CLIENT_CONFIRMED attestation of this revision was written under.
         expect((await source.migrator.query<{ command: string; actor: string; confirmed: boolean }>(
@@ -861,7 +1130,7 @@ describe.runIf(enabled)('P07 isolated PostgreSQL archive restore', () => {
         expect(targetOid).not.toBe(sourceOid);
         expect((await restored.query("SELECT to_regnamespace('foundation') AS schema")).rows).toEqual([{ schema: null }]);
         const sourceClient = await source.migrator.connect();
-        const { dump, before, numberBefore, preliminaryBefore, channelBefore, backup } = await (async () => {
+        const { dump, before, numberBefore, preliminaryBefore, channelBefore, p07_04Before, backup } = await (async () => {
           try {
             await sourceClient.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
             const { rows: [exported] } = await sourceClient.query<{ snapshot: string }>('SELECT pg_export_snapshot() AS snapshot');
@@ -872,9 +1141,10 @@ describe.runIf(enabled)('P07 isolated PostgreSQL archive restore', () => {
             const numberBefore = await readIdentityNumber(sourceClient, facts.numberId);
             const preliminaryBefore = await preliminarySnapshot(sourceClient, preliminary);
             const channelBefore = await archiveChannelSlice(sourceClient, facts);
+            const p07_04Before = await archiveP07_04Slice(sourceClient);
             const backup = await capturePayloadKeyBackup([identitySlot(numberBefore)], original.slots);
             const dump = pgArchive('pg_dump', source.database, ['--format=custom', `--snapshot=${exported.snapshot}`]);
-            return { dump, before, numberBefore, preliminaryBefore, channelBefore, backup };
+            return { dump, before, numberBefore, preliminaryBefore, channelBefore, p07_04Before, backup };
           } finally {
             await sourceClient.query('ROLLBACK').finally(() => { sourceClient.release(); });
           }
@@ -1053,6 +1323,27 @@ describe.runIf(enabled)('P07 isolated PostgreSQL archive restore', () => {
           SET state='EXPIRED', consumed_by_request_id=NULL WHERE id=$1`, [facts.proofId]))).toBe('23514');
         expect(await sqlStateOf(() => restored.query('DELETE FROM foundation.consent_records WHERE id=$1',
           [facts.revokedId]))).toBe('23514');
+
+        // P07-036 + P07-037 restore inventory counts & rows survive pg_dump/pg_restore, and append-only journals still reject mutations.
+        expect(Object.keys(p07_04Before.counts ?? {}).sort()).toEqual([...P07_036_TABLES, ...P07_037_RESTORE_INVENTORY].sort());
+        expect(p07_04Before.counts).toMatchObject({
+          history_groups: 1,
+          history_group_memberships: 2,
+          history_group_invitations: 2,
+          history_group_invitation_revocations: 1,
+          membership_notices: 1,
+          identity_visibility_settings: 1,
+          identity_visibility_setting_events: 1,
+          restore_unresolved_scopes: 1,
+          client_intake_draft: 1,
+          client_file_intents: 2,
+          client_file_publications: 2,
+          request_client_files: 1,
+          client_file_privacy_controls: 2,
+        });
+        expect(await archiveP07_04Slice(restored)).toEqual(p07_04Before);
+        expect(await sqlStateOf(() => restored.query(`UPDATE foundation.identity_visibility_setting_events SET action = 'REVEALED'`))).toBe('23514');
+        expect(await sqlStateOf(() => restored.query(`DELETE FROM foundation.history_group_command_results`))).toBe('23514');
       } finally { await target.dispose(async () => { await restored.end(); }); }
     } finally {
       await Promise.all([source.close(), sourceSlots?.close(), targetSlots?.close(), wire?.close()]);

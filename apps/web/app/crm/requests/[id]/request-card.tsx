@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { P05WireError } from '@fixlevelup/p03-contracts/p05';
 import { readRequestCard, readRequestEvents, RequestCardError, startRequestReview, unavailableSections } from '../client';
 import { date, providers, requestEventActorLabel, requestTypes, statuses } from '../format';
-import { RequestComments, RequestContactDetails } from './request-panels';
+import { RequestComments, RequestContactDetails, RequestMessages, RequestPhoneLink, RequestUndeliveredNotifications } from './request-panels';
 import type { CommentDraft } from './request-panels';
 
 type Card = Awaited<ReturnType<typeof readRequestCard>>;
@@ -146,6 +146,14 @@ export default function RequestCard({ id }: { id: string }) {
           <dt>Зона обслуживания</dt><dd>{card.facts.coverage ? coverage[card.facts.coverage] : 'Не оценена'}</dd>
           <dt>Способ связи</dt><dd>{card.contactMode ? contactModes[card.contactMode] : 'Не указан'}</dd>
           {card.provider && <><dt>Мессенджер</dt><dd>{providers[card.provider]}</dd></>}
+          {card.callPolicy === 'DO_NOT_CALL' && <><dt>Звонки</dt><dd>Звонок запрещён</dd></>}
+          {card.channel && <>
+            <dt>Канал (происхождение)</dt><dd>{providers[card.channel.provider]}</dd>
+            <dt>Метод подтверждения канала</dt><dd>{card.channel.proofMethod}</dd>
+            <dt>Подтверждён (UTC)</dt><dd><time dateTime={card.channel.proofAt}>{date.format(new Date(card.channel.proofAt))}</time></dd>
+            <dt>Привязка канала</dt><dd>{card.channel.bindingState === 'ACTIVE' ? 'Активна' : 'Неактивна'}</dd>
+            <dt>Согласие канала</dt><dd>{card.channel.consentState === 'GIVEN' ? 'Дано' : 'Отозвано'}</dd>
+          </>}
         </dl>
         {card.startReview && <button type="button" disabled={sending} onClick={() => { void startReview(); }}>
           {sending ? 'Начинаем проверку…' : 'Начать проверку'}
@@ -156,12 +164,27 @@ export default function RequestCard({ id }: { id: string }) {
         </>}
       </section>
       <Timeline id={card.id}/>
+      {card.phoneLink !== null && card.contactRevisionId !== null && <RequestPhoneLink
+        id={card.id}
+        contactRevisionId={card.contactRevisionId}
+        phoneLink={card.phoneLink}
+        proof={card.commandEtag && card.staffCsrf ? { etag: card.commandEtag, csrf: card.staffCsrf } : null}
+        refreshCard={refreshCard}
+      />}
       {card.commentsAvailable && <RequestComments id={card.id} proof={card.addComment} draft={commentDraft} refreshCard={refreshCard}/>}
+      {card.messagesAvailable && <RequestMessages
+        id={card.id}
+        proof={card.staffCsrf ? { etag: `"v${String(card.version)}"`, csrf: card.staffCsrf } : null}
+        refreshCard={() => { refreshCard(); }}
+      />}
+      {card.messagesAvailable && <RequestUndeliveredNotifications id={card.id}/>}
       {card.contactDetailsAvailable && <RequestContactDetails id={card.id}/>}
       <section className="panel" aria-labelledby="request-unavailable">
         <h2 id="request-unavailable">Пока недоступно</h2>
         <ul>{Object.entries(unavailableSections).filter(([key]) =>
-          (key !== 'comments' || !card.commentsAvailable) && (key !== 'contactDetails' || !card.contactDetailsAvailable),
+          (key !== 'comments' || !card.commentsAvailable)
+          && (key !== 'contactDetails' || !card.contactDetailsAvailable)
+          && (key !== 'messages' || !card.messagesAvailable),
         ).map(([key, label]) => <li key={key}>{label}</li>)}</ul>
       </section>
     </>}

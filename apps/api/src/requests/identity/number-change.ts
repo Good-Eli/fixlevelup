@@ -2,15 +2,16 @@ import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type { P07ChannelContext, P07Provider } from '@fixlevelup/p03-contracts/p07';
 import { sealManagedPayload } from '../crypto/payload-cipher.js';
-import { recordProof, requireProof } from '../intake/channel.js';
+import { allocateBindingVersion, recordProof, requireProof } from '../intake/channel.js';
 import type { ResolvedNumber } from '../intake/channel.js';
 import { deny } from '../intake/errors.js';
 import {
   activeBindingOf, channelActorScope, decisionClock, findCommandResult, fingerprintMatches,
   journalFingerprint, journalKey, lockCommandKey, lockContinuationConnection, lockContinuationEndpoint,
-  lockContinuationNumber, recordCommandResult, recordContinuation, reissueRecorded,
+  lockContinuationNumber, lockIdentityKeys, recordCommandResult, recordContinuation, recordRevocationFence,
+  reissueRecorded, revokeOpenIntakeDrafts,
 } from './continuation.js';
-import type { ActiveBinding, ChannelClaim, CommandOperation, ContinuationPorts } from './continuation.js';
+import type { ActiveBinding, ChannelClaim, CommandOperation, ContinuationPorts, PreparedRevocationFence } from './continuation.js';
 
 export interface ReplaceNumberInput {
   readonly expectedBindingVersion: number;
@@ -18,6 +19,7 @@ export interface ReplaceNumberInput {
   readonly key: string;
   /** Optional assertion, never a source of authority. */
   readonly identityId?: string;
+  readonly preparedFences?: readonly PreparedRevocationFence[];
 }
 
 export interface ReplaceNumberResult {
@@ -33,12 +35,16 @@ export type ChangeCrossChannelConsentInput = {
   readonly expectedBindingVersion: number;
   readonly evidenceRef: string;
   readonly key: string;
+  readonly preparedFences?: readonly PreparedRevocationFence[];
 } & (
   | { readonly action: 'GIVEN'; readonly claim: ChannelClaim; readonly documentVersionId: string }
   | { readonly action: 'REVOKED'; readonly context: P07ChannelContext }
 );
 
-export type NumberChangePorts = Pick<ContinuationPorts, 'ring' | 'keySlots' | 'ownership'>;
+export type NumberChangePorts = Pick<
+  ContinuationPorts,
+  'ring' | 'keySlots' | 'ownership' | 'revocationJournal' | 'revocationGate' | 'onRevocationPrepared'
+>;
 
 type NumberKey = Pick<ResolvedNumber, 'digest' | 'keyId'>;
 interface LockedPeriod {
@@ -82,7 +88,7 @@ async function lockBindingScope(client: PoolClient, context: P07ChannelContext, 
   }
   await lockContinuationEndpoint(client, context);
   const { rows: [endpoint] } = await client.query<{ id: string; state: string }>(`
-    SELECT id,state FROM foundation.channel_endpoints WHERE connection_id=$1 AND subject=$2 FOR UPDATE`,
+    SELECT id,state FROM foundation.channel_endpoints WHERE connection_id=$1 AND subject=$2 FOR SHARE`,
   [context.connectionId, context.subject]);
   if (!endpoint || endpoint.state !== 'ACTIVE') { return deny('BINDING_REVOKED'); }
   const { rows: periods } = await client.query<LockedPeriod>(`
@@ -91,6 +97,8 @@ async function lockBindingScope(client: PoolClient, context: P07ChannelContext, 
   [numbers.map((number) => number.digest)]);
   const binding = await activeBindingOf(client, endpoint.id);
   if (!binding) { return deny('BINDING_REVOKED'); }
+  // 04 §3.3 step 5: serialize with group membership/settings/consent mutations.
+  await lockIdentityKeys(client, [binding.identityId]);
   return { endpointId: endpoint.id, binding, numbers, periods };
 }
 
@@ -138,7 +146,8 @@ async function acceptProof(client: PoolClient, endpointId: string, claim: Channe
   const { rows: [proofState] } = await client.query<{ fresh_for_number: boolean; used: boolean }>(`
     SELECT proof.state='FRESH' AND proof.number_digest=$2 AND proof.issued_at=$3::timestamptz
       AND proof.method=$4 AND proof.sender_link_kind=$5 AS fresh_for_number,
-      EXISTS (SELECT FROM foundation.number_action_proof_uses used WHERE used.proof_id=proof.id) AS used
+      (EXISTS (SELECT FROM foundation.number_action_proof_uses used WHERE used.proof_id=proof.id)
+       OR EXISTS (SELECT FROM foundation.channel_proof_consumptions cpc WHERE cpc.proof_id=proof.id)) AS used
     FROM foundation.channel_proofs proof WHERE proof.id=$1 FOR UPDATE OF proof`,
   [proofRow.id, number.digest, proof.issuedAt, proof.method, proof.senderLink.kind]);
   if (!proofState?.fresh_for_number || proofState.used) { return deny('CHANNEL_PROOF_REQUIRED'); }
@@ -156,16 +165,18 @@ const consentRequired: BindingMode = { mode: 'CONSENT_REQUIRED', basis: null, co
 const consentGiven = (consentId: string): BindingMode => ({ mode: 'ALLOWED', basis: 'CUSTOMER_CONSENT', consentId });
 
 async function successorOf(client: PoolClient, endpointId: string, binding: ActiveBinding, mode: BindingMode,
-  reason: 'NUMBER_CHANGED' | 'CONSENT_CHANGED'): Promise<string> {
+  reason: 'NUMBER_CHANGED' | 'CONSENT_CHANGED'): Promise<{ readonly id: string; readonly version: number }> {
   const revoked = await client.query(`UPDATE foundation.endpoint_bindings
     SET state='REVOKED',revoke_reason=$2 WHERE id=$1 AND state='ACTIVE'`, [binding.id, reason]);
   if (revoked.rowCount !== 1) { return deny('PRECONDITION_FAILED'); }
+  await revokeOpenIntakeDrafts(client, binding.id);
   const id = randomUUID();
+  const nextVersion = await allocateBindingVersion(client, endpointId);
   await client.query(`INSERT INTO foundation.endpoint_bindings
     (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
     VALUES ($1,$2,$3,$4,'ACTIVE',$5,$6,$7)`,
-  [id, endpointId, binding.identityId, binding.version + 1, mode.mode, mode.basis, mode.consentId]);
-  return id;
+  [id, endpointId, binding.identityId, nextVersion, mode.mode, mode.basis, mode.consentId]);
+  return { id, version: nextVersion };
 }
 
 async function crossChannelDocument(client: PoolClient, exclusive: boolean) {
@@ -224,9 +235,15 @@ export async function replaceNumber(client: PoolClient, ports: NumberChangePorts
   input: ReplaceNumberInput): Promise<ReplaceNumberResult> {
   const { context, proof } = input.newClaim;
   await client.query('SET LOCAL synchronous_commit=on');
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertRuntimeReady(client);
+  }
   const connection = await lockContinuationConnection(client, context);
   const number = requireProof(ports.ring, context, proof);
   const { endpointId, binding, numbers, periods } = await lockBindingScope(client, context, number);
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertScopeResolved(client, 'BINDING', binding.id, 'BINDING_REVOKED');
+  }
   if (input.identityId !== undefined && input.identityId !== binding.identityId) { return deny('IDENTITY_CONFLICT'); }
   const { stored, journal } = await openCommand(client, ports, 'REPLACE_NUMBER', context, input.key,
     { expectedBindingVersion: input.expectedBindingVersion, numberDigest: number.digest.toString('hex'), digestKeyId: number.keyId });
@@ -245,6 +262,9 @@ export async function replaceNumber(client: PoolClient, ports: NumberChangePorts
   }
   if (binding.version !== input.expectedBindingVersion) { return deny('PRECONDITION_FAILED'); }
   const anchor = await numberAnchorOf(client, endpointId, binding, numbers, periods);
+  if (ports.revocationGate && anchor.period_id !== null) {
+    await ports.revocationGate.assertScopeResolved(client, 'NUMBER', anchor.period_id, 'NOT_FOUND');
+  }
   if (anchor.digest?.equals(number.digest)) { return deny('IDENTITY_CONFLICT'); } // Same number is Б1, not Г3.
   const occupied = periods.some((period) => period.number_digest.equals(number.digest));
   const ownership = await ports.ownership?.resolve(client, { number, endpointId });
@@ -254,44 +274,68 @@ export async function replaceNumber(client: PoolClient, ports: NumberChangePorts
   const mode = await replacementMode(client, connection.provider, endpointId);
   const t0 = await decisionClock(client);
 
+  await recordRevocationFence(client, ports, input.preparedFences, {
+    scopeKind: 'BINDING',
+    scopeId: binding.id,
+    fenceKind: 'REVOKED',
+    fenceValue: 'NUMBER_REPLACED',
+  });
   if (anchor.period_id !== null) {
+    await recordRevocationFence(client, ports, input.preparedFences, {
+      scopeKind: 'NUMBER',
+      scopeId: anchor.period_id,
+      fenceKind: 'NUMBER_REPLACED',
+      fenceValue: 'SUPERSEDED',
+    });
     const closed = await client.query(`UPDATE foundation.phone_identity_numbers
       SET valid_to=$3,ended_reason='SUPERSEDED' WHERE id=$1 AND identity_id=$2 AND valid_to IS NULL`,
     [anchor.period_id, binding.identityId, t0]);
     if (closed.rowCount !== 1) { return deny('PRECONDITION_FAILED'); }
   }
   const newNumberId = await openReplacementPeriod(client, ports, binding.identityId, number, t0);
-  const bindingId = await successorOf(client, endpointId, binding, mode, 'NUMBER_CHANGED');
+  const successor = await successorOf(client, endpointId, binding, mode, 'NUMBER_CHANGED');
   const changeId = randomUUID();
   await client.query(`INSERT INTO foundation.identity_number_changes
     (id,identity_id,endpoint_id,old_number_id,old_isolation_decision_id,new_number_id,old_binding_id,new_binding_id,proof_id,changed_at)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-  [changeId, binding.identityId, endpointId, anchor.period_id, anchor.isolation_id, newNumberId, binding.id, bindingId, proofId, t0]);
+  [changeId, binding.identityId, endpointId, anchor.period_id, anchor.isolation_id, newNumberId, binding.id, successor.id, proofId, t0]);
   await recordContinuation(client, { endpointId, proofId, number, rule: 'G3', outcome: 'CONTINUED', reason: 'NUMBER_CHANGED',
     identityId: binding.identityId, createdIdentityId: null, priorIdentityId: null,
     isolatedBindingId: null, continuationBindingId: null, decidedAt: t0 });
   const spent = await client.query(`INSERT INTO foundation.number_action_proof_uses (proof_id,number_change_id)
     VALUES ($1,$2) ON CONFLICT (proof_id) DO NOTHING`, [proofId, changeId]);
   if (spent.rowCount !== 1) { return deny('CHANNEL_PROOF_REQUIRED'); }
-  await recordCommandResult(client, { ...journal, outcome: 'REPLACED', resultId: changeId, resultBindingId: bindingId });
+  await recordCommandResult(client, { ...journal, outcome: 'REPLACED', resultId: changeId, resultBindingId: successor.id });
   return { identityId: binding.identityId, oldNumberId: anchor.period_id, newNumberId,
-    bindingId, bindingVersion: binding.version + 1, changedAt: t0 };
+    bindingId: successor.id, bindingVersion: successor.version, changedAt: t0 };
 }
 
 /** §4.5: append a consent event and version the binding only if it owns a number. */
-export async function changeCrossChannelConsent(client: PoolClient, ports: Pick<NumberChangePorts, 'ring'>,
-  input: ChangeCrossChannelConsentInput): Promise<{ readonly replayed: boolean }> {
+export async function changeCrossChannelConsent(
+  client: PoolClient,
+  ports: Pick<NumberChangePorts, 'ring' | 'revocationJournal' | 'revocationGate' | 'onRevocationPrepared'>,
+  input: ChangeCrossChannelConsentInput,
+): Promise<{ readonly replayed: boolean }> {
   const context = input.action === 'GIVEN' ? input.claim.context : input.context;
   await client.query('SET LOCAL synchronous_commit=on');
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertRuntimeReady(client);
+  }
   const connection = await lockContinuationConnection(client, context);
   if (connection.provider !== 'MAX') { return deny('CONSENT_REQUIRED'); }
   const number = input.action === 'GIVEN' ? requireProof(ports.ring, context, input.claim.proof) : undefined;
   const { endpointId, binding, numbers, periods } = await lockBindingScope(client, context, number);
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertScopeResolved(client, 'BINDING', binding.id, 'BINDING_REVOKED');
+  }
   const { stored, journal } = await openCommand(client, ports, 'CHANGE_CONSENT', context, input.key,
     { action: input.action, expectedBindingVersion: input.expectedBindingVersion,
       documentVersionId: input.action === 'GIVEN' ? input.documentVersionId : null,
       numberDigest: number?.digest.toString('hex') ?? null });
   if (stored) {
+    if (ports.revocationGate && stored.resultId) {
+      await ports.revocationGate.assertScopeResolved(client, 'CONSENT', stored.resultId, 'BINDING_REVOKED');
+    }
     const { rows: [result] } = await client.query<{ valid: boolean }>(`
       SELECT consent.action='REVOKED' OR (doc.current_version_id=consent.document_version_id
         AND NOT EXISTS (SELECT FROM foundation.consent_records r WHERE r.supersedes_id=consent.id)) AS valid
@@ -330,7 +374,16 @@ export async function changeCrossChannelConsent(client: PoolClient, ports: Pick<
   } else {
     const givenId = await liveConsentOf(client, endpointId, document.id, document.current_version_id, false);
     if (!givenId) { return deny('CONSENT_REQUIRED'); }
+    if (ports.revocationGate) {
+      await ports.revocationGate.assertScopeResolved(client, 'CONSENT', givenId, 'CONSENT_REQUIRED');
+    }
     consentId = randomUUID();
+    await recordRevocationFence(client, ports, input.preparedFences, {
+      scopeKind: 'CONSENT',
+      scopeId: givenId,
+      fenceKind: 'CONSENT_WITHDRAWN',
+      fenceValue: consentId,
+    });
     const inserted = await client.query(`INSERT INTO foundation.consent_records
       (id,channel_endpoint_id,document_id,document_version_id,purpose,action,legal_basis,source,evidence_ref,supersedes_id)
       SELECT $1,channel_endpoint_id,document_id,document_version_id,purpose,'REVOKED',legal_basis,source,$3,id
@@ -344,7 +397,16 @@ export async function changeCrossChannelConsent(client: PoolClient, ports: Pick<
     const { rows: [basis] } = await client.query<{ id: string | null }>(`
       SELECT cross_channel_consent_id AS id FROM foundation.endpoint_bindings WHERE id=$1`, [binding.id]);
     if (binding.mode !== nextMode.mode || basis?.id !== nextMode.consentId) {
-      bindingId = await successorOf(client, endpointId, binding, nextMode, 'CONSENT_CHANGED');
+      if (input.action === 'REVOKED') {
+        await recordRevocationFence(client, ports, input.preparedFences, {
+          scopeKind: 'BINDING',
+          scopeId: binding.id,
+          fenceKind: 'REVOKED',
+          fenceValue: 'CONSENT_WITHDRAWN',
+        });
+      }
+      const successor = await successorOf(client, endpointId, binding, nextMode, 'CONSENT_CHANGED');
+      bindingId = successor.id;
       await client.query(`INSERT INTO foundation.channel_binding_consent_changes
         (id,identity_id,endpoint_id,old_binding_id,new_binding_id,consent_id) VALUES ($1,$2,$3,$4,$5,$6)`,
       [randomUUID(), binding.identityId, endpointId, binding.id, bindingId, consentId]);

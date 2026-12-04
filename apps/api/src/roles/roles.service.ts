@@ -4,7 +4,10 @@ import type { PoolClient } from 'pg';
 import { AUTHORIZATION_SERVICE } from '../authz/authorization.resources.js';
 import { isSystemAdmin } from '../authz/authorization.service.js';
 import type { AuthorizationServiceApi, SessionProof, StaffWriteContext } from '../authz/authorization.service.js';
-import { GLOBAL_SCOPE, isCapability, isP03Capability, isP04Capability, isP05Capability, isPermissionCode, P03_CAPABILITY_METADATA, P05_MODULE, p04Module, PERMISSION_CONTRACT, PROTECTED_CAPABILITIES } from '../authz/capability.js';
+import {
+  CHANNEL_ADMIN_MODULE, GLOBAL_SCOPE, isCapability, isChannelAdminCapability, isP03Capability, isP04Capability, isP05Capability,
+  isPermissionCode, P03_CAPABILITY_METADATA, P05_MODULE, p04Module, PERMISSION_CONTRACT, PROTECTED_CAPABILITIES,
+} from '../authz/capability.js';
 import type { Capability, GrantScope, P05Capability } from '../authz/capability.js';
 import { staffReadFilter } from '../staff/staff-policy.js';
 import type { StaffDto } from '../staff/staff.service.js';
@@ -59,7 +62,10 @@ async function projected(ctx: StaffWriteContext, id: string | null): Promise<Rol
       }
       // Display only the scopes this role is allowed to store. A P03 catalog collision or
       // protected-domain drift must not become a delegable (or visible) grant.
-      if (!isPermissionCode(g.code)) { continue; }
+      if (!isPermissionCode(g.code) && !isChannelAdminCapability(g.code)) { continue; }
+      // P07-06a: `channels.*` only as the exact ordinary `channels` catalog row; the scope
+      // filter below keeps it on the SYSTEM ADMIN role at GLOBAL.
+      if (isChannelAdminCapability(g.code) && (g.protected !== false || g.module !== CHANNEL_ADMIN_MODULE)) { continue; }
       if (isP03Capability(g.code) && (g.protected !== false || g.module !== P03_CAPABILITY_METADATA[g.code].module)) { continue; }
       if (isP04Capability(g.code) && (g.protected !== false || g.module !== p04Module(g.code))) { continue; }
       // P05 is displayed exactly as stored (it is never issued by this writer), but only

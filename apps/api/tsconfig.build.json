@@ -7,6 +7,9 @@
   },
   "include": ["src/**/*.ts"],
   "exclude": ["tests", "dist", "build", "node_modules", "src/form-session", "src/requests",
+    "src/history", "src/notifications", "src/contact-tasks",
+    "src/files/client-files", "src/files/file-restore/p07-client-restore.ts",
     "src/files/file-access/ready-attachment.ts", "src/infrastructure/admission/launcher.ts",
-    "src/infrastructure/admission/registry.ts", "src/infrastructure/admission/control-contour.ts"]
+    "src/infrastructure/admission/registry.ts", "src/infrastructure/admission/control-contour.ts",
+    "src/channels"]
 }

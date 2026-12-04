@@ -6,7 +6,7 @@ export type TechnicalEvent =
   | 'started' | 'heartbeat' | 'shutdown_started' | 'shutdown_completed'
   | 'shutdown_failed' | 'shutdown_timeout' | 'startup_failed' | 'request_failed'
   | 'outbox_unavailable' | 'outbox_lease_lost' | 'intake_maintenance_unavailable'
-  | 'admission_missing' | 'admission_denied';
+  | 'notification_maintenance_unavailable' | 'admission_missing' | 'admission_denied';
 
 export class SafeLogger implements LoggerService {
   private readonly output: ConsoleLogger;

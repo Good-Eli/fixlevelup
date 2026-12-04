@@ -561,7 +561,7 @@ describe.runIf(enabled)(`P05 isolated T, real HTTPS and PostgreSQL ${channelProo
     failure(await https('GET',path),401,'UNAUTHORIZED');
     failure(await https('GET',`${path}?cityId=${fixture.cityId}`,undefined,staff()),404,'NOT_FOUND');
     const empty = await read();
-    expect(empty).toMatchObject({definitionsVersion:'p06-v1',cityId:fixture.cityId,cityVersionId:fixture.cityVersionId,timezone:fixture.timezone});
+    expect(empty).toMatchObject({definitionsVersion:'p07-v1',cityId:fixture.cityId,cityVersionId:fixture.cityVersionId,timezone:fixture.timezone});
     const day = record(empty['localDay']);
     expect(text(day,'from') <= text(empty,'asOf') && text(empty,'asOf') < text(day,'to')).toBe(true);
     for (const key of ready) { expect(metric(empty,key)).toMatchObject({state:'ready',count:0}); }

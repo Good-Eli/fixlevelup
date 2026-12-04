@@ -1,17 +1,20 @@
 import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import {
-  GEO_SCOPE_CONTRACT, isCapability, isDerivedOnlyCapability, isGeoCapability, isP03Capability, isP04Capability,
+  CHANNEL_ADMIN_CAPABILITIES, CHANNEL_ADMIN_MODULE, GEO_SCOPE_CONTRACT, isCapability, isChannelAdminCapability,
+  isDerivedOnlyCapability, isGeoCapability, isP03Capability, isP04Capability,
   isP05Capability, isPermissionCode, P03_CAPABILITY_METADATA, P04_SCOPE_CONTRACT, P05_CAPABILITIES, P05_MODULE,
   P05_SCOPE_CONTRACT, p04Module, PERMISSION_CONTRACT, PERMISSION_CODES, PROTECTED_CAPABILITIES,
 } from '../authz/capability.js';
-import type { GeoCapability, GrantScope, P05Capability, PermissionCode } from '../authz/capability.js';
+import type { ChannelAdminCapability, GeoCapability, GrantScope, P05Capability, PermissionCode } from '../authz/capability.js';
 import { isSystemAdmin } from '../authz/authorization.service.js';
 import type { AccessView, EffectiveRole } from '../authz/authorization.service.js';
 import { holdsGlobalP03, p03GrantableScopes } from '../authz/p03-grants.js';
 import { holdsGlobalP04, p04GrantableScopes } from '../authz/p04-grants.js';
 import { p05GrantableScopes } from '../authz/p05-grants.js';
 
-export interface RoleGrant { code: PermissionCode; scope: GrantScope }
+/** P07-06a: `channels.*` is stored like any role grant, but it never joins the closed
+ * `PermissionCode` dictionary (contract P07-06 §4.1 rule 2). */
+export interface RoleGrant { code: PermissionCode | ChannelAdminCapability; scope: GrantScope }
 /**
  * The exact refusal of a derived-only P05 grant (contract P07-03 §1 O4, §3 D71).
  *
@@ -65,7 +68,10 @@ export function emptyBody(body: unknown): void { fields(body, []); }
  * scope. Geography is CITY on an ordinary role, GLOBAL only on the SYSTEM ADMIN role, and
  * `geography.publish` never belongs to a non-administrator or to the technician channel
  * role at all (migration 012 enforces the same rule in the database). */
-export function grantableScopes(code: PermissionCode, target: Pick<EffectiveRole, 'type' | 'code'>): readonly GrantScope[] {
+export function grantableScopes(code: PermissionCode | ChannelAdminCapability,
+  target: Pick<EffectiveRole, 'type' | 'code'>): readonly GrantScope[] {
+  // P07-06a (D89): one administrator. MANAGER, CUSTOM and TECHNICIAN may hold no scope.
+  if (isChannelAdminCapability(code)) { return isSystemAdmin({ id: '', type: target.type, code: target.code }) ? ['GLOBAL'] : []; }
   if (isCapability(code)) { return [PERMISSION_CONTRACT[code]]; }
   if (isP03Capability(code)) { return p03GrantableScopes(code, target); }
   if (isP04Capability(code)) { return p04GrantableScopes(code, target); }
@@ -89,12 +95,14 @@ export interface PermissionReplacement { readonly grants: readonly RoleGrant[]; 
 export function permissionReplacement(body: unknown): PermissionReplacement {
   const obj = fields(body, ['permissions', 'revokeP05Permissions']);
   const input = obj['permissions'];
-  if (!Object.hasOwn(obj, 'permissions') || !Array.isArray(input) || input.length > PERMISSION_CODES.length) { throw new BadRequestException(); }
-  const seen = new Set<PermissionCode>();
+  if (!Object.hasOwn(obj, 'permissions') || !Array.isArray(input)
+    || input.length > PERMISSION_CODES.length + CHANNEL_ADMIN_CAPABILITIES.length) { throw new BadRequestException(); }
+  const seen = new Set<PermissionCode | ChannelAdminCapability>();
   const grants = input.map((item: unknown): RoleGrant => {
     const entry = fields(item, ['code', 'scope']);
     const code = entry['code'];
-    if (!Object.hasOwn(entry, 'code') || !Object.hasOwn(entry, 'scope') || !isPermissionCode(code) || seen.has(code)) { throw new BadRequestException(); }
+    if (!Object.hasOwn(entry, 'code') || !Object.hasOwn(entry, 'scope') || !(isPermissionCode(code) || isChannelAdminCapability(code))
+      || seen.has(code)) { throw new BadRequestException(); }
     // Refused before the scope check: a derived-only code has NO storable scope, and the
     // reason is the code itself, not this body's scope value.
     if (isDerivedOnlyCapability(code)) { throw new DerivedOnlyGrantError(); }
@@ -121,6 +129,11 @@ export function permissionReplacement(body: unknown): PermissionReplacement {
  * are never protected: protection would make the grant mandatory on every ADMIN, while
  * the owner's rule is an explicit individual grant only. */
 export function catalogEntry(row: { code: string; description: string; module: string; protected: boolean }): PermissionDto | null {
+  if (isChannelAdminCapability(row.code)) {
+    // P07-06a: an ordinary GLOBAL row of the exact `channels` module; drift stays invisible.
+    if (row.protected || row.module !== CHANNEL_ADMIN_MODULE) { return null; }
+    return { code: row.code, module: row.module, description: row.description, protected: false, scope: 'GLOBAL', scopes: ['GLOBAL'] };
+  }
   if (isCapability(row.code)) {
     if (row.protected !== PROTECTED_CAPABILITIES.includes(row.code)) { return null; }
     const scope = PERMISSION_CONTRACT[row.code];
@@ -194,6 +207,19 @@ export function checkReplacement(actor: AccessView, target: EffectiveRole, catal
   }
   for (const grant of desired) {
     const item = catalog.find(({ code }) => code === grant.code);
+    if (isChannelAdminCapability(grant.code)) {
+      // P07-06a (D89): decided BEFORE the generic scope check, so a manager/custom target
+      // is a 403 (never a 400). On the SYSTEM ADMIN role the actor must hold the exact
+      // code itself; the role is its own, so retention never applies and a removed
+      // `channels.*` grant cannot be self-issued by a direct HTTP call.
+      if (!targetAdmin) { throw new ForbiddenException(); }
+      if (!item || !grantableScopes(grant.code, target).includes(grant.scope)) { throw new BadRequestException(); }
+      const mayRetainChannel = actor.role.id !== target.id && actor.permissions.includes('roles.read')
+        && current.some((g) => g.code === grant.code && g.scope === grant.scope);
+      if (!actor.permissions.includes('roles.permissions.manage')
+        || (!(actor.channelPermissions ?? []).includes(grant.code) && !mayRetainChannel)) { throw new ForbiddenException(); }
+      continue;
+    }
     if (!item || !grantableScopes(grant.code, target).includes(grant.scope)) { throw new BadRequestException(); }
     // Keeping an existing grant is not delegation, but a blind writer must not
     // distinguish "already enabled" from "not enabled" via a 200/403 response.

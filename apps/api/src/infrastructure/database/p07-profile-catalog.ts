@@ -24,10 +24,11 @@ import { P05_CHAIN_FUNCTIONS, P05_CHAIN_TABLES, S3_CODES } from './p05-profile-c
 
 type CatalogClient = Pick<Client, 'query'>;
 
-export const P07_HEAD = '20261203000200_p07_preliminary_phone_intake';
+export const P07_04_HEAD = '20261204000200_p07_client_files';
+export const P07_HEAD = '20261206000300_p07_channel_admin_acl';
 
-/** Tables created by migrations 025–030 and extended by the P07-02/P07-03 slices. */
-export const P07_TABLES = Object.freeze([
+/** Tables created by migrations 025–037 (up through `P07_04_HEAD`). */
+export const P07_04_TABLES = Object.freeze([
   'channel_connections', 'channel_endpoints', 'phone_identities', 'phone_identity_numbers',
   'endpoint_bindings', 'channel_proofs', 'identity_activity', 'request_channel_origins',
   'request_call_policies',
@@ -46,10 +47,45 @@ export const P07_TABLES = Object.freeze([
   'intake_call_codes', 'intake_call_throttle_buckets', 'intake_preliminary_match_attempts',
   'intake_preliminary_conversions', 'request_phone_link_challenges',
   'request_contact_attestations', 'intake_call_operations', 'intake_preliminary_file_cleanup',
+  // P07-04a/b (036): history groups, memberships, invitations, notices, visibility settings,
+  // proof consumptions, and revocation/restore reconciliation tables.
+  'history_groups', 'history_group_memberships', 'history_group_invitations',
+  'history_group_invitation_revocations', 'membership_notices',
+  'identity_visibility_settings', 'identity_visibility_setting_events',
+  'history_group_command_results', 'channel_proof_consumptions',
+  'restore_fence_applied', 'restore_reconciliation_state', 'restore_unresolved_scopes',
+  // P07-04c (037): client intake drafts, client files, dual-branch grants and detachments.
+  'client_intake_draft', 'client_file_intents', 'client_file_attempts',
+  'client_file_quarantine_objects', 'client_file_sanitized', 'client_file_publications',
+  'request_client_files', 'request_file_client_detachments', 'client_file_privacy_controls',
+  'client_file_delete_items', 'client_file_access_grants', 'client_file_command_results',
 ]);
 
-/** Guard and lock-key functions the P07 slice owns. */
-export const P07_FUNCTIONS = Object.freeze([
+/** Tables created by post-04 slices (038–041). */
+const P07_POST_04_TABLES = Object.freeze([
+  // P07-05a (038): notifications, reserve settings, number prompts, outbox skips.
+  'identity_notification_settings', 'endpoint_number_prompts',
+  'notification_attempts', 'notification_outbox_skips',
+  // P07-05b (039): request messages, inquiries, callbacks & reply deliveries.
+  'request_messages', 'request_message_payloads', 'callback_requests',
+  'request_message_tasks', 'inquiry_payloads', 'inquiry_replies',
+  // P07-06a (040): connection revisions/controls, customer channel options, the offer
+  // catalog and the channel policy with their pointers, admin journal, proof admission.
+  'channel_connection_revisions', 'channel_connection_controls',
+  'customer_channel_options', 'customer_channel_option_versions',
+  'channel_offer_catalog_versions', 'channel_offer_catalog_entries', 'channel_offer_catalog_current',
+  'channel_policy_versions', 'channel_policy_current',
+  'channel_admin_command_results', 'channel_proof_admission_records',
+  // P07-06a (041): D evidence, C-tech runs/results, C-live runs/results.
+  'channel_capability_evidence', 'channel_check_runs', 'channel_readiness_checks',
+  'channel_live_acceptance_runs', 'channel_live_acceptances',
+]);
+
+/** Tables created by migrations 025–030 and extended by the P07-02…P07-06 slices. */
+export const P07_TABLES = Object.freeze([...P07_04_TABLES, ...P07_POST_04_TABLES]);
+
+/** Guard and lock-key functions owned by migrations 025–037 (up through `P07_04_HEAD`). */
+export const P07_04_FUNCTIONS = Object.freeze([
   'channel_connections_guard', 'channel_endpoints_guard', 'phone_identity_numbers_guard',
   'endpoint_bindings_guard', 'channel_proofs_guard', 'identity_activity_guard',
   'p07_connection_lock_key', 'p07_number_lock_key', 'reference_entry_versions_system_guard',
@@ -75,7 +111,52 @@ export const P07_FUNCTIONS = Object.freeze([
   'request_files_preliminary_guard',
   'request_role_permissions_derived_only_guard', 'intake_preliminary_contexts_guard',
   'intake_preliminary_purge', 'intake_preliminary_maintain',
+  // P07-04a/b (036).
+  'p07_identity_lock_key', 'number_action_proof_uses_bridge', 'channel_proofs_consumption_guard',
+  'history_group_accept_receipt_guard', 'history_group_invitation_accept_guard',
+  'history_groups_state_version_guard', 'history_group_invitation_revocations_guard',
+  'history_group_invitation_revoke_close', 'history_group_invitations_terminal_guard',
+  'history_group_invitations_insert_guard', 'history_group_memberships_terminal_guard',
+  'membership_notices_terminal_guard', 'identity_visibility_settings_guard',
+  'history_group_memberships_insert_guard', 'history_groups_creation_guard',
+  'history_groups_creation_final_guard', 'membership_notices_expire',
+  'restore_reconcile_clear_unresolved', 'p07_read_identity_phone_cell',
+  // P07-04c (037).
+  'client_intake_draft_consume_final_guard', 'client_intake_draft_insert_guard',
+  'client_intake_draft_update_guard', 'client_file_intents_guard',
+  'client_file_attempts_update_guard', 'client_file_quarantine_update_guard',
+  'client_file_sanitized_update_guard', 'client_file_publications_insert_guard',
+  'request_client_files_insert_guard',
+  'request_file_client_detachments_insert_guard', 'request_client_files_update_guard',
+  'client_file_privacy_controls_guard', 'client_file_access_grants_update_guard',
+  'p07_037_immutable_row_guard', 'p07_append_only_guard',
 ]);
+
+/** Guard and helper functions owned by post-04 slices (038–042). */
+const P07_POST_04_FUNCTIONS = Object.freeze([
+  // P07-05a (038).
+  'notification_attempts_guard', 'identity_notification_settings_guard',
+  'endpoint_number_prompts_guard', 'notification_outbox_skips_guard',
+  'p07_endpoint_number_current',
+  // P07-05b (039).
+  'callback_requests_guard', 'request_messages_append_only_guard',
+  'request_message_payloads_append_only_guard', 'request_message_tasks_append_only_guard',
+  'inquiry_payloads_guard', 'inquiry_replies_guard',
+  'request_messages_payload_deferred_guard',
+  'callback_requests_inquiry_payload_deferred_guard',
+  // P07-06a (042): append-only functions, state/evidence guards, the catalog seal and
+  // the admin-only guard of channels.* grants.
+  'channel_evidence_immutable', 'channel_evidence_no_truncate',
+  'customer_channel_option_versions_guard', 'channel_connection_controls_guard',
+  'channel_offer_catalog_current_guard', 'channel_policy_current_guard',
+  'channel_offer_catalog_entries_insert_guard',
+  'channel_check_runs_guard', 'channel_readiness_checks_guard',
+  'channel_capability_evidence_guard', 'channel_live_acceptance_runs_guard',
+  'channel_live_acceptances_guard', 'channel_role_permissions_admin_only_guard',
+]);
+
+/** Guard and lock-key functions the P07 slice owns. */
+export const P07_FUNCTIONS = Object.freeze([...P07_04_FUNCTIONS, ...P07_POST_04_FUNCTIONS]);
 
 /**
  * The permission catalogue rows the intake path actually consults.
@@ -85,8 +166,19 @@ export const P07_FUNCTIONS = Object.freeze([
  * derived-only code of D71/D72 is appended explicitly, because its row is part of the
  * physical contract too — a deactivated or missing `requests.preliminary.read` row
  * removes the whole queue capability, and a pin that ignored it would not notice.
+ * The ten human `channels.*` codes of P07-06a (042, D89) are pinned for the same
+ * reason: a deactivated or re-described row silently changes who may administer a
+ * customer channel.
  */
-export const P07_CATALOG_CODES = Object.freeze([...S3_CODES, 'requests.preliminary.read']);
+export const P07_CHANNEL_CATALOG_CODES = Object.freeze([
+  'channels.connections.read', 'channels.connections.manage',
+  'channels.options.read', 'channels.options.manage', 'channels.options.publish',
+  'channels.maintenance.manage', 'channels.evidence.attest', 'channels.readiness.run',
+  'channels.live.acceptance.run', 'channels.settings.manage',
+]);
+export const P07_04_CATALOG_CODES = Object.freeze([...S3_CODES, 'requests.preliminary.read']);
+export const P07_CATALOG_CODES = Object.freeze([...P07_04_CATALOG_CODES,
+  ...P07_CHANNEL_CATALOG_CODES]);
 
 /** The one sequence the intake write path depends on. */
 export const P07_SEQUENCES = Object.freeze(['request_public_numbers']);
@@ -132,6 +224,7 @@ export const P07_P05_DELTA = Object.freeze({
  * The relations whose row-security policies are part of the reviewed state: every
  * table the profile measures, so a policy cannot be added invisibly.
  */
+export const P07_04_POLICY_TABLES = Object.freeze([...P07_04_TABLES, ...P05_CHAIN_TABLES]);
 export const P07_POLICY_TABLES = Object.freeze([...P07_TABLES, ...P05_CHAIN_TABLES]);
 
 /** Every migration in the P07 chain, in order, with its exact name. */
@@ -146,6 +239,13 @@ export const P07_MIGRATIONS = Object.freeze([
   '20261202000100_p07_identity_continuations',
   '20261202000200_p07_link_confirmations_number_change',
   '20261203000100_p07_channel_link',
+  '20261203000200_p07_preliminary_phone_intake',
+  '20261204000100_p07_history_groups',
+  '20261204000200_p07_client_files',
+  '20261205000100_p07_notifications',
+  '20261205000200_p07_messages_callback',
+  '20261206000100_p07_channel_admin_catalog',
+  '20261206000200_p07_channel_evidence',
   P07_HEAD,
 ]);
 /**
@@ -155,8 +255,11 @@ export const P07_MIGRATIONS = Object.freeze([
  */
 export const P07_EXPECTED_MIGRATION_COUNT = 24 + P07_MIGRATIONS.length;
 
+/** SHA-256 of the `001..037` (`P07_04_HEAD`) migration name:checksum entries, sorted by name and joined by LF. */
+export const P07_04_HISTORY_MANIFEST_DIGEST = 'f087feabb50125ffa39c093aac0090689c775b89cf70fbeddd540ae87b4923f7';
+
 /** SHA-256 of the reviewed migration name:checksum entries, sorted by name and joined by LF. */
-export const P07_HISTORY_MANIFEST_DIGEST = 'd00b251939abafa928c733302a7c7a46d4f2ca25444d7c1244fecc81f0e1ed58';
+export const P07_HISTORY_MANIFEST_DIGEST = '5f49099a1ae50d8d98817a4dbfe3847e6365c893fdc172047114aac5afa173c4';
 
 const P07_SQL = `WITH tables AS (
     SELECT * FROM pg_class WHERE relnamespace='foundation'::regnamespace AND relname=ANY($1::text[])
@@ -551,13 +654,22 @@ const P07_ENFORCEMENT_SQL = `WITH tables AS (
       ORDER BY section COLLATE "C",name COLLATE "C",value::text COLLATE "C")::text FROM facts),'UTF8')),'hex') AS enforcement`;
 
 /**
+ * Pins measured on a clean PostgreSQL 18.7 chain through `P07_04_HEAD` (`001..037`),
+ * on a disposable database with the reviewed database ACL.
+ */
+export const P07_04_PINS = Object.freeze({
+  metadata: '4d14e26a5a939d7d2167bdfbdc68c6cf58af60b851ab78e7cfdc1da4bff26f92',
+  enforcement: 'd5f7ad30c302020a464d1a28fa42556b77a86b825ab507691a9b284537b6b1ea',
+});
+
+/**
  * Pins measured on a clean PostgreSQL 18.7 chain through `P07_HEAD`, on a
  * disposable database with the reviewed database ACL (PUBLIC revoked, CONNECT
  * granted to the two roles). An empty pin is a refusal, not a pass.
  */
 const P07_PINS = Object.freeze({
-  metadata: '015061996793e2241425588beeb4c8cf3c64a21e5bce526f00aa42fa35a340d5',
-  enforcement: '89940f0fef3a023a7261a83c1e09b751e60c5f43914902d96af4bc09710866cc',
+  metadata: '3c16cb0d3844c676c49cb230571778301da72a74984257a8fa6d4b9235e69d54',
+  enforcement: 'ae8121a06603bb303e4cf7e9f16fa0c2c8e40b95202c695eb5d27ca16300ab6b',
 });
 
 export const P07_PHYSICAL_CONTRACT_DIGEST = createHash('sha256')
@@ -570,16 +682,30 @@ export interface P07Measurement {
   readonly compatible: boolean;
 }
 
-export async function readP07Metadata(client: CatalogClient): Promise<P07Measurement> {
+async function readP07SliceMetadata(
+  client: CatalogClient,
+  tables: readonly string[],
+  functions: readonly string[],
+  catalogCodes: readonly string[],
+  policyTables: readonly string[],
+): Promise<P07Measurement> {
   const { rows: [facts] } = await client.query<{ metadata: string; compatible: boolean }>(P07_SQL, [
-    P07_TABLES, P07_P05_DELTA.tables, P07_P05_DELTA.columns,
-    P07_P05_DELTA.constraints, P07_P05_DELTA.indexes, P07_FUNCTIONS,
-    P07_P05_DELTA.coreTables, P07_CATALOG_CODES, P07_P05_DELTA.coreFunctions,
-    P07_SEQUENCES, P07_POLICY_TABLES,
+    tables, P07_P05_DELTA.tables, P07_P05_DELTA.columns,
+    P07_P05_DELTA.constraints, P07_P05_DELTA.indexes, functions,
+    P07_P05_DELTA.coreTables, catalogCodes, P07_P05_DELTA.coreFunctions,
+    P07_SEQUENCES, policyTables,
   ]);
   const { rows: [enforcement] } = await client.query<{ enforcement: string }>(P07_ENFORCEMENT_SQL,
-    [P07_TABLES, P07_P05_DELTA.tables, P07_FUNCTIONS, P07_P05_DELTA.coreTables]);
+    [tables, P07_P05_DELTA.tables, functions, P07_P05_DELTA.coreTables]);
   return { metadata: facts?.metadata, enforcement: enforcement?.enforcement, compatible: facts?.compatible === true };
+}
+
+export async function readP07Metadata(client: CatalogClient): Promise<P07Measurement> {
+  return readP07SliceMetadata(client, P07_TABLES, P07_FUNCTIONS, P07_CATALOG_CODES, P07_POLICY_TABLES);
+}
+
+export async function readP07_04Metadata(client: CatalogClient): Promise<P07Measurement> {
+  return readP07SliceMetadata(client, P07_04_TABLES, P07_04_FUNCTIONS, P07_04_CATALOG_CODES, P07_04_POLICY_TABLES);
 }
 
 /**
@@ -587,14 +713,27 @@ export async function readP07Metadata(client: CatalogClient): Promise<P07Measure
  * the runtime holds no table-level privilege on any P07 table. A drift in either
  * half fails closed.
  *
+ * When zero post-04 objects (`038..042`) exist, the database is measured against the
+ * `001..037` (`P07_04_HEAD`) pins; if any post-04 object is present, it is measured
+ * against the full `001..042` (`P07_HEAD`) pins.
+ *
  * The launcher proves migration history over its operator connection. Runtime
  * readiness and pool guards use this physical check without reading the journal.
  */
 export async function probeP07Catalog(client: CatalogClient): Promise<boolean> {
   try {
-    const measured = await readP07Metadata(client);
+    const { rows: [postCheck] } = await client.query<{ has_post_04: boolean }>(`SELECT (
+        EXISTS (SELECT 1 FROM pg_class WHERE relnamespace='foundation'::regnamespace AND relname=ANY($1::text[]))
+        OR EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace='foundation'::regnamespace AND proname=ANY($2::text[]))
+        OR EXISTS (SELECT 1 FROM foundation.permissions WHERE code=ANY($3::text[]))
+      ) AS has_post_04`,
+    [P07_POST_04_TABLES, P07_POST_04_FUNCTIONS, P07_CHANNEL_CATALOG_CODES]);
+    const hasPost04 = postCheck?.has_post_04 === true;
+    const measured = hasPost04 ? await readP07Metadata(client) : await readP07_04Metadata(client);
+    const pins = hasPost04 ? P07_PINS : P07_04_PINS;
+    const tables = hasPost04 ? P07_TABLES : P07_04_TABLES;
     if (!measured.compatible) { return false; }
-    if (measured.metadata !== P07_PINS.metadata || measured.enforcement !== P07_PINS.enforcement) { return false; }
+    if (measured.metadata !== pins.metadata || measured.enforcement !== pins.enforcement) { return false; }
     // Column-level grants are pinned by the digest; table-level rights are checked
     // explicitly on the P07 tables so the reason for a refusal is never ambiguous.
     // The CORE relations are deliberately not swept here: the P05 contract grants
@@ -604,7 +743,7 @@ export async function probeP07Catalog(client: CatalogClient): Promise<boolean> {
     const broad = await client.query<{ elevated: boolean }>(`SELECT EXISTS (SELECT FROM pg_class c
       WHERE c.relnamespace='foundation'::regnamespace AND c.relname=ANY($1::text[])
         AND has_table_privilege('fixlevelup_runtime',c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')) AS elevated`,
-    [P07_TABLES]);
+    [tables]);
     return broad.rows[0]?.elevated === false;
   } catch { return false; }
 }
@@ -621,6 +760,26 @@ export async function p07HistoryHeadMatches(client: CatalogClient): Promise<bool
       FROM foundation._prisma_migrations`);
     return history?.count === P07_EXPECTED_MIGRATION_COUNT && history.complete === true
       && history.digest === P07_HISTORY_MANIFEST_DIGEST;
+  } catch { return false; }
+}
+
+/** Verify migrations 001..037 up to `P07_04_HEAD` are cleanly applied. */
+export async function p07_04HistoryAtLeast(client: CatalogClient): Promise<boolean> {
+  try {
+    const idx = P07_MIGRATIONS.indexOf(P07_04_HEAD);
+    if (idx < 0) { return false; }
+    const expectedCount = 24 + idx + 1;
+    const { rows: [history] } = await client.query<{ count: number; complete: boolean | null; has_head: boolean; digest: string | null }>(`SELECT
+        count(*)::int AS count,
+        bool_and(finished_at IS NOT NULL AND isfinite(finished_at)
+          AND rolled_back_at IS NULL AND applied_steps_count = 1 AND logs IS NULL) AS complete,
+        bool_or(migration_name = $1) AS has_head,
+        encode(sha256(convert_to(string_agg(migration_name||':'||checksum,chr(10)
+          ORDER BY migration_name COLLATE "C"),'UTF8')),'hex') AS digest
+      FROM foundation._prisma_migrations
+      WHERE migration_name <= $1`, [P07_04_HEAD]);
+    return history?.count === expectedCount && history.complete === true
+      && history.has_head && history.digest === P07_04_HISTORY_MANIFEST_DIGEST;
   } catch { return false; }
 }
 

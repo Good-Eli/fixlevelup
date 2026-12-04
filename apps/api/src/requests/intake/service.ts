@@ -5,7 +5,7 @@ import {
   decodeP05Body, decodeP05ManualRequest, p05DecodeStatus, P05DecodeError, P05_IF_MATCH_OPERATIONS, parseP05Etag,
 } from '@fixlevelup/p03-contracts/p05';
 import type { P05BodyOperation, P05Bodies, P05CallbackRequest, P05ManualRequest, P05ManualRepairRequest, P05RepairRequest, P05ChannelSelection, P05FContact } from '@fixlevelup/p03-contracts/p05';
-import type { P05AuthorizationApi, P05Context, SessionProof } from '../../authz/authorization.service.js';
+import type { AccessView, P05AuthorizationApi, P05Context, SessionProof } from '../../authz/authorization.service.js';
 import { P05CommitUnknown } from '../../authz/authorization.service.js';
 import type { P05Capability } from '../../authz/capability.js';
 import { requireFormSessionPool, requireRequestEffectsPool } from '../../infrastructure/admission/pool-guard.js';
@@ -26,9 +26,11 @@ import type { RequestFailureCode } from './errors.js';
 import { activeReference, confirmEvidence, confirmOffer, currentCity, formBasisOf, geoFence, lockConsent,
   resolveStaffBasis, staffEvidenceLive, submitEdge } from './basis.js';
 import { readRegistrySearch, readVisibleRegistry } from '../registry/store.js';
+import type { CrmContractVersion } from '../registry/store.js';
 import { readRegistryOptions } from '../registry/options.js';
 import type { RegistryQuery } from '../registry/filters.js';
-import { readCard, readTimeline } from '../card/store.js';
+import { listUndeliveredNotifications, readCard, readTimeline, toStaffUndeliveredNotificationItem } from '../card/store.js';
+import type { StaffUndeliveredNotificationItem } from '../card/store.js';
 import { authorizeComments, commentGrant, COMMENT_KEY_ENVIRONMENT, readInternalComments, writeInternalComment } from '../card/comments.js';
 import type { CommentConfig } from '../card/comments.js';
 import { hasContactGrant, readContactDetails, readStoredContact } from '../card/contacts.js';
@@ -50,8 +52,8 @@ import type { Actor, CommandIdentity, EffectReceipt } from './effects.js';
 import {
   applyChannelSubmit, findChannelEndpoint, lockReadingBinding, lockReadingConnection, touchIdentityActivity,
 } from './channel.js';
-import { DEFAULT_ACTIVITY_POLICY } from '../identity/continuation.js';
-import type { ActivityPolicy, OwnershipBasisPort } from '../identity/continuation.js';
+import { channelActivityPolicy } from './channel-policy.js';
+import type { ActivityPolicyPort, OwnershipBasisPort } from '../identity/continuation.js';
 import { numberDigest } from '../identity/number.js';
 import {
   bindPhoneEndpoint, cancelPhoneLink, cancelPreliminary, confirmPhoneCallback, createPhoneIntake, createPreliminary,
@@ -66,7 +68,17 @@ import type { ChannelLinkPorts, ClaimInput, ConfirmInput, IssueInput, LinkSessio
 import { clientStatusOf } from '../history/status.js';
 import { readChannelPage, readCursor, readLimit } from '../history/store.js';
 import { decodeP07VisitWindows } from '@fixlevelup/p03-contracts/p07';
-import type { P07ChannelContext, P07ChannelSubmit, P07Environment, P07HistoryPage, P07SubmitResult, P07VisitWindow } from '@fixlevelup/p03-contracts/p07';
+import type { MessageVisibility, P07ChannelContext, P07ChannelSubmit, P07Environment, P07HistoryPage, P07SubmitResult, P07VisitWindow, RequestMessage } from '@fixlevelup/p03-contracts/p07';
+import {
+  closeContactTask, listContactTasks, readCallbackNumber, readContactTask, replyToInquiry, returnContactTask,
+  takeContactTask, toContactTaskDetailWireDTO, toContactTaskWireDTO,
+} from '../../contact-tasks/tasks.js';
+import type {
+  ContactTaskDetailWireDTO, ContactTaskOutcome, ContactTasksPorts, ContactTaskState, ContactTaskWireDTO,
+  ReadCallbackNumberResult, ReplyToInquiryResult,
+} from '../../contact-tasks/tasks.js';
+import { listStaffMessages, sendStaffMessage } from '../../contact-tasks/messages.js';
+import type { StaffMessagePorts } from '../../contact-tasks/messages.js';
 
 export type FProof = Omit<FormSessionSelectorInput, 'body'>;
 export type FSubmit = 'createCallback' | 'createRepair';
@@ -105,7 +117,7 @@ export interface RequestIntakeConfig extends Snapshots {
    * SERVER setting: neither the adapter nor the client passes a threshold. Absent means
    * the reviewed default (`default-v1`, 6 months).
    */
-  readonly activityPolicy?: () => ActivityPolicy;
+  readonly activityPolicy?: ActivityPolicyPort;
   /**
    * The trusted ownership basis of a number (§3.5). When the composition has one, BOTH the
    * standalone command and А2 use it: the conflict rules must not depend on the entry point.
@@ -122,6 +134,7 @@ export interface RequestIntakeConfig extends Snapshots {
   readonly syntheticChannel?: SyntheticChannelPort;
   readonly preliminary?: PreliminaryIntakeConfig;
   readonly channelLink?: ChannelLinkIntakeConfig;
+  readonly contactTasks?: Omit<ContactTasksPorts, 'ring' | 'keySlots' | 'environment'>;
 }
 
 /** Provisioned by the closed composition. Call evidence comes from its trusted source. */
@@ -617,7 +630,7 @@ export class RequestIntake {
       ring: this.config.ring, keySlots: this.config.keySlots, environment: this.config.environment,
       channelEnvironment: this.channelEnvironment(),
       policyId: this.config.currentPolicyId, workflow: (client, id) => this.rules(client, id),
-      activityPolicy: this.config.activityPolicy ?? (() => DEFAULT_ACTIVITY_POLICY),
+      activityPolicy: this.config.activityPolicy ?? channelActivityPolicy,
       ...(this.config.ownership === undefined ? {} : { ownership: this.config.ownership }),
       quotaBoundary: 'COMPOSITION',
       codeTtlMs: config.codeTtlMs, invitationTtlMs: config.invitationTtlMs, draftTtlMs: config.draftTtlMs,
@@ -702,7 +715,7 @@ export class RequestIntake {
       ring: this.config.ring, keySlots: this.config.keySlots, environment: this.config.environment,
       channelEnvironment: this.channelEnvironment(),
       policyId: this.config.currentPolicyId, workflow: (client, id) => this.rules(client, id),
-      activityPolicy: this.config.activityPolicy ?? (() => DEFAULT_ACTIVITY_POLICY),
+      activityPolicy: this.config.activityPolicy ?? channelActivityPolicy,
       ...(this.config.ownership === undefined ? {} : { ownership: this.config.ownership }),
       linkTtlMs: config.linkTtlMs, claimAttempts: config.claimAttempts,
       permits: config.permits, readiness: config.readiness,
@@ -1141,9 +1154,14 @@ export class RequestIntake {
     return () => isCurrent(evidence);
   }
 
-  async readStaffCard(proof: SessionProof, id: string) {
+  async readStaffCard(proof: SessionProof, id: string, contractVersion?: CrmContractVersion) {
     return await this.readCrmTarget(proof, id, async (staff,row,basis) => {
-      const { branch, ...card } = await readCard(staff.client,row,this.hasChannelRequests);
+      const { branch, ...card } = await readCard(
+        staff.client,
+        row,
+        this.hasChannelRequests,
+        contractVersion === undefined ? undefined : { contractVersion },
+      );
       let canStartReview = false;
       if (basis.current && branch !== null && (row.status === 'NEW' || row.status === 'CALLBACK_REQUIRED')
         && await staff.hasCityGrant('requests.review',row.city_id)) {
@@ -1162,6 +1180,198 @@ export class RequestIntake {
 
   async readStaffTimeline(proof: SessionProof, id: string) {
     return await this.readCrmTarget(proof,id,(staff,row) => readTimeline(staff.client,row,this.hasChannelRequests),() => ({ items:[] }));
+  }
+
+  async readStaffUndeliveredNotifications(
+    proof: SessionProof,
+    requestId: string,
+  ): Promise<{ readonly items: readonly StaffUndeliveredNotificationItem[] }> {
+    if (typeof requestId !== 'string' || !UUID.test(requestId)) {
+      return await this.staffCall(() =>
+        this.staff.withP05(proof, ['requests.read'], () => deny('NOT_FOUND')),
+      );
+    }
+    return await this.readCrmTarget(
+      proof,
+      requestId,
+      async (staff, row) => {
+        if (!this.hasChannelRequests) { return { items: [] }; }
+        const items = await listUndeliveredNotifications(staff.client, row.id);
+        return { items: items.map(toStaffUndeliveredNotificationItem) };
+      },
+      () => ({ items: [] }),
+    );
+  }
+
+  private contactTaskPorts(): ContactTasksPorts {
+    if (!this.hasChannelRequests || !this.config.contactTasks) { return deny('NOT_READY'); }
+    return {
+      ring: this.config.ring,
+      keySlots: this.config.keySlots,
+      environment: this.config.environment,
+      ...this.config.contactTasks,
+    };
+  }
+
+  private staffMessagePorts(): StaffMessagePorts {
+    const ports = this.contactTaskPorts();
+    return {
+      ring: ports.ring,
+      environment: ports.environment,
+      gate: ports.gate,
+      staffCapability: ports.staffCapability,
+      audit: ports.audit,
+    };
+  }
+
+  private async staffActorId(proof: SessionProof): Promise<string> {
+    const inspector = (this.staff as P05AuthorizationApi & {
+      inspectAccess?: (sessionProof: SessionProof) => Promise<AccessView>;
+    }).inspectAccess;
+    if (!inspector) { return deny('NOT_READY'); }
+    const view = await inspector.call(this.staff, proof);
+    return view.staffId;
+  }
+
+  async listContactTasks(
+    proof: SessionProof,
+    input: { readonly cityId: string; readonly state?: ContactTaskState },
+  ): Promise<{ readonly items: readonly ContactTaskWireDTO[] }> {
+    const ports = this.contactTaskPorts();
+    const tasks = await this.staffCall(() => this.staff.withP05(proof, ['requests.read'], async (staff) => {
+      await geoFence(staff.client);
+      await staff.authorizeCity(input.cityId);
+      return await listContactTasks(staff.client, {
+        ...ports,
+        staffEvidence: this.config.staffEvidence,
+      }, {
+        staffId: staff.staffId,
+        cityId: input.cityId,
+        ...(input.state === undefined ? {} : { state: input.state }),
+        hasChannelRequests: this.hasChannelRequests,
+      });
+    }));
+    return { items: tasks.map(toContactTaskWireDTO) };
+  }
+
+  async readContactTask(proof: SessionProof, taskId: string): Promise<ContactTaskDetailWireDTO> {
+    const ports = this.contactTaskPorts();
+    const staffId = await this.staffCall(() => this.staffActorId(proof));
+    const detail = await readContactTask(this.pool, ports, { staffId, taskId });
+    return toContactTaskDetailWireDTO(detail);
+  }
+
+  async takeContactTask(
+    proof: SessionProof,
+    input: {
+      readonly taskId: string;
+      readonly expectedVersion: number;
+      readonly invalidBody?: boolean;
+      readonly preconditionRequired?: boolean;
+    },
+  ): Promise<ContactTaskWireDTO> {
+    const ports = this.contactTaskPorts();
+    const staffId = await this.staffCall(() => this.staffActorId(proof));
+    return toContactTaskWireDTO(await takeContactTask(this.pool, ports, { staffId, ...input }));
+  }
+
+  async returnContactTask(
+    proof: SessionProof,
+    input: {
+      readonly taskId: string;
+      readonly expectedVersion: number;
+      readonly invalidBody?: boolean;
+      readonly preconditionRequired?: boolean;
+    },
+  ): Promise<ContactTaskWireDTO> {
+    const ports = this.contactTaskPorts();
+    const staffId = await this.staffCall(() => this.staffActorId(proof));
+    return toContactTaskWireDTO(await returnContactTask(this.pool, ports, { staffId, ...input }));
+  }
+
+  async closeContactTask(
+    proof: SessionProof,
+    input: {
+      readonly taskId: string;
+      readonly expectedVersion: number;
+      readonly outcome: ContactTaskOutcome;
+      readonly invalidBody?: boolean;
+      readonly preconditionRequired?: boolean;
+    },
+  ): Promise<ContactTaskWireDTO> {
+    const ports = this.contactTaskPorts();
+    const staffId = await this.staffCall(() => this.staffActorId(proof));
+    return toContactTaskWireDTO(await closeContactTask(this.pool, ports, { staffId, ...input }));
+  }
+
+  async readCallbackNumber(
+    proof: SessionProof,
+    taskId: string,
+    options?: { readonly invalidBody?: boolean },
+  ): Promise<ReadCallbackNumberResult> {
+    const ports = this.contactTaskPorts();
+    const staffId = await this.staffCall(() => this.staffActorId(proof));
+    return await readCallbackNumber(this.pool, ports, {
+      staffId,
+      taskId,
+      ...(options?.invalidBody ? { invalidBody: true } : {}),
+    });
+  }
+
+  async replyToInquiry(
+    proof: SessionProof,
+    input: {
+      readonly taskId: string;
+      readonly text: string;
+      readonly idempotencyKey: string;
+      readonly invalidBody?: boolean;
+    },
+  ): Promise<ReplyToInquiryResult> {
+    const ports = this.contactTaskPorts();
+    const staffId = await this.staffCall(() => this.staffActorId(proof));
+    return await replyToInquiry(this.pool, ports, { staffId, ...input });
+  }
+
+  async listStaffMessages(
+    proof: SessionProof,
+    requestId: string,
+  ): Promise<{ readonly items: readonly RequestMessage[] }> {
+    const ports = this.staffMessagePorts();
+    if (typeof requestId !== 'string' || !UUID.test(requestId)) {
+      return await this.staffCall(() =>
+        this.staff.withP05(proof, ['requests.read'], async (staff) => {
+          await ports.gate.assertRuntimeReady(staff.client);
+          return deny('NOT_FOUND');
+        }),
+      );
+    }
+    return await this.readCrmTarget(
+      proof,
+      requestId,
+      async (staff, row) => {
+        if (!this.hasChannelRequests) { return { items: [] }; }
+        const items = await listStaffMessages(staff.client, ports, { staffId: staff.staffId, requestId: row.id });
+        return { items };
+      },
+      () => ({ items: [] }),
+    );
+  }
+
+  async sendStaffMessage(
+    proof: SessionProof,
+    input: {
+      readonly requestId: string;
+      readonly text: string;
+      readonly visibility: MessageVisibility;
+      readonly expectedVersion: number;
+      readonly idempotencyKey: string;
+      readonly invalidBody?: boolean;
+      readonly preconditionRequired?: boolean;
+    },
+  ): Promise<{ readonly messageId: string; readonly replayed: boolean; readonly requestVersion: number }> {
+    const ports = this.staffMessagePorts();
+    const staffId = await this.staffCall(() => this.staffActorId(proof));
+    return await sendStaffMessage(this.pool, ports, { staffId, ...input });
   }
 
   async readStaffComments(proof: SessionProof, id: string) {
@@ -1212,7 +1422,7 @@ export class RequestIntake {
     },decidePrepared,'write'));
   }
 
-  async readStaffRegistry(proof: SessionProof, query: RegistryQuery) {
+  async readStaffRegistry(proof: SessionProof, query: RegistryQuery, contractVersion?: CrmContractVersion) {
     return await this.staffCall(() => this.staff.withP05(proof, ['requests.read'], async (staff) => {
       await geoFence(staff.client);
       const city = await currentCity(staff.client);
@@ -1222,7 +1432,7 @@ export class RequestIntake {
       const evidencePort = this.config.staffEvidence;
       if (evidencePort && !evidencePort.openRegistry) { return deny('NOT_READY'); }
       const isCurrent = await evidencePort?.openRegistry?.(staff.client);
-      return { ...await readVisibleRegistry(staff.client, city, query, isCurrent, this.hasChannelRequests), isCurrent };
+      return { ...await readVisibleRegistry(staff.client, city, query, isCurrent, this.hasChannelRequests, contractVersion), isCurrent };
     }, ({ items, nextCursor, manualEvidence, isCurrent }, clock) => {
       if (manualEvidence.some(evidence => !(evidence.validUntil.getTime() > clock.getTime()) || !isCurrent?.(evidence))) {
         return deny('NOT_READY');
@@ -1570,7 +1780,7 @@ export class RequestIntake {
         ring: this.config.ring,
         keySlots: this.config.keySlots,
         policyId: this.config.currentPolicyId,
-        activityPolicy: () => this.config.activityPolicy?.() ?? DEFAULT_ACTIVITY_POLICY,
+        activityPolicy: this.config.activityPolicy ?? channelActivityPolicy,
         ...(this.config.ownership === undefined ? {} : { ownership: this.config.ownership }),
         city: async (inner) => await currentCity(inner),
         workflow: async (inner, id) => await this.rules(inner, id),

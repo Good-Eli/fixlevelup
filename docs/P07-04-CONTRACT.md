@@ -1490,6 +1490,7 @@ DECLARE inv foundation.history_group_invitations;
         -- Скалярные переменные, а не composite-тип таблицы: тип обязан существовать
         -- на момент CREATE FUNCTION, а таблица объявлена позже в этом же файле.
         used_proof_id uuid;
+        cur_period record;
 BEGIN
     IF NEW.outcome <> 'ACCEPTED' THEN RETURN NEW; END IF;
 
@@ -1628,11 +1629,16 @@ BEGIN
     --     Если digest_key_id периода совпадает с inv.target_digest_key_id,
     --     сверяем digest напрямую; при ротации NUMBER_DIGEST приложение
     --     перевычисляет digest по обоим ключам под блокировкой номера.
-    IF NOT EXISTS (
-        SELECT FROM foundation.phone_identity_numbers n
-         WHERE n.identity_id = mem.identity_id
-           AND n.valid_to IS NULL
-           AND (n.digest_key_id <> inv.target_digest_key_id OR n.number_digest = inv.target_number_digest)) THEN
+    SELECT n.id, n.number_digest, n.digest_key_id
+      INTO cur_period
+      FROM foundation.phone_identity_numbers n
+     WHERE n.identity_id = mem.identity_id
+       AND n.valid_to IS NULL
+     LIMIT 1;
+
+    IF NOT FOUND
+       OR NOT (cur_period.digest_key_id <> inv.target_digest_key_id
+               OR cur_period.number_digest = inv.target_number_digest) THEN
         RAISE EXCEPTION 'The joining identity must currently own the target number'
             USING ERRCODE='23514';
     END IF;
@@ -1646,14 +1652,20 @@ BEGIN
             USING ERRCODE='23514';
     END IF;
 
-    -- 3a. Ветка NULL не должна пропускать нового держателя после перевыдачи
-    --     или промежуточной смены номера Г3 (SUPERSEDED). Запрещается любой
-    --     закрытый период этого дайджеста, закрытый в или после target_anchor_at.
-    IF inv.expected_identity_id IS NULL
-       AND EXISTS (SELECT FROM foundation.phone_identity_numbers n
-                    WHERE n.number_digest = inv.target_number_digest
-                      AND n.valid_to IS NOT NULL
-                      AND n.valid_to >= inv.target_anchor_at) THEN
+    -- 3a. Не должно быть закрытого периода владения этим номером или этой
+    --     идентичности с valid_to >= target_anchor_at: это ловит смену владельца
+    --     номера или промежуточную смену номера Г3 (SUPERSEDED) после выдачи
+    --     приглашения (независимо от того, был ли expected_identity_id NULL).
+    IF EXISTS (
+        SELECT FROM foundation.phone_identity_numbers n
+         WHERE n.valid_to IS NOT NULL
+           AND n.valid_to >= inv.target_anchor_at
+           AND (
+               n.number_digest = inv.target_number_digest
+               OR n.number_digest = cur_period.number_digest
+               OR n.identity_id = mem.identity_id
+           )
+    ) THEN
         RAISE EXCEPTION 'The number changed ownership after the invitation was issued'
             USING ERRCODE='23514';
     END IF;
@@ -1667,14 +1679,18 @@ BEGIN
     END IF;
 
     -- 5. Доказательство пригодно к принятию: свежее (проверка один раз, при приёме — D61),
-    --    того же endpoint и digest, и ещё не израсходовано НИ ОДНИМ потребителем.
+    --    того же endpoint и digest (или текущего cur_period.number_digest при
+    --    ротации ключа NUMBER_DIGEST между выдачей и принятием), и ещё не
+    --    израсходовано НИ ОДНИМ потребителем.
     --    Проверяется единый журнал channel_proof_consumptions, а не только 033:
     --    иначе расход подтверждения привязки не был бы виден принятию.
     IF NOT EXISTS (
         SELECT FROM foundation.channel_proofs p
          WHERE p.id = NEW.accept_proof_id
            AND p.endpoint_id = NEW.accept_endpoint_id
-           AND p.number_digest = inv.target_number_digest
+           AND (p.number_digest = inv.target_number_digest
+                OR (cur_period.digest_key_id <> inv.target_digest_key_id
+                    AND p.number_digest = cur_period.number_digest))
            AND p.state = 'FRESH')
        OR EXISTS (SELECT FROM foundation.channel_proof_consumptions c
                    WHERE c.proof_id = NEW.accept_proof_id
@@ -1888,7 +1904,7 @@ GRANT SELECT(invitation_id, revoked_by_binding_id, revoked_by_identity_id, is_in
 
 GRANT SELECT(id, membership_id, notice_kind, target_endpoint_id, state, closed_at, close_reason, outbox_event_id, created_at),
       INSERT(id, membership_id, notice_kind, target_endpoint_id, outbox_event_id),
-      UPDATE(state, closed_at, close_reason, outbox_event_id)
+      UPDATE(state, closed_at, close_reason)
     ON foundation.membership_notices TO fixlevelup_runtime;
 
 GRANT SELECT(identity_id, address_visible, contacts_visible, files_visible, messages_visible,
@@ -2559,13 +2575,86 @@ BEGIN
     RETURN cleared;
 END $$;
 
+CREATE FUNCTION foundation.p07_read_identity_phone_cell(p_identity_id uuid)
+RETURNS TABLE (
+    id            uuid,
+    number_key_id varchar,
+    number_nonce  bytea,
+    number_cipher bytea,
+    number_tag    bytea,
+    aad_context   varchar
+)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog AS $$
+    SELECT pin.id, pin.number_key_id, pin.number_nonce, pin.number_cipher, pin.number_tag, pin.aad_context
+      FROM foundation.phone_identity_numbers pin
+     WHERE pin.identity_id = p_identity_id
+       AND pin.valid_to IS NULL
+       AND EXISTS (
+           SELECT 1
+             FROM foundation.restore_reconciliation_state r
+            WHERE r.singleton = true
+              AND r.runtime_ready = true
+              AND r.boot_token IS NOT NULL
+              AND r.reconciled_db_oid = (
+                  SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()
+              )
+              AND r.reconciled_postmaster_start = pg_catalog.pg_postmaster_start_time()
+       )
+       AND NOT EXISTS (
+           SELECT 1
+             FROM foundation.restore_unresolved_scopes u
+            WHERE u.scope_kind = 'NUMBER'
+              AND u.scope_id = pin.id
+       )
+       AND (
+           EXISTS (
+               SELECT 1
+                 FROM foundation.endpoint_bindings b
+                 JOIN foundation.channel_endpoints e ON e.id = b.endpoint_id
+                 JOIN foundation.channel_connections c ON c.id = e.connection_id
+                WHERE b.identity_id = p_identity_id
+                  AND b.state = 'ACTIVE'
+                  AND e.state = 'ACTIVE'
+                  AND c.state = 'ACTIVE'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM foundation.restore_unresolved_scopes u
+                       WHERE u.scope_kind = 'BINDING' AND u.scope_id = b.id
+                  )
+           )
+           OR EXISTS (
+               SELECT 1
+                 FROM foundation.history_group_memberships m
+                WHERE m.identity_id = p_identity_id
+                  AND m.left_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM foundation.restore_unresolved_scopes u
+                       WHERE u.scope_kind = 'MEMBERSHIP' AND u.scope_id = m.id
+                  )
+           )
+           OR EXISTS (
+               SELECT 1
+                 FROM foundation.history_group_invitations i
+                WHERE i.inviter_identity_id = p_identity_id
+                  AND i.state = 'PENDING'
+                  AND i.expires_at > clock_timestamp()
+                  AND NOT EXISTS (
+                      SELECT 1 FROM foundation.restore_unresolved_scopes u
+                       WHERE u.scope_kind = 'INVITATION' AND u.scope_id = i.id
+                  )
+           )
+       )
+     LIMIT 1;
+$$;
+
 REVOKE ALL ON FUNCTION
     foundation.membership_notices_expire(integer),
-    foundation.restore_reconcile_clear_unresolved(uuid)
+    foundation.restore_reconcile_clear_unresolved(uuid),
+    foundation.p07_read_identity_phone_cell(uuid)
     FROM PUBLIC, fixlevelup_runtime;
 GRANT EXECUTE ON FUNCTION
     foundation.membership_notices_expire(integer),
-    foundation.restore_reconcile_clear_unresolved(uuid)
+    foundation.restore_reconcile_clear_unresolved(uuid),
+    foundation.p07_read_identity_phone_cell(uuid)
     TO fixlevelup_runtime;
 
 DO $$

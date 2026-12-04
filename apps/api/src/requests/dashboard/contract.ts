@@ -1,6 +1,6 @@
 import { deny } from '../intake/errors.js';
 
-export const DASHBOARD_VERSION = 'p06-v1';
+export const DASHBOARD_VERSION = 'p07-v1';
 export const DASHBOARD_CAPACITY = 2000;
 export const DASHBOARD_PAGE_SIZE = 30;
 

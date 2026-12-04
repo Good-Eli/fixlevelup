@@ -39,7 +39,7 @@ function SnapshotRows({ query }: { query: SnapshotQuery }) {
       <p>Данные на <time dateTime={page.snapshot.asOf}>{page.snapshot.localAsOf}</time> ({page.snapshot.timezone})</p>
       <p>Заявок в снимке: {page.snapshot.metrics[query.metric].count}.</p>
       {page.items.length === 0 && <p role="status">На этой странице заявок нет.</p>}
-      {page.items.length > 0 && <RequestTable items={page.items}/>}
+      {page.items.length > 0 && <RequestTable items={page.items} showSource={false}/>}
       {(page.nextOffset !== null || page.offset > 0) && <nav aria-label="Страницы снимка">
         {page.offset > 0 && <Link href={link} prefetch={false}>Первая страница</Link>}
         {page.nextOffset !== null && <Link href={`${link}&offset=${String(page.nextOffset)}`} prefetch={false}>Следующая страница</Link>}

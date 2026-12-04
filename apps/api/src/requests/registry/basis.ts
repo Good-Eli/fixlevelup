@@ -105,6 +105,10 @@ export function channelBasisSql(requireCurrentDocument: boolean): string {
       AND document.purpose = 'REQUEST_PROCESSING' AND document.kind = 'CONSENT_FORM'
       ${requireCurrentDocument ? 'AND document.current_version_id = consent.document_version_id' : ''}
       AND NOT EXISTS (SELECT FROM foundation.consent_records AS revoked WHERE revoked.supersedes_id = consent.id)
+      AND NOT EXISTS (
+        SELECT FROM foundation.restore_unresolved_scopes AS u
+         WHERE u.scope_kind = 'CONSENT' AND u.scope_id = consent.id
+      )
       AND ${CHANNEL_RECEIPT_COMPLETE_SQL}
   )`;
 }

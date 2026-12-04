@@ -20,6 +20,14 @@ model AuditLog {
   details       Json     @default("{}") @db.JsonB
   // Migration 024: a P05 command receipt names its own audit row exactly once.
   requestCommandReceipts RequestCommandReceipt[]
+  identityNotificationSettings IdentityNotificationSetting[]
+  endpointNumberPrompts        EndpointNumberPrompt[]
+  requestMessage               RequestMessage?
+  callbackRequest              CallbackRequest?
+  inquiryReply                 InquiryReply?
+  identityVisibilitySettingEvents IdentityVisibilitySettingEvent[]
+  historyGroupCommandResults      HistoryGroupCommandResult[]
+  clientFileCommandResults        ClientFileCommandResult[]
 
   @@map("audit_logs")
   @@schema("foundation")
@@ -77,6 +85,20 @@ model Staff {
   p04Receipts                     P04CommandReceipt[]      @relation("P04ReceiptActor")
   revokedP04BootstrapGrants       P04BootstrapPermission[] @relation("P04BootstrapRevoker")
   reviewedExternalReviewRevisions ExternalReviewRevision[] @relation("ExternalReviewReviewer")
+  authoredMessages                RequestMessage[]
+  assignedCallbackRequests        CallbackRequest[]        @relation("CallbackRequestAssignee")
+  closedCallbackRequests          CallbackRequest[]        @relation("CallbackRequestClosedBy")
+  inquiryReplies                  InquiryReply[]
+  createdConnectionRevisions      ChannelConnectionRevision[] @relation("ChannelConnectionRevisionAuthor")
+  updatedConnectionControls       ChannelConnectionControl[]  @relation("ChannelConnectionControlActor")
+  createdChannelOptionVersions    CustomerChannelOptionVersion[] @relation("CustomerChannelOptionVersionAuthor")
+  createdOfferCatalogVersions     ChannelOfferCatalogVersion[] @relation("ChannelOfferCatalogVersionAuthor")
+  createdChannelPolicyVersions    ChannelPolicyVersion[]      @relation("ChannelPolicyVersionAuthor")
+  channelAdminCommandResults      ChannelAdminCommandResult[] @relation("ChannelAdminCommandActor")
+  reviewedChannelEvidence         ChannelCapabilityEvidence[] @relation("ChannelCapabilityReviewer")
+  requestedChannelCheckRuns       ChannelCheckRun[]           @relation("ChannelCheckRunRequester")
+  requestedLiveAcceptanceRuns     ChannelLiveAcceptanceRun[]  @relation("ChannelLiveAcceptanceRunRequester")
+  reviewedLiveAcceptances         ChannelLiveAcceptance[]     @relation("ChannelLiveAcceptanceReviewer")
 
   @@map("staff")
   @@schema("foundation")
@@ -272,6 +294,9 @@ model OutboxEvent {
   lastErrorCode   String?   @map("last_error_code") @db.VarChar(32)
   // Migration 024: a P05 command receipt names its own outbox row exactly once.
   requestCommandReceipts RequestCommandReceipt[]
+  notificationAttempts   NotificationAttempt[]
+  notificationOutboxSkip NotificationOutboxSkip?
+  membershipNotices      MembershipNotice[]
 
   @@index([status, createdAt], map: "outbox_events_queue_idx")
   @@index([status, nextAttemptAt, createdAt, id], map: "outbox_events_due_idx")
@@ -308,6 +333,7 @@ model ServiceCity {
   publicPriceEstimateSeries PublicPriceEstimateSeries[]
   p04Receipts P04CommandReceipt[] @relation("P04ReceiptCity")
   requests Request[] @relation("RequestCity")
+  callbackRequests CallbackRequest[]
 
   @@map("service_cities")
   @@schema("foundation")
@@ -847,6 +873,11 @@ model ConsentRecord {
   sessionSubmits    RequestSessionSubmit[]
   crossChannelBindings EndpointBinding[] @relation("EndpointBindingCrossConsent")
   requestChannelOrigins RequestChannelOrigin[]
+  clientIntakeDrafts           ClientIntakeDraft[]
+  clientFileIntents            ClientFileIntent[]
+  clientFilePublications       ClientFilePublication[]
+  clientFileAccessOriginGrants ClientFileAccessGrant[] @relation("ClientFileAccessGrantOriginConsent")
+  clientFileAccessFileGrants   ClientFileAccessGrant[] @relation("ClientFileAccessGrantFileConsent")
 
   @@unique([sessionId, evidenceRef], map: "consent_records_session_evidence_key")
   // P07-01: the channel evidence index is PARTIAL (`WHERE channel_endpoint_id IS
@@ -1766,6 +1797,14 @@ model Request {
   channelOrigin               RequestChannelOrigin?
   callPolicy                  RequestCallPolicy?
   consumedProofs              ChannelProof[]
+  notificationAttempts        NotificationAttempt[]
+  messages                    RequestMessage[]
+  callbackRequests            CallbackRequest[]
+  consumedClientIntakeDraft   ClientIntakeDraft?
+  clientFileIntents           ClientFileIntent[]
+  clientFiles                 RequestClientFile[]
+  clientFileAccessGrants      ClientFileAccessGrant[]
+  clientFileCommandResults    ClientFileCommandResult[]
 
   @@unique([publicNumber], map: "requests_public_number_key")
   @@unique([id, customerId], map: "requests_id_customer_id_key")
@@ -2119,6 +2158,7 @@ model RequestFile {
   intent         FileUploadIntent @relation(fields: [intentId, ownerSessionId], references: [id, ownerRequestSessionId], onDelete: Restrict, onUpdate: NoAction)
   publication    FilePublication @relation(fields: [intentId, fileId], references: [intentId, id], onDelete: Restrict, onUpdate: NoAction)
   privacyControl FilePrivacyControl @relation(fields: [intentId, openState], references: [intentId, deleteState], onDelete: Restrict, onUpdate: Restrict)
+  clientDetachment RequestFileClientDetachment?
 
   @@id([requestId, fileId])
   @@map("request_files")
@@ -2247,6 +2287,13 @@ model ChannelConnection {
   endpoints            ChannelEndpoint[]
   proofs               ChannelProof[]
   requestOrigins       RequestChannelOrigin[]
+  notificationAttempts NotificationAttempt[]
+  revisions            ChannelConnectionRevision[]
+  control              ChannelConnectionControl?
+  optionVersions       CustomerChannelOptionVersion[]
+  proofAdmissions      ChannelProofAdmissionRecord[]
+  capabilityEvidence   ChannelCapabilityEvidence[]
+  checkRuns            ChannelCheckRun[]
 
   @@unique([provider, externalConnectionId, environment], map: "channel_connections_identity_key")
   @@map("channel_connections")
@@ -2269,6 +2316,22 @@ model ChannelEndpoint {
   events        RequestEvent[] @relation("ChannelEndpointEvents")
   consents      ConsentRecord[] @relation("ChannelEndpointConsents")
   requestOrigins RequestChannelOrigin[]
+  changedNotificationSettings IdentityNotificationSetting[] @relation("IdentityNotificationSettingChangedBy")
+  numberPrompts               EndpointNumberPrompt[]
+  notificationAttempts        NotificationAttempt[]
+  authoredMessages            RequestMessage[]
+  callbackRequests            CallbackRequest[]
+  inviterGroupInvitations     HistoryGroupInvitation[] @relation("HistoryGroupInvitationInviterEndpoint")
+  expectedGroupInvitations    HistoryGroupInvitation[] @relation("HistoryGroupInvitationExpectedEndpoint")
+  membershipNotices           MembershipNotice[]
+  visibilitySettingEvents     IdentityVisibilitySettingEvent[]
+  acceptedGroupCommandResults HistoryGroupCommandResult[]
+  clientIntakeDrafts          ClientIntakeDraft[]
+  clientFileIntents           ClientFileIntent[]
+  clientFileAttempts          ClientFileAttempt[]
+  attachedClientFiles         RequestClientFile[]
+  detachedClientFiles         RequestFileClientDetachment[]
+  clientFileAccessGrants      ClientFileAccessGrant[]
 
   @@unique([connectionId, subject], map: "channel_endpoints_subject_key")
   @@map("channel_endpoints")
@@ -2284,6 +2347,27 @@ model PhoneIdentity {
   bindings    EndpointBinding[]
   activity    IdentityActivity?
   requestOrigins RequestChannelOrigin[]
+  notificationSetting IdentityNotificationSetting?
+  numberPrompts        EndpointNumberPrompt[]
+  notificationAttempts NotificationAttempt[]
+  authoredMessages     RequestMessage[]
+  callbackRequests     CallbackRequest[]
+  originHistoryGroups            HistoryGroup[]
+  historyGroupMemberships        HistoryGroupMembership[]
+  inviterGroupInvitations        HistoryGroupInvitation[] @relation("HistoryGroupInvitationInviter")
+  expectedGroupInvitations       HistoryGroupInvitation[] @relation("HistoryGroupInvitationExpectedIdentity")
+  groupInvitationRevocations     HistoryGroupInvitationRevocation[]
+  visibilitySetting              IdentityVisibilitySetting?
+  visibilitySettingEvents        IdentityVisibilitySettingEvent[] @relation("IdentityVisibilitySettingEventTarget")
+  actedVisibilitySettingEvents   IdentityVisibilitySettingEvent[] @relation("IdentityVisibilitySettingEventActor")
+  clientIntakeDrafts             ClientIntakeDraft[]
+  clientFileIntents              ClientFileIntent[]
+  clientFileAttempts             ClientFileAttempt[]
+  clientFilePublications         ClientFilePublication[]
+  attachedClientFiles            RequestClientFile[]
+  detachedClientFiles            RequestFileClientDetachment[]
+  clientFilePrivacyControls      ClientFilePrivacyControl[]
+  clientFileAccessGrants         ClientFileAccessGrant[]
 
   @@map("phone_identities")
   @@schema("foundation")
@@ -2306,6 +2390,8 @@ model PhoneIdentityNumber {
   validTo      DateTime? @map("valid_to") @db.Timestamptz(6)
   endedReason  String? @map("ended_reason") @db.VarChar(24)
   identity     PhoneIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  numberPrompts    EndpointNumberPrompt[]
+  callbackRequests CallbackRequest[]
 
   @@map("phone_identity_numbers")
   @@schema("foundation")
@@ -2330,7 +2416,15 @@ model EndpointBinding {
   identity              PhoneIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   crossChannelConsent   ConsentRecord? @relation("EndpointBindingCrossConsent", fields: [crossChannelConsentId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   requestOrigins        RequestChannelOrigin[]
+  numberPrompts         EndpointNumberPrompt[]
+  notificationAttempts  NotificationAttempt[]
+  callbackRequests      CallbackRequest[]
+  groupInvitationRevocations HistoryGroupInvitationRevocation[]
+  clientIntakeDrafts         ClientIntakeDraft[]
+  clientFileIntents          ClientFileIntent[]
+  clientFileAccessGrants     ClientFileAccessGrant[]
 
+  @@unique([id, endpointId], map: "endpoint_bindings_id_endpoint_key")
   @@map("endpoint_bindings")
   @@schema("foundation")
 }
@@ -2355,7 +2449,12 @@ model ChannelProof {
   endpoint         ChannelEndpoint @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   consumedByRequest Request? @relation(fields: [consumedByRequestId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   requestOrigins   RequestChannelOrigin[]
+  numberPrompts    EndpointNumberPrompt[]
+  acceptedGroupCommandResults HistoryGroupCommandResult[]
+  consumption                 ChannelProofConsumption?
+  clientIntakeDrafts          ClientIntakeDraft[]
 
+  @@unique([id, endpointId], map: "channel_proofs_id_endpoint_key")
   @@unique([connectionId, endpointId, payloadSha256], map: "channel_proofs_event_key")
   @@map("channel_proofs")
   @@schema("foundation")
@@ -2407,5 +2506,1100 @@ model RequestCallPolicy {
   event     RequestEvent @relation("RequestCallPolicyEvent", fields: [eventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
 
   @@map("request_call_policies")
+  @@schema("foundation")
+}
+
+
+// P07-04a (036)
+model HistoryGroup {
+  id                    String    @id @db.Uuid
+  createdAt             DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  originIdentityId      String    @map("origin_identity_id") @db.Uuid
+  createdByInvitationId String?   @map("created_by_invitation_id") @db.Uuid
+  stateVersion          Int       @default(1) @map("state_version")
+  originIdentity        PhoneIdentity           @relation(fields: [originIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  createdByInvitation   HistoryGroupInvitation? @relation("HistoryGroupCreatedByInvitation", fields: [createdByInvitationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "history_groups_created_by_invitation_fkey")
+  memberships           HistoryGroupMembership[]
+  invitations           HistoryGroupInvitation[] @relation("HistoryGroupInvitations")
+  commandResults        HistoryGroupCommandResult[]
+
+  @@map("history_groups")
+  @@schema("foundation")
+}
+
+model HistoryGroupMembership {
+  id                 String    @id @db.Uuid
+  groupId            String    @map("group_id") @db.Uuid
+  identityId         String    @map("identity_id") @db.Uuid
+  joinedAt           DateTime  @default(dbgenerated("clock_timestamp()")) @map("joined_at") @db.Timestamptz(6)
+  leftAt             DateTime? @map("left_at") @db.Timestamptz(6)
+  membershipVersion  Int       @default(1) @map("membership_version")
+  sourceInvitationId String?   @map("source_invitation_id") @db.Uuid
+  sourceRole         String?   @map("source_role") @db.VarChar(16)
+  group              HistoryGroup            @relation(fields: [groupId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  identity           PhoneIdentity           @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  sourceInvitation   HistoryGroupInvitation? @relation("HistoryGroupMembershipSource", fields: [sourceInvitationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "history_group_memberships_source_fkey")
+  notices            MembershipNotice[]
+  commandResults     HistoryGroupCommandResult[]
+  fileAccessGrants   ClientFileAccessGrant[]
+
+  @@unique([groupId, identityId, membershipVersion], map: "history_group_memberships_period_key")
+  @@map("history_group_memberships")
+  @@schema("foundation")
+}
+
+model HistoryGroupInvitation {
+  id                   String    @id @db.Uuid
+  groupId              String?   @map("group_id") @db.Uuid
+  destinationKind      String    @map("destination_kind") @db.VarChar(16)
+  destinationVersion   Int       @map("destination_version")
+  inviterIdentityId    String    @map("inviter_identity_id") @db.Uuid
+  inviterEndpointId    String    @map("inviter_endpoint_id") @db.Uuid
+  targetNumberDigest   Bytes     @map("target_number_digest")
+  targetDigestKeyId    String    @map("target_digest_key_id") @db.VarChar(64)
+  targetNumberMasked   String    @map("target_number_masked") @db.VarChar(32)
+  targetAnchorAt       DateTime  @map("target_anchor_at") @db.Timestamptz(6)
+  reissuedFromId       String?   @map("reissued_from_id") @db.Uuid
+  expectedIdentityId   String?   @map("expected_identity_id") @db.Uuid
+  expectedEndpointId   String?   @map("expected_endpoint_id") @db.Uuid
+  tokenSha256          Bytes     @unique(map: "history_group_invitations_token_key") @map("token_sha256")
+  tokenKeyId           String    @map("token_key_id") @db.VarChar(64)
+  slotNo               Int       @map("slot_no")
+  state                String    @default("PENDING") @db.VarChar(16)
+  closeReason          String?   @map("close_reason") @db.VarChar(32)
+  createdAt            DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  expiresAt            DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt           DateTime? @map("consumed_at") @db.Timestamptz(6)
+  closedAt             DateTime? @map("closed_at") @db.Timestamptz(6)
+  group                HistoryGroup?           @relation("HistoryGroupInvitations", fields: [groupId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  inviterIdentity      PhoneIdentity           @relation("HistoryGroupInvitationInviter", fields: [inviterIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  inviterEndpoint      ChannelEndpoint         @relation("HistoryGroupInvitationInviterEndpoint", fields: [inviterEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  reissuedFrom         HistoryGroupInvitation? @relation("HistoryGroupInvitationReissue", fields: [reissuedFromId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "history_group_invitations_reissued_from_fkey")
+  reissuedInvitations  HistoryGroupInvitation[] @relation("HistoryGroupInvitationReissue")
+  expectedIdentity     PhoneIdentity?          @relation("HistoryGroupInvitationExpectedIdentity", fields: [expectedIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  expectedEndpoint     ChannelEndpoint?        @relation("HistoryGroupInvitationExpectedEndpoint", fields: [expectedEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  createdGroups        HistoryGroup[]          @relation("HistoryGroupCreatedByInvitation")
+  sourcedMemberships   HistoryGroupMembership[] @relation("HistoryGroupMembershipSource")
+  revocation           HistoryGroupInvitationRevocation?
+  commandResults       HistoryGroupCommandResult[]
+
+  @@index([inviterIdentityId, createdAt(sort: Desc)], map: "history_group_invitations_issue_window_idx")
+  @@map("history_group_invitations")
+  @@schema("foundation")
+}
+
+model HistoryGroupInvitationRevocation {
+  invitationId        String   @id @map("invitation_id") @db.Uuid
+  revokedByBindingId  String   @map("revoked_by_binding_id") @db.Uuid
+  revokedByIdentityId String   @map("revoked_by_identity_id") @db.Uuid
+  isInitiator         Boolean  @map("is_initiator")
+  reason              String   @db.VarChar(32)
+  revokedAt           DateTime @default(dbgenerated("clock_timestamp()")) @map("revoked_at") @db.Timestamptz(6)
+  invitation          HistoryGroupInvitation @relation(fields: [invitationId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  revokedByBinding    EndpointBinding        @relation(fields: [revokedByBindingId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  revokedByIdentity   PhoneIdentity          @relation(fields: [revokedByIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@map("history_group_invitation_revocations")
+  @@schema("foundation")
+}
+
+model MembershipNotice {
+  id               String    @id @db.Uuid
+  membershipId     String    @map("membership_id") @db.Uuid
+  noticeKind       String    @map("notice_kind") @db.VarChar(24)
+  targetEndpointId String    @map("target_endpoint_id") @db.Uuid
+  state            String    @default("PENDING") @db.VarChar(16)
+  closedAt         DateTime? @map("closed_at") @db.Timestamptz(6)
+  closeReason      String?   @map("close_reason") @db.VarChar(24)
+  outboxEventId    String?   @map("outbox_event_id") @db.Uuid
+  createdAt        DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  membership       HistoryGroupMembership @relation(fields: [membershipId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  targetEndpoint   ChannelEndpoint        @relation(fields: [targetEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  outboxEvent      OutboxEvent?           @relation(fields: [outboxEventId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([membershipId, noticeKind], map: "membership_notices_membership_key")
+  @@map("membership_notices")
+  @@schema("foundation")
+}
+
+model IdentityVisibilitySetting {
+  identityId      String   @id @map("identity_id") @db.Uuid
+  addressVisible  Boolean  @default(false) @map("address_visible")
+  contactsVisible Boolean  @default(false) @map("contacts_visible")
+  filesVisible    Boolean  @default(false) @map("files_visible")
+  messagesVisible Boolean  @default(false) @map("messages_visible")
+  manageAllowed   Boolean  @default(true) @map("manage_allowed")
+  notifyOthers    Boolean  @default(false) @map("notify_others")
+  version         Int      @default(1)
+  updatedAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
+  identity        PhoneIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@map("identity_visibility_settings")
+  @@schema("foundation")
+}
+
+model IdentityVisibilitySettingEvent {
+  id              String   @id @db.Uuid
+  identityId      String   @map("identity_id") @db.Uuid
+  version         Int
+  addressVisible  Boolean  @map("address_visible")
+  contactsVisible Boolean  @map("contacts_visible")
+  filesVisible    Boolean  @map("files_visible")
+  messagesVisible Boolean  @map("messages_visible")
+  manageAllowed   Boolean  @map("manage_allowed")
+  notifyOthers    Boolean  @map("notify_others")
+  actorIdentityId String   @map("actor_identity_id") @db.Uuid
+  actorEndpointId String   @map("actor_endpoint_id") @db.Uuid
+  auditId         String   @unique @map("audit_id") @db.Uuid
+  occurredAt      DateTime @default(dbgenerated("clock_timestamp()")) @map("occurred_at") @db.Timestamptz(6)
+  identity        PhoneIdentity   @relation("IdentityVisibilitySettingEventTarget", fields: [identityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  actorIdentity   PhoneIdentity   @relation("IdentityVisibilitySettingEventActor", fields: [actorIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  actorEndpoint   ChannelEndpoint @relation(fields: [actorEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  audit           AuditLog        @relation(fields: [auditId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  commandResults  HistoryGroupCommandResult[]
+
+  @@unique([identityId, version], map: "identity_visibility_setting_events_version_key")
+  @@map("identity_visibility_setting_events")
+  @@schema("foundation")
+}
+
+model HistoryGroupCommandResult {
+  operation            String   @db.VarChar(32)
+  actorScope           String   @map("actor_scope") @db.VarChar(96)
+  keyDigest            Bytes    @map("key_digest")
+  fingerprintKeyId     String   @map("fingerprint_key_id") @db.VarChar(64)
+  fingerprint          Bytes
+  outcome              String   @db.VarChar(24)
+  resultInvitationId   String?  @map("result_invitation_id") @db.Uuid
+  resultGroupId        String?  @map("result_group_id") @db.Uuid
+  resultMembershipId   String?  @map("result_membership_id") @db.Uuid
+  resultSettingEventId String?  @map("result_setting_event_id") @db.Uuid
+  acceptProofId        String?  @map("accept_proof_id") @db.Uuid
+  acceptEndpointId     String?  @map("accept_endpoint_id") @db.Uuid
+  auditId              String   @map("audit_id") @db.Uuid
+  stateVersion         Int?     @map("state_version")
+  recordedAt           DateTime @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz(6)
+  resultInvitation     HistoryGroupInvitation?         @relation(fields: [resultInvitationId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  resultGroup          HistoryGroup?                   @relation(fields: [resultGroupId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  resultMembership     HistoryGroupMembership?         @relation(fields: [resultMembershipId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  resultSettingEvent   IdentityVisibilitySettingEvent? @relation(fields: [resultSettingEventId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  acceptProof          ChannelProof?                   @relation(fields: [acceptProofId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  acceptEndpoint       ChannelEndpoint?                @relation(fields: [acceptEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  audit                AuditLog                        @relation(fields: [auditId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@id([operation, actorScope, keyDigest], map: "history_group_command_results_key")
+  @@map("history_group_command_results")
+  @@schema("foundation")
+}
+
+model ChannelProofConsumption {
+  proofId      String   @id @map("proof_id") @db.Uuid
+  consumerKind String   @map("consumer_kind") @db.VarChar(24)
+  consumerId   String   @map("consumer_id") @db.Uuid
+  consumedAt   DateTime @default(dbgenerated("clock_timestamp()")) @map("consumed_at") @db.Timestamptz(6)
+  proof        ChannelProof @relation(fields: [proofId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@map("channel_proof_consumptions")
+  @@schema("foundation")
+}
+
+model RestoreFenceApplied {
+  correlationId String   @id @map("correlation_id") @db.Uuid
+  scopeKind     String   @map("scope_kind") @db.VarChar(16)
+  scopeId       String   @map("scope_id") @db.Uuid
+  auxRequestId  String?  @map("aux_request_id") @db.Uuid
+  fenceKind     String   @map("fence_kind") @db.VarChar(24)
+  fenceValue    String   @map("fence_value")
+  appliedAt     DateTime @default(dbgenerated("clock_timestamp()")) @map("applied_at") @db.Timestamptz(6)
+
+  @@map("restore_fence_applied")
+  @@schema("foundation")
+}
+
+model RestoreReconciliationState {
+  singleton                 Boolean   @id @default(true)
+  reconciledWatermark       BigInt    @default(0) @map("reconciled_watermark")
+  reconciledAt              DateTime? @map("reconciled_at") @db.Timestamptz(6)
+  reconciledDbOid           Int?      @map("reconciled_db_oid") @db.Oid
+  reconciledPostmasterStart DateTime? @map("reconciled_postmaster_start") @db.Timestamptz(6)
+  bootToken                 String?   @map("boot_token") @db.Uuid
+  runtimeReady              Boolean   @default(false) @map("runtime_ready")
+
+  @@map("restore_reconciliation_state")
+  @@schema("foundation")
+}
+
+model RestoreUnresolvedScope {
+  scopeKind     String   @map("scope_kind") @db.VarChar(16)
+  scopeId       String   @map("scope_id") @db.Uuid
+  auxRequestId  String?  @map("aux_request_id") @db.Uuid
+  correlationId String   @map("correlation_id") @db.Uuid
+  recordedAt    DateTime @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz(6)
+
+  @@id([scopeKind, scopeId, correlationId])
+  @@map("restore_unresolved_scopes")
+  @@schema("foundation")
+}
+
+// P07-04c (037)
+model ClientIntakeDraft {
+  id                   String    @id @db.Uuid
+  identityId           String    @map("identity_id") @db.Uuid
+  endpointId           String    @map("endpoint_id") @db.Uuid
+  bindingId            String    @map("binding_id") @db.Uuid
+  consentId            String    @map("consent_id") @db.Uuid
+  proofId              String    @map("proof_id") @db.Uuid
+  idempotencyKeyDigest Bytes     @map("idempotency_key_digest")
+  fingerprintKeyId     String    @map("fingerprint_key_id") @db.VarChar(64)
+  fingerprint          Bytes
+  selectedIntentIds    Unsupported("uuid[]")? @map("selected_intent_ids")
+  createdBinding       Boolean   @default(false) @map("created_binding")
+  state                String    @default("OPEN") @db.VarChar(16)
+  closeReason          String?   @map("close_reason") @db.VarChar(32)
+  consumedByRequestId  String?   @unique @map("consumed_by_request_id") @db.Uuid
+  createdAt            DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  expiresAt            DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt           DateTime? @map("consumed_at") @db.Timestamptz(6)
+  closedAt             DateTime? @map("closed_at") @db.Timestamptz(6)
+  identity             PhoneIdentity   @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  endpoint             ChannelEndpoint @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  binding              EndpointBinding @relation(fields: [bindingId, endpointId], references: [id, endpointId], onDelete: Restrict, onUpdate: NoAction, map: "client_intake_draft_binding_fkey")
+  consent              ConsentRecord   @relation(fields: [consentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  proof                ChannelProof    @relation(fields: [proofId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  consumedByRequest    Request?        @relation(fields: [consumedByRequestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  fileIntents          ClientFileIntent[]
+
+  @@unique([endpointId, idempotencyKeyDigest], map: "client_intake_draft_idempotency_key")
+  @@index([bindingId, state], map: "client_intake_draft_binding_idx")
+  @@map("client_intake_draft")
+  @@schema("foundation")
+}
+
+model ClientFileIntent {
+  id                   String    @id @db.Uuid
+  draftId              String?   @map("draft_id") @db.Uuid
+  requestId            String?   @map("request_id") @db.Uuid
+  ownerIdentityId      String    @map("owner_identity_id") @db.Uuid
+  ownerEndpointId      String    @map("owner_endpoint_id") @db.Uuid
+  ownerBindingId       String    @map("owner_binding_id") @db.Uuid
+  ownerConsentId       String    @map("owner_consent_id") @db.Uuid
+  idempotencyKeyDigest Bytes     @map("idempotency_key_digest")
+  fingerprintKeyId     String    @map("fingerprint_key_id") @db.VarChar(64)
+  fingerprint          Bytes
+  declaredMime         String    @map("declared_mime") @db.VarChar(64)
+  declaredBytes        BigInt    @map("declared_bytes")
+  state                String    @default("REGISTERED") @db.VarChar(16)
+  rejectReason         String?   @map("reject_reason") @db.VarChar(64)
+  createdAt            DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  expiresAt            DateTime  @map("expires_at") @db.Timestamptz(6)
+  closedAt             DateTime? @map("closed_at") @db.Timestamptz(6)
+  draft                ClientIntakeDraft? @relation(fields: [draftId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  request              Request?           @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  ownerIdentity        PhoneIdentity      @relation(fields: [ownerIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  ownerEndpoint        ChannelEndpoint    @relation(fields: [ownerEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  ownerBinding         EndpointBinding    @relation(fields: [ownerBindingId, ownerEndpointId], references: [id, endpointId], onDelete: Restrict, onUpdate: NoAction, map: "client_file_intents_binding_fkey")
+  ownerConsent         ConsentRecord      @relation(fields: [ownerConsentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  attempts             ClientFileAttempt[]
+  quarantineObjects    ClientFileQuarantineObject[]
+  sanitized            ClientFileSanitized?
+  publication          ClientFilePublication?
+  privacyControl       ClientFilePrivacyControl?
+  deleteItems          ClientFileDeleteItem[]
+
+  @@index([ownerIdentityId, state], map: "client_file_intents_owner_idx")
+  @@map("client_file_intents")
+  @@schema("foundation")
+}
+
+model ClientFileAttempt {
+  id               String    @id @db.Uuid
+  intentId         String    @map("intent_id") @db.Uuid
+  attemptNo        Int       @map("attempt_no")
+  ownerIdentityId  String    @map("owner_identity_id") @db.Uuid
+  ownerEndpointId  String    @map("owner_endpoint_id") @db.Uuid
+  storageBucket    String    @map("storage_bucket") @db.VarChar(128)
+  objectKey        String    @map("object_key") @db.VarChar(512)
+  byteSize         BigInt    @map("byte_size")
+  sha256           Bytes
+  keyId            String    @map("key_id") @db.VarChar(64)
+  nonce            Bytes
+  aadContext       String    @map("aad_context") @db.VarChar(256)
+  state            String    @db.VarChar(16)
+  createdAt        DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  verifiedAt       DateTime? @map("verified_at") @db.Timestamptz(6)
+  deletedAt        DateTime? @map("deleted_at") @db.Timestamptz(6)
+  intent           ClientFileIntent            @relation(fields: [intentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  ownerIdentity    PhoneIdentity               @relation(fields: [ownerIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  ownerEndpoint    ChannelEndpoint             @relation(fields: [ownerEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  quarantineObject ClientFileQuarantineObject?
+  sanitized        ClientFileSanitized?
+
+  @@unique([intentId, attemptNo], map: "client_file_attempts_intent_no_key")
+  @@map("client_file_attempts")
+  @@schema("foundation")
+}
+
+model ClientFileQuarantineObject {
+  id            String    @id @db.Uuid
+  intentId      String    @map("intent_id") @db.Uuid
+  attemptId     String    @unique @map("attempt_id") @db.Uuid
+  storageBucket String    @map("storage_bucket") @db.VarChar(128)
+  objectKey     String    @map("object_key") @db.VarChar(512)
+  byteSize      BigInt    @map("byte_size")
+  sha256        Bytes
+  state         String    @db.VarChar(16)
+  createdAt     DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(6)
+  intent        ClientFileIntent     @relation(fields: [intentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  attempt       ClientFileAttempt    @relation(fields: [attemptId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  sanitized     ClientFileSanitized?
+
+  @@map("client_file_quarantine_objects")
+  @@schema("foundation")
+}
+
+model ClientFileSanitized {
+  id            String    @id @db.Uuid
+  intentId      String    @unique @map("intent_id") @db.Uuid
+  quarantineId  String    @unique @map("quarantine_id") @db.Uuid
+  attemptId     String    @unique @map("attempt_id") @db.Uuid
+  storageBucket String    @map("storage_bucket") @db.VarChar(128)
+  objectKey     String    @map("object_key") @db.VarChar(512)
+  verifiedMime  String    @map("verified_mime") @db.VarChar(64)
+  byteSize      BigInt    @map("byte_size")
+  sha256        Bytes
+  width         Int
+  height        Int
+  keyId         String    @map("key_id") @db.VarChar(64)
+  nonce         Bytes
+  aadContext    String    @map("aad_context") @db.VarChar(256)
+  state         String    @db.VarChar(16)
+  createdAt     DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(6)
+  intent        ClientFileIntent           @relation(fields: [intentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  quarantine    ClientFileQuarantineObject @relation(fields: [quarantineId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  attempt       ClientFileAttempt          @relation(fields: [attemptId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  publication   ClientFilePublication?
+
+  @@map("client_file_sanitized")
+  @@schema("foundation")
+}
+
+model ClientFilePublication {
+  fileId          String   @id @map("file_id") @db.Uuid
+  intentId        String   @unique @map("intent_id") @db.Uuid
+  sanitizedId     String   @unique @map("sanitized_id") @db.Uuid
+  ownerIdentityId String   @map("owner_identity_id") @db.Uuid
+  ownerConsentId  String   @map("owner_consent_id") @db.Uuid
+  mime            String   @db.VarChar(64)
+  byteSize        BigInt   @map("byte_size")
+  sha256          Bytes
+  publishedAt     DateTime @default(dbgenerated("clock_timestamp()")) @map("published_at") @db.Timestamptz(6)
+  intent          ClientFileIntent    @relation(fields: [intentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  sanitized       ClientFileSanitized @relation(fields: [sanitizedId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  ownerIdentity   PhoneIdentity       @relation(fields: [ownerIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  ownerConsent    ConsentRecord       @relation(fields: [ownerConsentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  requestFiles    RequestClientFile[]
+
+  @@unique([fileId, intentId], map: "client_file_publications_file_intent_key")
+  @@map("client_file_publications")
+  @@schema("foundation")
+}
+
+model RequestClientFile {
+  requestId            String    @map("request_id") @db.Uuid
+  fileId               String    @unique @map("file_id") @db.Uuid
+  intentId             String    @unique @map("intent_id") @db.Uuid
+  attachedByIdentityId String    @map("attached_by_identity_id") @db.Uuid
+  attachedByEndpointId String    @map("attached_by_endpoint_id") @db.Uuid
+  state                String    @db.VarChar(16)
+  attachedAt           DateTime  @default(dbgenerated("clock_timestamp()")) @map("attached_at") @db.Timestamptz(6)
+  detachedAt           DateTime? @map("detached_at") @db.Timestamptz(6)
+  erasedAt             DateTime? @map("erased_at") @db.Timestamptz(6)
+  request              Request               @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  publication          ClientFilePublication @relation(fields: [fileId, intentId], references: [fileId, intentId], onDelete: Restrict, onUpdate: NoAction, map: "request_client_files_pub_fkey")
+  attachedByIdentity   PhoneIdentity         @relation(fields: [attachedByIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  attachedByEndpoint   ChannelEndpoint       @relation(fields: [attachedByEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@id([requestId, fileId])
+  @@map("request_client_files")
+  @@schema("foundation")
+}
+
+model RequestFileClientDetachment {
+  requestId            String   @map("request_id") @db.Uuid
+  fileId               String   @map("file_id") @db.Uuid
+  detachSource         String   @map("detach_source") @db.VarChar(24)
+  detachedByIdentityId String?  @map("detached_by_identity_id") @db.Uuid
+  detachedByEndpointId String?  @map("detached_by_endpoint_id") @db.Uuid
+  receiptId            String?  @map("receipt_id") @db.Uuid
+  detachedAt           DateTime @default(dbgenerated("clock_timestamp()")) @map("detached_at") @db.Timestamptz(6)
+  requestFile          RequestFile              @relation(fields: [requestId, fileId], references: [requestId, fileId], onDelete: Restrict, onUpdate: NoAction, map: "request_file_client_detachments_rf_fkey")
+  detachedByIdentity   PhoneIdentity?           @relation(fields: [detachedByIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  detachedByEndpoint   ChannelEndpoint?         @relation(fields: [detachedByEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  receipt              ClientFileCommandResult? @relation(fields: [receiptId], references: [receiptId], onDelete: Restrict, onUpdate: NoAction, map: "request_file_client_detachments_receipt_fkey")
+
+  @@id([requestId, fileId])
+  @@map("request_file_client_detachments")
+  @@schema("foundation")
+}
+
+model ClientFilePrivacyControl {
+  intentId        String   @id @map("intent_id") @db.Uuid
+  ownerIdentityId String   @map("owner_identity_id") @db.Uuid
+  accessEpoch     BigInt   @default(1) @map("access_epoch")
+  deleteState     String   @default("OPEN") @map("delete_state") @db.VarChar(24)
+  deleteEventId   String?  @map("delete_event_id") @db.Uuid
+  ledgerSeq       BigInt?  @map("ledger_seq")
+  ledgerHash      String?  @map("ledger_hash") @db.VarChar(128)
+  updatedAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
+  intent          ClientFileIntent @relation(fields: [intentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  ownerIdentity   PhoneIdentity    @relation(fields: [ownerIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@map("client_file_privacy_controls")
+  @@schema("foundation")
+}
+
+model ClientFileDeleteItem {
+  eventId       String   @map("event_id") @db.Uuid
+  intentId      String   @map("intent_id") @db.Uuid
+  attemptKind   String   @map("attempt_kind") @db.VarChar(16)
+  attemptId     String   @map("attempt_id") @db.Uuid
+  storageBucket String   @map("storage_bucket") @db.VarChar(128)
+  objectKey     String   @map("object_key") @db.VarChar(512)
+  writeProof    String   @map("write_proof") @db.VarChar(24)
+  createdAt     DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  intent        ClientFileIntent @relation(fields: [intentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@id([eventId, intentId, attemptKind, attemptId])
+  @@map("client_file_delete_items")
+  @@schema("foundation")
+}
+
+model ClientFileAccessGrant {
+  claimId           String    @id @map("claim_id") @db.Uuid
+  requestId         String    @map("request_id") @db.Uuid
+  sourceKind        String    @map("source_kind") @db.VarChar(1)
+  fileId            String    @map("file_id") @db.Uuid
+  publicationId     String    @map("publication_id") @db.Uuid
+  readerIdentityId  String    @map("reader_identity_id") @db.Uuid
+  readerEndpointId  String    @map("reader_endpoint_id") @db.Uuid
+  accessBasisKind   String    @map("access_basis_kind") @db.VarChar(16)
+  membershipId      String?   @map("membership_id") @db.Uuid
+  membershipVersion Int?      @map("membership_version")
+  bindingId         String    @map("binding_id") @db.Uuid
+  bindingVersion    Int       @map("binding_version")
+  readerCrossBasis  String?   @map("reader_cross_basis") @db.VarChar(96)
+  ownerCrossBasis   String?   @map("owner_cross_basis") @db.VarChar(96)
+  settingsVersion   Int?      @map("settings_version")
+  accessEpoch       BigInt    @map("access_epoch")
+  runtimeEpoch      BigInt    @map("runtime_epoch")
+  originConsentId   String    @map("origin_consent_id") @db.Uuid
+  fileConsentId     String    @map("file_consent_id") @db.Uuid
+  purpose           String    @default("FILE_READ") @db.VarChar(16)
+  issueGeneration   BigInt    @map("issue_generation")
+  claimSecretSha256 Bytes     @map("claim_secret_sha256")
+  createdAt         DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  expiresAt         DateTime  @map("expires_at") @db.Timestamptz(6)
+  fencedAt          DateTime? @map("fenced_at") @db.Timestamptz(6)
+  settledAt         DateTime? @map("settled_at") @db.Timestamptz(6)
+  settleReason      String?   @map("settle_reason") @db.VarChar(24)
+  request           Request                 @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  readerIdentity    PhoneIdentity           @relation(fields: [readerIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  readerEndpoint    ChannelEndpoint         @relation(fields: [readerEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  membership        HistoryGroupMembership? @relation(fields: [membershipId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  binding           EndpointBinding         @relation(fields: [bindingId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  originConsent     ConsentRecord           @relation("ClientFileAccessGrantOriginConsent", fields: [originConsentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  fileConsent       ConsentRecord           @relation("ClientFileAccessGrantFileConsent", fields: [fileConsentId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@map("client_file_access_grants")
+  @@schema("foundation")
+}
+
+model ClientFileCommandResult {
+  receiptId        String   @unique @map("receipt_id") @db.Uuid
+  operation        String   @db.VarChar(32)
+  actorScope       String   @map("actor_scope") @db.VarChar(96)
+  keyDigest        Bytes    @map("key_digest")
+  fingerprintKeyId String   @map("fingerprint_key_id") @db.VarChar(64)
+  fingerprint      Bytes
+  requestId        String   @map("request_id") @db.Uuid
+  fileId           String   @map("file_id") @db.Uuid
+  sourceKind       String   @map("source_kind") @db.VarChar(1)
+  auditId          String   @map("audit_id") @db.Uuid
+  recordedAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz(6)
+  request          Request  @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  audit            AuditLog @relation(fields: [auditId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  detachments      RequestFileClientDetachment[]
+
+  @@id([operation, actorScope, keyDigest])
+  @@map("client_file_command_results")
+  @@schema("foundation")
+}
+
+
+// ---------------------------------------------------------------------------
+// P07-05a · Notifications & D80 prompts (migration 038)
+// ---------------------------------------------------------------------------
+
+model IdentityNotificationSetting {
+  identityId          String   @id @map("identity_id") @db.Uuid
+  reserveOptIn        Boolean  @map("reserve_opt_in")
+  settingVersion      Int      @default(1) @map("setting_version")
+  changedByEndpointId String   @map("changed_by_endpoint_id") @db.Uuid
+  auditId             String   @map("audit_id") @db.Uuid
+  updatedAt           DateTime @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
+  identity            PhoneIdentity   @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  changedByEndpoint   ChannelEndpoint @relation("IdentityNotificationSettingChangedBy", fields: [changedByEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  auditLog            AuditLog        @relation(fields: [auditId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@map("identity_notification_settings")
+  @@schema("foundation")
+}
+
+model EndpointNumberPrompt {
+  id             String    @id @db.Uuid
+  endpointId     String    @map("endpoint_id") @db.Uuid
+  bindingId      String    @map("binding_id") @db.Uuid
+  identityId     String    @map("identity_id") @db.Uuid
+  numberChangeId String    @map("number_change_id") @db.Uuid
+  numberPeriodId String    @map("number_period_id") @db.Uuid
+  state          String    @default("OPEN") @db.VarChar(12)
+  lastShownAt    DateTime? @map("last_shown_at") @db.Timestamptz(6)
+  proofId        String?   @unique @map("proof_id") @db.Uuid
+  answeredAt     DateTime? @map("answered_at") @db.Timestamptz(6)
+  auditId        String?   @map("audit_id") @db.Uuid
+  createdAt      DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  endpoint       ChannelEndpoint     @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  identity       PhoneIdentity       @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  numberPeriod   PhoneIdentityNumber @relation(fields: [numberPeriodId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  auditLog       AuditLog?           @relation(fields: [auditId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  binding        EndpointBinding     @relation(fields: [bindingId, endpointId], references: [id, endpointId], onDelete: Restrict, onUpdate: NoAction, map: "endpoint_number_prompts_binding_fkey")
+  proof          ChannelProof?       @relation(fields: [proofId, endpointId], references: [id, endpointId], onDelete: Restrict, onUpdate: NoAction, map: "endpoint_number_prompts_proof_fkey")
+
+  @@map("endpoint_number_prompts")
+  @@schema("foundation")
+}
+
+model NotificationAttempt {
+  id                  String    @id @db.Uuid
+  requestId           String?   @map("request_id") @db.Uuid
+  sourceId            String    @map("source_id") @db.Uuid
+  recipientIdentityId String    @map("recipient_identity_id") @db.Uuid
+  purpose             String    @db.VarChar(24)
+  attemptKind         String    @map("attempt_kind") @db.VarChar(8)
+  connectionId        String?   @map("connection_id") @db.Uuid
+  endpointId          String?   @map("endpoint_id") @db.Uuid
+  bindingId           String?   @map("binding_id") @db.Uuid
+  outboxEventId       String    @map("outbox_event_id") @db.Uuid
+  requestVersion      Int?      @map("request_version")
+  clientStatus        String?   @map("client_status") @db.VarChar(16)
+  templateCode        String    @map("template_code") @db.VarChar(64)
+  templateVersion     Int       @map("template_version")
+  state               String    @default("PENDING") @db.VarChar(8)
+  inFlight            Boolean   @default(false) @map("in_flight")
+  reconciliationKey   String    @unique @map("reconciliation_key") @db.VarChar(64)
+  externalMessageId   String?   @map("external_message_id") @db.VarChar(160)
+  failureCode         String?   @map("failure_code") @db.VarChar(24)
+  settledBy           String?   @map("settled_by") @db.VarChar(12)
+  correlationId       String    @map("correlation_id") @db.Uuid
+  createdAt           DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  settledAt           DateTime? @map("settled_at") @db.Timestamptz(6)
+  request             Request?           @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  recipientIdentity   PhoneIdentity      @relation(fields: [recipientIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  connection          ChannelConnection? @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  endpoint            ChannelEndpoint?   @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  outboxEvent         OutboxEvent        @relation(fields: [outboxEventId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  binding             EndpointBinding?   @relation(fields: [bindingId, endpointId], references: [id, endpointId], onDelete: Restrict, onUpdate: NoAction, map: "notification_attempts_binding_fkey")
+
+  @@unique([sourceId, recipientIdentityId, purpose, attemptKind], map: "notification_attempts_delivery_key")
+  @@index([requestId, createdAt(sort: Desc)], map: "notification_attempts_request_idx")
+  @@index([outboxEventId], map: "notification_attempts_outbox_idx")
+  @@map("notification_attempts")
+  @@schema("foundation")
+}
+
+model NotificationOutboxSkip {
+  outboxEventId String      @id @map("outbox_event_id") @db.Uuid
+  reason        String      @db.VarChar(32)
+  recordedAt    DateTime    @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz(6)
+  outboxEvent   OutboxEvent @relation(fields: [outboxEventId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@map("notification_outbox_skips")
+  @@schema("foundation")
+}
+
+// ---------------------------------------------------------------------------
+// P07-05b · Messages, inquiries & callbacks (migration 039)
+// ---------------------------------------------------------------------------
+
+model RequestMessage {
+  id               String   @id @db.Uuid
+  requestId        String   @map("request_id") @db.Uuid
+  visibility       String   @db.VarChar(8)
+  authorKind       String   @map("author_kind") @db.VarChar(8)
+  principal        String   @db.VarChar(80)
+  authorIdentityId String?  @map("author_identity_id") @db.Uuid
+  authorEndpointId String?  @map("author_endpoint_id") @db.Uuid
+  authorStaffId    String?  @map("author_staff_id") @db.Uuid
+  requestVersion   Int      @map("request_version")
+  correlationId    String   @map("correlation_id") @db.Uuid
+  idempotencyKey   String   @map("idempotency_key") @db.Uuid
+  keyId            String   @map("key_id") @db.VarChar(64)
+  fingerprint      Bytes
+  auditId          String   @unique @map("audit_id") @db.Uuid
+  createdAt        DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  request          Request          @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  authorIdentity   PhoneIdentity?   @relation(fields: [authorIdentityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  authorEndpoint   ChannelEndpoint? @relation(fields: [authorEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  authorStaff      Staff?           @relation(fields: [authorStaffId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  auditLog         AuditLog         @relation(fields: [auditId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  payload          RequestMessagePayload?
+  messageTasks     RequestMessageTask[]
+
+  @@unique([requestId, principal, idempotencyKey], map: "request_messages_idempotency_key")
+  @@unique([id, requestId, authorIdentityId], map: "request_messages_task_scope_key")
+  @@map("request_messages")
+  @@schema("foundation")
+}
+
+model RequestMessagePayload {
+  id         String         @id @db.Uuid
+  messageId  String         @unique @map("message_id") @db.Uuid
+  keyId      String         @map("key_id") @db.VarChar(64)
+  wrappedDek Bytes          @map("wrapped_dek")
+  nonce      Bytes
+  ciphertext Bytes
+  authTag    Bytes          @map("auth_tag")
+  aadContext String         @map("aad_context") @db.VarChar(128)
+  createdAt  DateTime       @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  message    RequestMessage @relation(fields: [messageId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("request_message_payloads")
+  @@schema("foundation")
+}
+
+model CallbackRequest {
+  id                 String    @id @db.Uuid
+  kind               String    @db.VarChar(24)
+  identityId         String    @map("identity_id") @db.Uuid
+  requestId          String?   @map("request_id") @db.Uuid
+  endpointId         String    @map("endpoint_id") @db.Uuid
+  bindingId          String    @map("binding_id") @db.Uuid
+  cityId             String    @map("city_id") @db.Uuid
+  citySource         String    @map("city_source") @db.VarChar(16)
+  callNumberPeriodId String?   @map("call_number_period_id") @db.Uuid
+  callPermissionAt   DateTime? @map("call_permission_at") @db.Timestamptz(6)
+  callPolicyOverride Boolean   @default(false) @map("call_policy_override")
+  state              String    @default("OPEN") @db.VarChar(12)
+  assigneeStaffId    String?   @map("assignee_staff_id") @db.Uuid
+  assignedAt         DateTime? @map("assigned_at") @db.Timestamptz(6)
+  closedAt           DateTime? @map("closed_at") @db.Timestamptz(6)
+  closeReason        String?   @map("close_reason") @db.VarChar(16)
+  closedByStaffId    String?   @map("closed_by_staff_id") @db.Uuid
+  taskVersion        Int       @default(1) @map("task_version")
+  source             String    @default("CHANNEL") @db.VarChar(16)
+  correlationId      String    @map("correlation_id") @db.Uuid
+  auditId            String    @unique @map("audit_id") @db.Uuid
+  idempotencyKey     String    @map("idempotency_key") @db.Uuid
+  fingerprintKeyId   String    @map("fingerprint_key_id") @db.VarChar(64)
+  fingerprint        Bytes
+  createdAt          DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  identity           PhoneIdentity        @relation(fields: [identityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  request            Request?             @relation(fields: [requestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  endpoint           ChannelEndpoint      @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  city               ServiceCity          @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  callNumberPeriod   PhoneIdentityNumber? @relation(fields: [callNumberPeriodId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  assigneeStaff      Staff?               @relation("CallbackRequestAssignee", fields: [assigneeStaffId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  closedByStaff      Staff?               @relation("CallbackRequestClosedBy", fields: [closedByStaffId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  auditLog           AuditLog             @relation(fields: [auditId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  binding            EndpointBinding      @relation(fields: [bindingId, endpointId], references: [id, endpointId], onDelete: Restrict, onUpdate: NoAction, map: "callback_requests_binding_fkey")
+  messageTasks       RequestMessageTask[]
+  inquiryPayload     InquiryPayload?
+  inquiryReplies     InquiryReply[]
+
+  @@unique([endpointId, kind, idempotencyKey], map: "callback_requests_idempotency_key")
+  @@unique([id, requestId, identityId, kind], map: "callback_requests_message_scope_key")
+  @@index([identityId, kind, createdAt(sort: Desc)], map: "callback_requests_rate_idx")
+  @@map("callback_requests")
+  @@schema("foundation")
+}
+
+model RequestMessageTask {
+  id                String          @id @db.Uuid
+  messageId         String          @map("message_id") @db.Uuid
+  callbackRequestId String          @map("callback_request_id") @db.Uuid
+  requestId         String          @map("request_id") @db.Uuid
+  identityId        String          @map("identity_id") @db.Uuid
+  taskKind          String          @default("REQUEST_INQUIRY") @map("task_kind") @db.VarChar(24)
+  linkKind          String          @map("link_kind") @db.VarChar(24)
+  createdAt         DateTime        @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  message           RequestMessage  @relation(fields: [messageId, requestId, identityId], references: [id, requestId, authorIdentityId], onDelete: Restrict, onUpdate: NoAction, map: "request_message_tasks_message_scope_fkey")
+  callbackRequest   CallbackRequest @relation(fields: [callbackRequestId, requestId, identityId, taskKind], references: [id, requestId, identityId, kind], onDelete: Restrict, onUpdate: NoAction, map: "request_message_tasks_task_scope_fkey")
+
+  @@unique([messageId, callbackRequestId], map: "request_message_tasks_pair_key")
+  @@index([callbackRequestId, createdAt(sort: Desc)], map: "request_message_tasks_task_idx")
+  @@map("request_message_tasks")
+  @@schema("foundation")
+}
+
+model InquiryPayload {
+  id                String          @id @db.Uuid
+  callbackRequestId String          @unique @map("callback_request_id") @db.Uuid
+  keyId             String          @map("key_id") @db.VarChar(64)
+  wrappedDek        Bytes           @map("wrapped_dek")
+  nonce             Bytes
+  ciphertext        Bytes
+  authTag           Bytes           @map("auth_tag")
+  aadContext        String          @map("aad_context") @db.VarChar(128)
+  createdAt         DateTime        @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  callbackRequest   CallbackRequest @relation(fields: [callbackRequestId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("inquiry_payloads")
+  @@schema("foundation")
+}
+
+model InquiryReply {
+  id                String          @id @db.Uuid
+  callbackRequestId String          @map("callback_request_id") @db.Uuid
+  staffId           String          @map("staff_id") @db.Uuid
+  keyId             String          @map("key_id") @db.VarChar(64)
+  wrappedDek        Bytes           @map("wrapped_dek")
+  nonce             Bytes
+  ciphertext        Bytes
+  authTag           Bytes           @map("auth_tag")
+  aadContext        String          @map("aad_context") @db.VarChar(128)
+  idempotencyKey    String          @map("idempotency_key") @db.Uuid
+  fingerprintKeyId  String          @map("fingerprint_key_id") @db.VarChar(64)
+  fingerprint       Bytes
+  correlationId     String          @map("correlation_id") @db.Uuid
+  auditId           String          @unique @map("audit_id") @db.Uuid
+  createdAt         DateTime        @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  callbackRequest   CallbackRequest @relation(fields: [callbackRequestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  staff             Staff           @relation(fields: [staffId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  auditLog          AuditLog        @relation(fields: [auditId], references: [id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([staffId, idempotencyKey], map: "inquiry_replies_idempotency_key")
+  @@map("inquiry_replies")
+  @@schema("foundation")
+}
+
+// P07-06a (040)
+model ChannelConnectionRevision {
+  id                   String   @id @db.Uuid
+  connectionId         String   @map("connection_id") @db.Uuid
+  revision             BigInt
+  credentialKeyVersion String   @map("credential_key_version") @db.VarChar(64)
+  protocolRef          String   @map("protocol_ref") @db.VarChar(64)
+  secretRef            String   @map("secret_ref") @db.VarChar(160)
+  configurationDigest  String   @map("configuration_digest") @db.VarChar(64)
+  reason               String
+  createdBy            String   @map("created_by") @db.Uuid
+  createdAt            DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  connection           ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_connection_revisions_connection_fkey")
+  author               Staff             @relation("ChannelConnectionRevisionAuthor", fields: [createdBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_connection_revisions_author_fkey")
+  controls             ChannelConnectionControl[]
+  checkRuns            ChannelCheckRun[]
+  liveAcceptanceRuns   ChannelLiveAcceptanceRun[]
+
+  @@unique([connectionId, revision], map: "channel_connection_revisions_number_key")
+  @@unique([connectionId, revision, credentialKeyVersion, protocolRef], map: "channel_connection_revisions_version_key")
+  @@map("channel_connection_revisions")
+  @@schema("foundation")
+}
+
+model ChannelConnectionControl {
+  connectionId      String   @id @map("connection_id") @db.Uuid
+  currentRevision   BigInt?  @map("current_revision")
+  maintenance       Boolean  @default(false)
+  maintenanceReason String?  @map("maintenance_reason")
+  rowVersion        BigInt   @default(1) @map("row_version")
+  updatedBy         String?  @map("updated_by") @db.Uuid
+  updatedAt         DateTime @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
+  connection        ChannelConnection          @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_connection_controls_connection_fkey")
+  revision          ChannelConnectionRevision? @relation(fields: [connectionId, currentRevision], references: [connectionId, revision], onDelete: Restrict, onUpdate: Restrict, map: "channel_connection_controls_revision_fkey")
+  actor             Staff?                     @relation("ChannelConnectionControlActor", fields: [updatedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_connection_controls_actor_fkey")
+
+  @@map("channel_connection_controls")
+  @@schema("foundation")
+}
+
+model CustomerChannelOption {
+  id        String   @id @db.Uuid
+  provider  String   @unique(map: "customer_channel_options_provider_key") @db.VarChar(8)
+  createdAt DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  versions  CustomerChannelOptionVersion[]
+
+  @@unique([id, provider], map: "customer_channel_options_identity_key")
+  @@map("customer_channel_options")
+  @@schema("foundation")
+}
+
+model CustomerChannelOptionVersion {
+  id            String    @id @db.Uuid
+  optionId      String    @map("option_id") @db.Uuid
+  provider      String    @db.VarChar(8)
+  revision      BigInt
+  lifecycle     String    @default("DRAFT") @db.VarChar(16)
+  offerEnabled  Boolean   @map("offer_enabled")
+  connectionId  String?   @map("connection_id") @db.Uuid
+  purposeBundle String    @default("REQUEST_CONFIRMATION") @map("purpose_bundle") @db.VarChar(32)
+  displayLabel  String    @map("display_label") @db.VarChar(80)
+  displayOrder  Int       @map("display_order") @db.SmallInt
+  adminReason   String    @map("admin_reason")
+  createdBy     String    @map("created_by") @db.Uuid
+  createdAt     DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  finalizedAt   DateTime? @map("finalized_at") @db.Timestamptz(6)
+  rowVersion    BigInt    @default(1) @map("row_version")
+  option        CustomerChannelOption @relation(fields: [optionId, provider], references: [id, provider], onDelete: Restrict, onUpdate: Restrict, map: "customer_channel_option_versions_option_fkey")
+  connection    ChannelConnection?    @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "customer_channel_option_versions_connection_fkey")
+  author        Staff                 @relation("CustomerChannelOptionVersionAuthor", fields: [createdBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "customer_channel_option_versions_author_fkey")
+  catalogEntries ChannelOfferCatalogEntry[]
+
+  @@unique([optionId, revision], map: "customer_channel_option_versions_number_key")
+  @@unique([id, optionId, provider], map: "customer_channel_option_versions_identity_key")
+  @@map("customer_channel_option_versions")
+  @@schema("foundation")
+}
+
+model ChannelOfferCatalogVersion {
+  id         String   @id @db.Uuid
+  revision   BigInt   @unique(map: "channel_offer_catalog_versions_revision_key")
+  previousId String?  @unique(map: "channel_offer_catalog_versions_previous_key") @map("previous_id") @db.Uuid
+  reason     String
+  createdBy  String?  @map("created_by") @db.Uuid
+  createdAt  DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  previous   ChannelOfferCatalogVersion?  @relation("ChannelOfferCatalogHistory", fields: [previousId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_offer_catalog_versions_previous_fkey")
+  next       ChannelOfferCatalogVersion?  @relation("ChannelOfferCatalogHistory")
+  author     Staff?                       @relation("ChannelOfferCatalogVersionAuthor", fields: [createdBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_offer_catalog_versions_author_fkey")
+  entries    ChannelOfferCatalogEntry[]
+  current    ChannelOfferCatalogCurrent[]
+
+  @@map("channel_offer_catalog_versions")
+  @@schema("foundation")
+}
+
+model ChannelOfferCatalogEntry {
+  catalogId       String @map("catalog_id") @db.Uuid
+  optionVersionId String @map("option_version_id") @db.Uuid
+  optionId        String @map("option_id") @db.Uuid
+  provider        String @db.VarChar(8)
+  catalog         ChannelOfferCatalogVersion   @relation(fields: [catalogId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_offer_catalog_entries_catalog_fkey")
+  optionVersion   CustomerChannelOptionVersion @relation(fields: [optionVersionId, optionId, provider], references: [id, optionId, provider], onDelete: Restrict, onUpdate: Restrict, map: "channel_offer_catalog_entries_version_fkey")
+
+  @@id([catalogId, optionVersionId])
+  @@unique([catalogId, provider], map: "channel_offer_catalog_entries_provider_key")
+  @@map("channel_offer_catalog_entries")
+  @@schema("foundation")
+}
+
+model ChannelOfferCatalogCurrent {
+  singleton  Boolean  @id @default(true)
+  catalogId  String   @map("catalog_id") @db.Uuid
+  rowVersion BigInt   @default(1) @map("row_version")
+  updatedAt  DateTime @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
+  catalog    ChannelOfferCatalogVersion @relation(fields: [catalogId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_offer_catalog_current_catalog_fkey")
+
+  @@map("channel_offer_catalog_current")
+  @@schema("foundation")
+}
+
+model ChannelPolicyVersion {
+  id                 String   @id @db.Uuid
+  revision           BigInt   @unique(map: "channel_policy_versions_revision_key")
+  inactivityMonths   Int      @map("inactivity_months") @db.SmallInt
+  proofTtlMinutes    Int      @map("proof_ttl_minutes") @db.SmallInt
+  callbackDailyLimit Int      @map("callback_daily_limit") @db.SmallInt
+  ctechTtlHours      Int      @map("ctech_ttl_hours") @db.SmallInt
+  cliveTtlDays       Int      @map("clive_ttl_days") @db.SmallInt
+  dTtlDays           Int      @map("d_ttl_days") @db.SmallInt
+  reason             String
+  createdBy          String?  @map("created_by") @db.Uuid
+  createdAt          DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  author             Staff?                        @relation("ChannelPolicyVersionAuthor", fields: [createdBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_policy_versions_author_fkey")
+  current            ChannelPolicyCurrent[]
+  proofAdmissions    ChannelProofAdmissionRecord[]
+
+  @@unique([id, revision], map: "channel_policy_versions_identity_key")
+  @@map("channel_policy_versions")
+  @@schema("foundation")
+}
+
+model ChannelPolicyCurrent {
+  singleton  Boolean  @id @default(true)
+  versionId  String   @map("version_id") @db.Uuid
+  rowVersion BigInt   @default(1) @map("row_version")
+  updatedAt  DateTime @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
+  version    ChannelPolicyVersion @relation(fields: [versionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_policy_current_version_fkey")
+
+  @@map("channel_policy_current")
+  @@schema("foundation")
+}
+
+model ChannelAdminCommandResult {
+  actorStaffId   String   @map("actor_staff_id") @db.Uuid
+  command        String   @db.VarChar(48)
+  idempotencyKey String   @map("idempotency_key") @db.Uuid
+  targetRef      String   @map("target_ref") @db.VarChar(160)
+  requestDigest  String   @map("request_digest") @db.VarChar(64)
+  outcome        Json
+  createdAt      DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  actor          Staff    @relation("ChannelAdminCommandActor", fields: [actorStaffId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_admin_command_results_actor_fkey")
+
+  @@id([actorStaffId, command, idempotencyKey])
+  @@map("channel_admin_command_results")
+  @@schema("foundation")
+}
+
+model ChannelProofAdmissionRecord {
+  id              String   @id @db.Uuid
+  connectionId    String   @map("connection_id") @db.Uuid
+  externalEventId String   @map("external_event_id") @db.VarChar(160)
+  policyVersionId String   @map("policy_version_id") @db.Uuid
+  policyRevision  BigInt   @map("policy_revision")
+  proofIssuedAt   DateTime @map("proof_issued_at") @db.Timestamptz(6)
+  receivedAt      DateTime @map("received_at") @db.Timestamptz(6)
+  validUntil      DateTime @map("valid_until") @db.Timestamptz(6)
+  fresh           Boolean
+  createdAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  connection      ChannelConnection    @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_proof_admission_connection_fkey")
+  policyVersion   ChannelPolicyVersion @relation(fields: [policyVersionId, policyRevision], references: [id, revision], onDelete: Restrict, onUpdate: Restrict, map: "channel_proof_admission_policy_fkey")
+
+  @@unique([connectionId, externalEventId], map: "channel_proof_admission_event_key")
+  @@map("channel_proof_admission_records")
+  @@schema("foundation")
+}
+
+// P07-06a (041)
+model ChannelCapabilityEvidence {
+  id              String   @id @db.Uuid
+  connectionId    String   @map("connection_id") @db.Uuid
+  environment     String   @db.VarChar(16)
+  platform        String   @db.VarChar(8)
+  purpose         String   @db.VarChar(32)
+  capability      String   @db.VarChar(16)
+  protocolRef     String   @map("protocol_ref") @db.VarChar(64)
+  sourceType      String   @map("source_type") @db.VarChar(24)
+  sourceRef       String   @map("source_ref") @db.VarChar(200)
+  sourceChecksum  String   @map("source_checksum") @db.VarChar(64)
+  status          String   @db.VarChar(16)
+  effectiveFrom   DateTime @map("effective_from") @db.Timestamptz(6)
+  validUntil      DateTime @map("valid_until") @db.Timestamptz(6)
+  reviewerStaffId String   @map("reviewer_staff_id") @db.Uuid
+  reason          String
+  supersedesId    String?  @map("supersedes_id") @db.Uuid
+  createdAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  connection      ChannelConnection          @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_capability_connection_fkey")
+  reviewer        Staff                      @relation("ChannelCapabilityReviewer", fields: [reviewerStaffId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_capability_reviewer_fkey")
+  supersedes      ChannelCapabilityEvidence? @relation("ChannelCapabilitySupersedes", fields: [supersedesId, connectionId, environment, platform, purpose, capability, protocolRef], references: [id, connectionId, environment, platform, purpose, capability, protocolRef], onDelete: Restrict, onUpdate: Restrict, map: "channel_capability_supersedes_fkey")
+  supersededBy    ChannelCapabilityEvidence[] @relation("ChannelCapabilitySupersedes")
+  liveAcceptanceRuns ChannelLiveAcceptanceRun[]
+
+  @@unique([id, connectionId, environment, platform, purpose, capability, protocolRef], map: "channel_capability_scope_key")
+  @@map("channel_capability_evidence")
+  @@schema("foundation")
+}
+
+model ChannelCheckRun {
+  id                    String   @id @db.Uuid
+  connectionId          String   @map("connection_id") @db.Uuid
+  environment           String   @db.VarChar(16)
+  checkKind             String   @map("check_kind") @db.VarChar(16)
+  configurationRevision BigInt   @map("configuration_revision")
+  credentialKeyVersion  String   @map("credential_key_version") @db.VarChar(64)
+  protocolRef           String   @map("protocol_ref") @db.VarChar(64)
+  requestedBy           String?  @map("requested_by") @db.Uuid
+  correlationId         String   @map("correlation_id") @db.Uuid
+  state                 String   @default("PENDING") @db.VarChar(16)
+  dueAt                 DateTime @map("due_at") @db.Timestamptz(6)
+  attemptCount          Int      @default(0) @map("attempt_count")
+  createdAt             DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  connection            ChannelConnection         @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_check_runs_connection_fkey")
+  version               ChannelConnectionRevision @relation(fields: [connectionId, configurationRevision, credentialKeyVersion, protocolRef], references: [connectionId, revision, credentialKeyVersion, protocolRef], onDelete: Restrict, onUpdate: Restrict, map: "channel_check_runs_version_fkey")
+  requester             Staff?                    @relation("ChannelCheckRunRequester", fields: [requestedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_check_runs_requester_fkey")
+  readinessChecks       ChannelReadinessCheck[]
+
+  @@unique([id, connectionId, environment, checkKind, configurationRevision, credentialKeyVersion, protocolRef], map: "channel_check_runs_belong_key")
+  @@map("channel_check_runs")
+  @@schema("foundation")
+}
+
+model ChannelReadinessCheck {
+  id                    String   @id @db.Uuid
+  runId                 String   @unique(map: "channel_readiness_run_key") @map("run_id") @db.Uuid
+  connectionId          String   @map("connection_id") @db.Uuid
+  environment           String   @db.VarChar(16)
+  checkKind             String   @map("check_kind") @db.VarChar(16)
+  result                String   @db.VarChar(8)
+  configurationRevision BigInt   @map("configuration_revision")
+  credentialKeyVersion  String   @map("credential_key_version") @db.VarChar(64)
+  protocolRef           String   @map("protocol_ref") @db.VarChar(64)
+  checkedAt             DateTime @map("checked_at") @db.Timestamptz(6)
+  validUntil            DateTime @map("valid_until") @db.Timestamptz(6)
+  reasonCode            String?  @map("reason_code") @db.VarChar(64)
+  evidenceRef           String   @map("evidence_ref") @db.Uuid
+  checkerKind           String   @map("checker_kind") @db.VarChar(24)
+  checkerIdentity       String   @map("checker_identity") @db.VarChar(160)
+  algorithmVersion      String   @map("algorithm_version") @db.VarChar(32)
+  createdAt             DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  run                   ChannelCheckRun @relation(fields: [runId, connectionId, environment, checkKind, configurationRevision, credentialKeyVersion, protocolRef], references: [id, connectionId, environment, checkKind, configurationRevision, credentialKeyVersion, protocolRef], onDelete: Restrict, onUpdate: Restrict, map: "channel_readiness_belong_fkey")
+
+  @@index([connectionId, environment, checkKind, configurationRevision, credentialKeyVersion, protocolRef, checkedAt(sort: Desc)], map: "channel_readiness_lookup_idx")
+  @@map("channel_readiness_checks")
+  @@schema("foundation")
+}
+
+model ChannelLiveAcceptanceRun {
+  id                    String    @id @db.Uuid
+  connectionId          String    @map("connection_id") @db.Uuid
+  environment           String    @db.VarChar(16)
+  configurationRevision BigInt    @map("configuration_revision")
+  credentialKeyVersion  String    @map("credential_key_version") @db.VarChar(64)
+  protocolRef           String    @map("protocol_ref") @db.VarChar(64)
+  capabilityEvidenceId  String    @map("capability_evidence_id") @db.Uuid
+  purpose               String    @db.VarChar(32)
+  participantRef        String    @map("participant_ref") @db.VarChar(160)
+  authorizationRef      String    @map("authorization_ref") @db.VarChar(160)
+  requestedBy           String    @map("requested_by") @db.Uuid
+  state                 String    @default("PENDING") @db.VarChar(16)
+  startedAt             DateTime? @map("started_at") @db.Timestamptz(6)
+  completedAt           DateTime? @map("completed_at") @db.Timestamptz(6)
+  createdAt             DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  version               ChannelConnectionRevision @relation(fields: [connectionId, configurationRevision, credentialKeyVersion, protocolRef], references: [connectionId, revision, credentialKeyVersion, protocolRef], onDelete: Restrict, onUpdate: Restrict, map: "channel_live_acceptance_runs_version_fkey")
+  capabilityEvidence    ChannelCapabilityEvidence @relation(fields: [capabilityEvidenceId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_live_acceptance_runs_evidence_fkey")
+  requester             Staff                     @relation("ChannelLiveAcceptanceRunRequester", fields: [requestedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_live_acceptance_runs_requester_fkey")
+  acceptances           ChannelLiveAcceptance[]
+
+  @@unique([id, connectionId, environment, configurationRevision, credentialKeyVersion, protocolRef, capabilityEvidenceId], map: "channel_live_acceptance_runs_belong_key")
+  @@map("channel_live_acceptance_runs")
+  @@schema("foundation")
+}
+
+model ChannelLiveAcceptance {
+  id                    String   @id @db.Uuid
+  runId                 String   @map("run_id") @db.Uuid
+  connectionId          String   @map("connection_id") @db.Uuid
+  environment           String   @db.VarChar(16)
+  status                String   @db.VarChar(16)
+  configurationRevision BigInt   @map("configuration_revision")
+  credentialKeyVersion  String   @map("credential_key_version") @db.VarChar(64)
+  protocolRef           String   @map("protocol_ref") @db.VarChar(64)
+  capabilityEvidenceId  String   @map("capability_evidence_id") @db.Uuid
+  reportRef             String   @map("report_ref") @db.VarChar(200)
+  reportChecksum        String   @map("report_checksum") @db.VarChar(64)
+  completedAt           DateTime @map("completed_at") @db.Timestamptz(6)
+  validUntil            DateTime @map("valid_until") @db.Timestamptz(6)
+  reviewerStaffId       String   @map("reviewer_staff_id") @db.Uuid
+  revokesId             String?  @map("revokes_id") @db.Uuid
+  revokeReason          String?  @map("revoke_reason") @db.VarChar(32)
+  createdAt             DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  run                   ChannelLiveAcceptanceRun @relation(fields: [runId, connectionId, environment, configurationRevision, credentialKeyVersion, protocolRef, capabilityEvidenceId], references: [id, connectionId, environment, configurationRevision, credentialKeyVersion, protocolRef, capabilityEvidenceId], onDelete: Restrict, onUpdate: Restrict, map: "channel_live_acceptances_belong_fkey")
+  reviewer              Staff                    @relation("ChannelLiveAcceptanceReviewer", fields: [reviewerStaffId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_live_acceptances_reviewer_fkey")
+  revokes               ChannelLiveAcceptance?   @relation("ChannelLiveAcceptanceRevokes", fields: [revokesId, runId], references: [id, runId], onDelete: Restrict, onUpdate: Restrict, map: "channel_live_acceptances_revokes_fkey")
+  revokedBy             ChannelLiveAcceptance[]  @relation("ChannelLiveAcceptanceRevokes")
+
+  @@unique([id, runId], map: "channel_live_acceptances_run_key")
+  @@index([connectionId, environment, configurationRevision, credentialKeyVersion, protocolRef, status], map: "channel_live_acceptances_version_idx")
+  @@map("channel_live_acceptances")
   @@schema("foundation")
 }

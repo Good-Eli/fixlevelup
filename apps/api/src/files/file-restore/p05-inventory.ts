@@ -132,3 +132,47 @@ export async function readP05RestoreDrainState(client: QueryClient, profile: Res
 export async function assertP05AbsentAfterDrain(client: QueryClient): Promise<P05TargetDrainState['fact']> {
   return (await readP05TargetDrainState(client)).fact;
 }
+
+export const P07_036_TABLES: readonly string[] = Object.freeze([
+  'history_groups',
+  'history_group_memberships',
+  'history_group_invitations',
+  'history_group_invitation_revocations',
+  'membership_notices',
+  'identity_visibility_settings',
+  'identity_visibility_setting_events',
+  'history_group_command_results',
+  'channel_proof_consumptions',
+  'restore_fence_applied',
+  'restore_reconciliation_state',
+  'restore_unresolved_scopes',
+]);
+
+export interface P07_036SourceState {
+  readonly empty: boolean;
+  readonly counts: Readonly<Record<string, number>>;
+}
+
+/** Count only reviewed 036 relations. Never return row contents. */
+export async function readP07_036SourceState(client: QueryClient): Promise<P07_036SourceState> {
+  const { rows: rels } = await client.query<{ relname: string }>(`
+    SELECT c.relname
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'foundation'
+       AND c.relname = ANY($1::text[])`, [P07_036_TABLES]);
+  if (rels.length === 0) { throw new P05InventoryError('SCHEMA_ABSENT'); }
+  if (rels.length !== P07_036_TABLES.length) { throw new P05InventoryError('PARTIAL_SCHEMA'); }
+
+  const projections = P07_036_TABLES.map(table => `(SELECT count(*)::int FROM foundation.${table}) AS "${table}"`);
+  const row = (await client.query<Record<string, number>>(`SELECT ${projections.join(', ')}`)).rows[0];
+  const counts: Record<string, number> = {};
+  for (const table of P07_036_TABLES) {
+    const count = row?.[table];
+    if (count === undefined || !Number.isSafeInteger(count) || count < 0) {
+      throw new P05InventoryError('PARTIAL_SCHEMA');
+    }
+    counts[table] = count;
+  }
+  return Object.freeze({ empty: Object.values(counts).every(count => count === 0), counts: Object.freeze(counts) });
+}

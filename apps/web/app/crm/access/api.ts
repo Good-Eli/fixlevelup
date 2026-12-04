@@ -72,6 +72,24 @@ function p04Grants(role: { type: 'SYSTEM' | 'CUSTOM'; code: string }, value: unk
   return grants;
 }
 function grant(value: unknown) { const r = object(value); return { code: text(r['code']), scope: scope(r['scope']) }; }
+// P07-06a role-editor policy (D89), kept local to the web app: the ten human `channels.*`
+// codes are stored only on the SYSTEM ADMIN role at GLOBAL. Not an authorization decision.
+export const CHANNEL_ADMIN_CAPABILITIES = Object.freeze([
+  'channels.connections.read', 'channels.connections.manage', 'channels.options.read', 'channels.options.manage',
+  'channels.options.publish', 'channels.maintenance.manage', 'channels.evidence.attest', 'channels.readiness.run',
+  'channels.live.acceptance.run', 'channels.settings.manage',
+] as const);
+export type ChannelAdminCapability = (typeof CHANNEL_ADMIN_CAPABILITIES)[number];
+export function isChannelAdminCapability(value: unknown): value is ChannelAdminCapability {
+  return typeof value === 'string' && (CHANNEL_ADMIN_CAPABILITIES as readonly string[]).includes(value);
+}
+function channelPermissions(value: unknown): readonly ChannelAdminCapability[] | undefined {
+  if (value === undefined) { return undefined; }
+  if (!Array.isArray(value) || value.length > CHANNEL_ADMIN_CAPABILITIES.length) { throw new Error('Invalid channel grant list'); }
+  const codes = value.map(v => { if (!isChannelAdminCapability(v)) { throw new Error('Invalid channel grant'); } return v; });
+  if (new Set(codes).size !== codes.length) { throw new Error('Duplicate channel grant'); }
+  return codes;
+}
 function permission(value: unknown) {
   const r = object(value);
   // `scopes` is the authoritative list for a target role; legacy `scope` stays supported.
@@ -84,6 +102,10 @@ function permission(value: unknown) {
       || scopes.length !== expected.length || expected.some(s => !scopes.some(actual => actual === s))) {
       throw new Error('Invalid P04 catalog permission');
     }
+  }
+  if (isChannelAdminCapability(item.code) && (item.protected || item.module !== 'channels' || item.scope !== 'GLOBAL'
+    || scopes.length !== 1 || scopes[0] !== 'GLOBAL')) {
+    throw new Error('Invalid channel catalog permission');
   }
   return item;
 }
@@ -109,10 +131,11 @@ export type Identity = ReturnType<typeof identity>;
 export interface GeoGrantView { code: string; scope: 'GLOBAL' | 'CITY' }
 function access(value: unknown): { staffId: string; role: { id: string; code: string; type: 'SYSTEM' | 'CUSTOM' }; permissions: string[];
   geoPermissions?: GeoGrantView[]; p03Permissions?: readonly P03Grant[]; p04Permissions?: readonly P04Grant[];
-  p04PricingWriteCityIds?: readonly string[] } {
+  p04PricingWriteCityIds?: readonly string[]; channelPermissions?: readonly ChannelAdminCapability[] } {
   const r = object(value); const rawRole = object(r['role']);
   const role = { id: id(rawRole['id']), code: text(rawRole['code']), type: roleType(rawRole['type']) };
   const p04 = p04Grants(role, r['p04Permissions']);
+  const channels = channelPermissions(r['channelPermissions']);
   const rawCities = r['p04PricingWriteCityIds'];
   let p04PricingWriteCityIds: string[] | undefined;
   if (rawCities !== undefined) {
@@ -136,7 +159,8 @@ function access(value: unknown): { staffId: string; role: { id: string; code: st
   return { staffId: id(r['staffId']), role, permissions: array(text, r['permissions']),
     ...(geo === undefined ? {} : { geoPermissions: geo }), ...(p03 === undefined ? {} : { p03Permissions: p03 }),
     ...(p04 === undefined ? {} : { p04Permissions: p04 }),
-    ...(p04PricingWriteCityIds === undefined ? {} : { p04PricingWriteCityIds }) };
+    ...(p04PricingWriteCityIds === undefined ? {} : { p04PricingWriteCityIds }),
+    ...(channels === undefined ? {} : { channelPermissions: channels }) };
 }
 function list<T>(read: Decoder<T>) { return (v: unknown) => array(read, object(v)['items']); }
 function permissionCatalog(value: unknown) {

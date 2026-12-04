@@ -72,6 +72,21 @@ export const EXCLUDED_P07_MIGRATIONS = Object.freeze([
   '20261203000100_p07_channel_link',
   // P07-03b: the self-call code, the city queue, the phone invitation and its attestations.
   '20261203000200_p07_preliminary_phone_intake',
+  // P07-04a/b: history groups, invitations, visibility settings and revocation journal.
+  '20261204000100_p07_history_groups',
+  // P07-04c: client intake drafts, client files, dual-branch grants and detachments.
+  '20261204000200_p07_client_files',
+  // P07-05a: notifications, delivery attempts, reserve settings and D80 number prompts.
+  '20261205000100_p07_notifications',
+  // P07-05b: request messages, general inquiries, callbacks and reply deliveries.
+  '20261205000200_p07_messages_callback',
+  // P07-06a: connection revisions/controls, customer channel options, offer catalog,
+  // channel policy, admin journal and proof admission verdicts.
+  '20261206000100_p07_channel_admin_catalog',
+  // P07-06a: D capability evidence, C-tech and C-live runs and results.
+  '20261206000200_p07_channel_evidence',
+  // P07-06a: append-only/guard triggers, ownership FKs, channels.* codes, per-column ACL.
+  '20261206000300_p07_channel_admin_acl',
 ]);
 const P05_CHAIN_LENGTH = PINNED_COUNT + EXCLUDED_P05_MIGRATIONS.length;
 const P07_01_CHAIN_LENGTH = 31;

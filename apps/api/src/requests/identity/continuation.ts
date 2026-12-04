@@ -56,9 +56,16 @@ import type { PayloadKeySlots } from '../crypto/payload-key-directory.js';
 import { NUMBER_LOCK_SPACE } from './number.js';
 import { deny, RequestFailure } from '../intake/errors.js';
 import { lockConsent } from '../intake/basis.js';
-import { lockChannelEndpoint, lockConnection, recordProof, requireProof, resolveBinding, resolveIdentity,
-  touchChannelEndpoint, touchIdentityActivity } from '../intake/channel.js';
+import { allocateBindingVersion, lockChannelEndpoint, lockConnection, recordProof, requireProof, resolveBinding,
+  resolveIdentity, touchChannelEndpoint, touchIdentityActivity } from '../intake/channel.js';
 import type { ResolvedNumber } from '../intake/channel.js';
+import type {
+  RevocationFenceKind,
+  RevocationJournalPort,
+  RevocationScopeKind,
+} from '../../history/revocation/port.js';
+import type { RevocationRuntimeGate } from '../../history/revocation/reconciler.js';
+import { recordAuditInTx } from '../../history/access/audit.js';
 
 /* -------------------------------------------------------------------------- */
 /* Vocabulary (contract §7)                                                    */
@@ -102,6 +109,12 @@ export interface ActivityPolicy {
   readonly months: number;
   readonly revision: string;
 }
+
+/**
+ * P07-06 §4.5: the policy is read IN the decision's transaction (`channel_policy_current`),
+ * so the port receives the client and may be async. A legacy `() => ActivityPolicy` still fits.
+ */
+export type ActivityPolicyPort = (client: PoolClient) => ActivityPolicy | Promise<ActivityPolicy>;
 
 /** The reviewed default, used when the composition has no configured value. */
 export const DEFAULT_ACTIVITY_POLICY: ActivityPolicy = Object.freeze({
@@ -372,11 +385,38 @@ export async function lockActiveBindings(client: PoolClient,
     version: row.binding_version, mode: row.cross_channel_mode as ActiveBinding['mode'] }]));
 }
 
-/** Whether this endpoint has EVER been bound (an isolated history counts). */
+/** Step 5 of the global P07 lock order (04 §3.3–§3.4): serialize identity mutations & group reads. */
+export async function lockIdentityKeys(client: PoolClient, identityIds: readonly string[]): Promise<void> {
+  const uniqueSorted = [...new Set(identityIds)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const id of uniqueSorted) {
+    await client.query('SELECT pg_catalog.pg_advisory_xact_lock(foundation.p07_identity_lock_key($1::uuid))', [id]);
+  }
+}
+
+/** Whether this endpoint has EVER been bound (excluding 04c PRESUBMIT_EXPIRED cleanup). */
 export async function everBound(client: PoolClient, endpointId: string): Promise<boolean> {
-  const { rows } = await client.query('SELECT 1 FROM foundation.endpoint_bindings WHERE endpoint_id=$1 LIMIT 1',
-    [endpointId]);
+  const { rows } = await client.query(
+    `SELECT 1 FROM foundation.endpoint_bindings
+      WHERE endpoint_id=$1 AND revoke_reason IS DISTINCT FROM 'PRESUBMIT_EXPIRED' LIMIT 1`,
+    [endpointId],
+  );
   return rows.length !== 0;
+}
+
+/** True when an identity's only past bindings were cleaned up by PRESUBMIT_EXPIRED and it has no history. */
+async function isCleanPresubmitExpiredIdentity(client: PoolClient, identityId: string): Promise<boolean> {
+  const { rows: [row] } = await client.query<{ ok: boolean }>(`
+    SELECT (
+      EXISTS (SELECT 1 FROM foundation.endpoint_bindings b
+               WHERE b.identity_id=$1 AND b.revoke_reason='PRESUBMIT_EXPIRED')
+      AND NOT EXISTS (SELECT 1 FROM foundation.endpoint_bindings b
+                       WHERE b.identity_id=$1 AND (b.state='ACTIVE' OR b.revoke_reason IS DISTINCT FROM 'PRESUBMIT_EXPIRED'))
+      AND NOT EXISTS (SELECT 1 FROM foundation.request_channel_origins o WHERE o.identity_id=$1)
+      AND NOT EXISTS (SELECT 1 FROM foundation.history_group_memberships m WHERE m.identity_id=$1)
+      AND NOT EXISTS (SELECT 1 FROM foundation.number_reissue_events r
+                       WHERE r.old_identity_id=$1 OR r.new_identity_id=$1)
+    ) AS ok`, [identityId]);
+  return row?.ok === true;
 }
 
 /** §3.2 step 2 and §3.5: whether the identity owns a number rather than being isolated. */
@@ -585,15 +625,16 @@ export interface IsolationInput {
  * second open period for one value is exactly what the unique index forbids.
  */
 export async function createIsolation(client: PoolClient, input: IsolationInput): Promise<{
-  readonly identityId: string; readonly bindingId: string; readonly decisionId: string;
+  readonly identityId: string; readonly bindingId: string; readonly bindingVersion: number; readonly decisionId: string;
 }> {
   const decidedAt = input.decidedAt ?? await decisionClock(client);
   const identityId = randomUUID();
   const bindingId = randomUUID();
+  const bindingVersion = await allocateBindingVersion(client, input.endpointId);
   await client.query('INSERT INTO foundation.phone_identities(id) VALUES ($1)', [identityId]);
   await client.query(`INSERT INTO foundation.endpoint_bindings
       (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
-      VALUES ($1,$2,$3,1,'ACTIVE','LOCAL_ONLY',NULL,NULL)`, [bindingId, input.endpointId, identityId]);
+      VALUES ($1,$2,$3,$4,'ACTIVE','LOCAL_ONLY',NULL,NULL)`, [bindingId, input.endpointId, identityId, bindingVersion]);
   const decisionId = await recordContinuation(client, {
     endpointId: input.endpointId, proofId: input.proofId, number: input.number,
     rule: input.rule, outcome: 'ISOLATED', reason: input.reason,
@@ -604,7 +645,7 @@ export async function createIsolation(client: PoolClient, input: IsolationInput)
   // The isolated identity starts its own activity line: the customer IS active on this
   // account, but the previous identity's clock must not move (§3.3, core §10).
   await touchIdentityActivity(client, identityId);
-  return { identityId, bindingId, decisionId };
+  return { identityId, bindingId, bindingVersion, decisionId };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -615,7 +656,7 @@ export interface ContinuationPorts {
   readonly ring: KeyringConfig;
   readonly keySlots: PayloadKeySlots;
   /** The versioned server setting of Б3; the adapter and the client never pass it. */
-  readonly activityPolicy: () => ActivityPolicy;
+  readonly activityPolicy: ActivityPolicyPort;
   /**
    * §3.5: the trusted ownership basis of this number, if the composition has one.
    *
@@ -626,6 +667,126 @@ export interface ContinuationPorts {
    * and never from its caller. The A1 source of P07-03 plugs into the same port later.
    */
   readonly ownership?: OwnershipBasisPort;
+  readonly revocationJournal?: RevocationJournalPort;
+  readonly revocationGate?: RevocationRuntimeGate;
+  readonly onRevocationPrepared?: (correlationId: string) => void;
+}
+
+export interface PreparedRevocationFence {
+  readonly correlationId: string;
+  readonly scopeKind: RevocationScopeKind;
+  readonly scopeId: string;
+  readonly fenceKind: RevocationFenceKind;
+  readonly fenceValue: string;
+}
+
+export class RevocationScopeChangedError extends RequestFailure {
+  constructor() { super('PRECONDITION_FAILED'); }
+}
+
+/**
+ * Closes any OPEN pre-submit intake drafts bound to a revoked binding (§11.3 / 04c MAJOR #7).
+ */
+export async function revokeOpenIntakeDrafts(client: PoolClient, bindingId: string): Promise<void> {
+  const { rows: [reg] } = await client.query<{ exists: boolean }>(
+    `SELECT pg_catalog.to_regclass('foundation.client_intake_draft') IS NOT NULL AS exists`,
+  );
+  if (!reg?.exists) { return; }
+
+  const { rows: drafts } = await client.query<{ id: string; identity_id: string }>(`
+    SELECT id, identity_id
+      FROM foundation.client_intake_draft
+     WHERE binding_id = $1::uuid
+       AND state = 'OPEN'
+     ORDER BY id ASC
+     FOR UPDATE`,
+  [bindingId]);
+  if (drafts.length === 0) { return; }
+
+  const draftIds = drafts.map((d) => d.id);
+  const { rows: intents } = await client.query<{ id: string }>(`
+    SELECT id
+      FROM foundation.client_file_intents
+     WHERE draft_id = ANY($1::uuid[])
+       AND state IN ('REGISTERED', 'QUARANTINED', 'SANITIZING')
+     ORDER BY id ASC
+     FOR UPDATE`,
+  [draftIds]);
+
+  await client.query(`
+    UPDATE foundation.client_intake_draft
+       SET state = 'REVOKED',
+           close_reason = 'BINDING_REVOKED',
+           closed_at = clock_timestamp()
+     WHERE id = ANY($1::uuid[])
+       AND state = 'OPEN'`,
+  [draftIds]);
+
+  if (intents.length > 0) {
+    const intentIds = intents.map((i) => i.id);
+    await client.query(`
+      UPDATE foundation.client_file_intents
+         SET state = 'CANCELLED',
+             closed_at = clock_timestamp()
+       WHERE id = ANY($1::uuid[])
+         AND state IN ('REGISTERED', 'QUARANTINED', 'SANITIZING')`,
+    [intentIds]);
+  }
+
+  for (const draft of drafts) {
+    await recordAuditInTx(client, 'P07_CLIENT_INTAKE_DRAFT_REVOKED', randomUUID(), {
+      draftId: draft.id,
+      identityId: draft.identity_id,
+      bindingId,
+      reason: 'BINDING_REVOKED',
+    });
+  }
+}
+
+/**
+ * Uses a pre-prepared fence receipt if supplied by a Pool orchestrator, or prepares inline
+ * via `revocationJournal`, and records the applied fence in `foundation.restore_fence_applied`.
+ */
+export async function recordRevocationFence(
+  client: PoolClient,
+  ports: Pick<ContinuationPorts, 'revocationJournal' | 'onRevocationPrepared'>,
+  preparedFences: readonly PreparedRevocationFence[] | undefined,
+  input: {
+    readonly scopeKind: RevocationScopeKind;
+    readonly scopeId: string;
+    readonly fenceKind: RevocationFenceKind;
+    readonly fenceValue: string;
+  },
+): Promise<void> {
+  if (!ports.revocationJournal) { return; }
+  let correlationId: string;
+  let fenceValue = input.fenceValue;
+  if (preparedFences) {
+    const match = preparedFences.find(
+      (f) => f.scopeKind === input.scopeKind && f.scopeId === input.scopeId && f.fenceKind === input.fenceKind,
+    );
+    if (!match) {
+      throw new RevocationScopeChangedError();
+    }
+    correlationId = match.correlationId;
+    fenceValue = match.fenceValue;
+  } else {
+    correlationId = randomUUID();
+    await ports.revocationJournal.prepare({
+      correlationId,
+      scopeKind: input.scopeKind,
+      scopeId: input.scopeId,
+      fenceKind: input.fenceKind,
+      fenceValue: input.fenceValue,
+    });
+    ports.onRevocationPrepared?.(correlationId);
+  }
+
+  await client.query(`
+    INSERT INTO foundation.restore_fence_applied
+      (correlation_id, scope_kind, scope_id, fence_kind, fence_value)
+    VALUES ($1::uuid, $2, $3::uuid, $4, $5)`,
+  [correlationId, input.scopeKind, input.scopeId, input.fenceKind, fenceValue]);
 }
 
 /**
@@ -804,6 +965,8 @@ export interface DecideInput {
   readonly creatingRequest?: boolean;
   /** §3.5: two contradictory fresh proofs of the same endpoint. */
   readonly conflictingEvidence?: boolean;
+  /** 04 §3.4 Step 5: additional identity IDs to lock monotonically with the reader's own identity. */
+  readonly extraIdentityIds?: readonly string[];
 }
 
 /**
@@ -824,6 +987,9 @@ export interface DecideInput {
  */
 export async function decideContinuation(client: PoolClient, ports: ContinuationPorts,
   input: DecideInput): Promise<ContinuationState> {
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertRuntimeReady(client);
+  }
   const { context, proof } = input.claim;
   const connection = await lockContinuationConnection(client, context);
   const number = requireProof(ports.ring, context, proof);
@@ -875,8 +1041,20 @@ export async function decideContinuation(client: PoolClient, ports: Continuation
    * (Б3 compares it with the clock). `T0` is taken after ALL of them, so the boundary a
    * decision is judged against cannot move while the decision is being made.
    */
-  const period = await openPeriodOf(client, number);
-  const binding = await activeBindingOf(client, endpoint.id);
+  let period = await openPeriodOf(client, number);
+  let binding = await activeBindingOf(client, endpoint.id);
+  const identityIdsToLock: string[] = [...(input.extraIdentityIds ?? [])];
+  if (binding) { identityIdsToLock.push(binding.identityId); }
+  if (period) { identityIdsToLock.push(period.identityId); }
+  if (identityIdsToLock.length > 0) {
+    // 04 §3.3 step 5: serialize with group membership, settings & consent mutations, then re-read.
+    await lockIdentityKeys(client, identityIdsToLock);
+    period = await openPeriodOf(client, number);
+    binding = await activeBindingOf(client, endpoint.id);
+  }
+  if (period) {
+    await ports.revocationGate?.assertScopeResolved(client, 'NUMBER', period.id, 'NOT_FOUND');
+  }
   // §3.5: the ownership verdict of the TRUSTED basis, read after the locks so it judges
   // the state the decision will write against.
   const verdict = await ports.ownership?.resolve(client, { number, endpointId: endpoint.id });
@@ -893,6 +1071,7 @@ export async function decideContinuation(client: PoolClient, ports: Continuation
 
   /* Б1 — the endpoint already holds an ACTIVE binding (§3.2 step 2). */
   if (binding) {
+    await ports.revocationGate?.assertScopeResolved(client, 'BINDING', binding.id, 'NOT_FOUND');
     /*
      * Б1 is not "the endpoint has a binding", it is "the endpoint has a binding FOR THE
      * NUMBER IT JUST PRESENTED". §3.2 step 2 says the number of the open period is compared
@@ -967,12 +1146,17 @@ export async function decideContinuation(client: PoolClient, ports: Continuation
       identityId: period.identityId, provider: connection.provider, rule: 'B2', reason: 'OPEN_REQUEST',
       activity: undefined });
   }
+  if (await isCleanPresubmitExpiredIdentity(client, period.identityId)) {
+    return await continuation(client, { endpointId: endpoint.id, proofId: proofRow.id, number,
+      identityId: period.identityId, provider: connection.provider, rule: 'B3', reason: 'WITHIN_THRESHOLD',
+      activity: undefined });
+  }
 
   /* Б3 — the inactivity threshold (§3.3). */
   // The policy comes from the composition, and it is VALIDATED here: a composition that
   // publishes 0, 61 or a fractional value must fail closed instead of silently disabling
   // the threshold (the same rule the test port is held to).
-  const configured = ports.activityPolicy();
+  const configured = await ports.activityPolicy(client);
   const policy = activityPolicyOf(configured.months, configured.revision);
   // The activity row is locked for the rest of the decision, so the value compared with T0
   // cannot be moved by a concurrent qualified action of the same identity.
@@ -1024,7 +1208,7 @@ async function isolated(client: PoolClient,
     number: input.number, rule: input.rule, reason: input.reason, decidedAt: input.decidedAt,
     ...(input.activity === undefined ? {} : { activity: input.activity }) });
   return { result: { outcome: 'ISOLATED', rule: input.rule, reason: input.reason,
-    identityId: isolation.identityId, bindingId: isolation.bindingId, bindingVersion: 1, replayed: false },
+    identityId: isolation.identityId, bindingId: isolation.bindingId, bindingVersion: isolation.bindingVersion, replayed: false },
   identityCreated: true, numberId: null, isolatedDecisionId: isolation.decisionId,
   decisionId: isolation.decisionId, number: input.number, proofId: input.proofId,
   endpointId: input.endpointId, bindingId: isolation.bindingId };
@@ -1047,7 +1231,7 @@ async function continuation(client: PoolClient,
   // activity moves — strictly after the threshold was read (§3.3).
   await touchIdentityActivity(client, input.identityId);
   return { result: { outcome: 'CONTINUED', rule: input.rule, reason: input.reason,
-    identityId: input.identityId, bindingId: binding.id, bindingVersion: 1, replayed: false },
+    identityId: input.identityId, bindingId: binding.id, bindingVersion: binding.version, replayed: false },
   identityCreated: false, numberId: null, isolatedDecisionId: null, decisionId,
   number: input.number, proofId: input.proofId, endpointId: input.endpointId, bindingId: binding.id };
 }
@@ -1069,7 +1253,7 @@ async function newHistory(client: PoolClient, ports: ContinuationPorts,
     identityId: identity.identityId, provider: input.provider });
   await touchIdentityActivity(client, identity.identityId);
   return { result: { outcome: 'CREATED', rule: 'NEW', reason: 'NEW_HISTORY', identityId: identity.identityId,
-    bindingId: binding.id, bindingVersion: 1, replayed: false },
+    bindingId: binding.id, bindingVersion: binding.version, replayed: false },
   identityCreated: identity.created, numberId: null, isolatedDecisionId: null, decisionId: null,
   number: input.number, proofId: input.proofId, endpointId: input.endpointId, bindingId: binding.id };
 }
@@ -1088,6 +1272,9 @@ export async function continueHistory(client: PoolClient, ports: ContinuationPor
   // §3.7: the durability guarantee of a state-changing command is part of its transaction
   // boundary, exactly as in А2 and in the 02b executor.
   await client.query('SET LOCAL synchronous_commit=on');
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertRuntimeReady(client);
+  }
   const connection = await lockContinuationConnection(client, context);
   const number = requireProof(ports.ring, context, input.claim.proof);
   await lockContinuationNumber(client, number);
@@ -1105,7 +1292,10 @@ export async function continueHistory(client: PoolClient, ports: ContinuationPor
     // somebody else's history.
     if (!fingerprintMatches(ports.ring, 'CONTINUE_HISTORY', actorScope, stored.fingerprintKeyId,
       intent, stored.fingerprint)) { return deny('IDEMPOTENCY_KEY_REUSED'); }
-    return await replay(client, stored, number, { connectionId: connection.id, subject: context.subject });
+    if (ports.revocationGate && stored.resultBindingId) {
+      await ports.revocationGate.assertScopeResolved(client, 'BINDING', stored.resultBindingId, 'BINDING_REVOKED');
+    }
+    return await replay(client, ports, stored, number, { connectionId: connection.id, subject: context.subject });
   }
 
   const state = await decideContinuation(client, ports, { claim: input.claim,
@@ -1138,7 +1328,7 @@ export async function continueHistory(client: PoolClient, ports: ContinuationPor
  *     `NOT_READY` is the honest answer: defaulting to "B1" or "NEW" would invent a decision
  *     the server never made.
  */
-async function replay(client: PoolClient, stored: StoredCommandResult,
+async function replay(client: PoolClient, ports: ContinuationPorts, stored: StoredCommandResult,
   number: ResolvedNumber, presented: { readonly connectionId: string; readonly subject: string }):
   Promise<ContinuationState> {
   if (stored.resultBindingId === null) { return deny('BINDING_REVOKED'); }
@@ -1151,11 +1341,27 @@ async function replay(client: PoolClient, stored: StoredCommandResult,
     'SELECT id,state FROM foundation.channel_endpoints WHERE connection_id=$1 AND subject=$2 FOR UPDATE',
     [presented.connectionId, presented.subject]);
   if (!presentedEndpoint || presentedEndpoint.state !== 'ACTIVE') { return deny('BINDING_REVOKED'); }
+  let period = await openPeriodOf(client, number);
+  let binding = await activeBindingOf(client, presentedEndpoint.id);
+  const identityIdsToLock: string[] = [];
+  if (binding) { identityIdsToLock.push(binding.identityId); }
+  if (period) { identityIdsToLock.push(period.identityId); }
+  if (identityIdsToLock.length > 0) {
+    await lockIdentityKeys(client, identityIdsToLock);
+    period = await openPeriodOf(client, number);
+    binding = await activeBindingOf(client, presentedEndpoint.id);
+  }
+  if (ports.revocationGate) {
+    if (binding) {
+      await ports.revocationGate.assertScopeResolved(client, 'BINDING', binding.id, 'BINDING_REVOKED');
+    }
+    if (period) {
+      await ports.revocationGate.assertScopeResolved(client, 'NUMBER', period.id, 'NOT_FOUND');
+    }
+  }
   const { rows: [bindingRow] } = await client.query<{ endpoint_id: string }>(
     'SELECT endpoint_id FROM foundation.endpoint_bindings WHERE id=$1', [stored.resultBindingId]);
   if (!bindingRow || bindingRow.endpoint_id !== presentedEndpoint.id) { return deny('BINDING_REVOKED'); }
-  await openPeriodOf(client, number);
-  const binding = await activeBindingOf(client, presentedEndpoint.id);
   // A revoked or replaced binding ends the replay with the same neutral refusal an
   // unbound endpoint gets, so the answer is not an oracle (§3.5, D9).
   if (!binding || binding.id !== stored.resultBindingId) { return deny('BINDING_REVOKED'); }
@@ -1256,6 +1462,7 @@ export interface RecordReissueInput {
   readonly evidenceRef: string;
   readonly key: string;
   readonly staffId: string;
+  readonly preparedFences?: readonly PreparedRevocationFence[];
 }
 
 export interface RecordReissueResult {
@@ -1320,6 +1527,9 @@ export async function recordReissue(client: PoolClient, ports: ContinuationPorts
   const { context, proof } = input.newOwnerClaim;
   // §3.7: same durability guarantee as every other state-changing command of the slice.
   await client.query('SET LOCAL synchronous_commit=on');
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertRuntimeReady(client);
+  }
   const number = requireProof(ports.ring, context, proof);
   const before = await reissueParticipants(client, context, number);
   const connectionIds = [...new Set([context.connectionId, ...before.map((endpoint) => endpoint.connection_id)])].sort();
@@ -1339,14 +1549,44 @@ export async function recordReissue(client: PoolClient, ports: ContinuationPorts
   }
   const current = await reissueParticipants(client, context, number);
   if (!sameReissueParticipants(before, current)) { throw new ReissueParticipantsChanged(); }
-  await client.query(`SELECT id FROM foundation.channel_endpoints WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
-    [current.map((endpoint) => endpoint.id)]);
-  const period = await openPeriodOf(client, number);
+  const targetEndpointIds = current
+    .filter((ep) => ep.connection_id === connection.id && ep.subject === context.subject)
+    .map((ep) => ep.id);
+  const otherEndpointIds = current
+    .filter((ep) => !(ep.connection_id === connection.id && ep.subject === context.subject))
+    .map((ep) => ep.id);
+  if (otherEndpointIds.length > 0) {
+    await client.query(`SELECT id FROM foundation.channel_endpoints WHERE id=ANY($1::uuid[]) ORDER BY id FOR SHARE`,
+      [otherEndpointIds]);
+  }
+  if (targetEndpointIds.length > 0) {
+    await client.query(`SELECT id FROM foundation.channel_endpoints WHERE id=ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE`,
+      [targetEndpointIds]);
+  }
+  let period = await openPeriodOf(client, number);
   const bindingIds = current.flatMap((endpoint) => endpoint.binding_id ? [endpoint.binding_id] : []);
   await client.query(`SELECT id FROM foundation.endpoint_bindings WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
     [bindingIds]);
   if (!sameReissueParticipants(current, await reissueParticipants(client, context, number))) {
     throw new ReissueParticipantsChanged();
+  }
+  if (targetEndpointIds.length === 0) {
+    // First contact for target (connection, subject): insert/lock at Step 3 BEFORE Steps 5, 7!
+    await client.query(`INSERT INTO foundation.channel_endpoints(id,connection_id,subject,state)
+      VALUES ($1,$2,$3,'ACTIVE')
+      ON CONFLICT (connection_id,subject) DO NOTHING`,
+    [randomUUID(), connection.id, context.subject]);
+    await client.query(`SELECT id FROM foundation.channel_endpoints WHERE connection_id=$1 AND subject=$2 FOR NO KEY UPDATE`,
+      [connection.id, context.subject]);
+  }
+  // 04 §3.3 step 5: serialize with group membership/settings/consent after endpoint & binding locks.
+  const reissueIdentities = [
+    ...(period ? [period.identityId] : []),
+    ...current.flatMap((endpoint) => (endpoint.identity_id ? [endpoint.identity_id] : [])),
+  ];
+  if (reissueIdentities.length > 0) {
+    await lockIdentityKeys(client, reissueIdentities);
+    period = await openPeriodOf(client, number);
   }
 
   // The request supplies the operation's city and is locked before the command key.
@@ -1376,10 +1616,12 @@ export async function recordReissue(client: PoolClient, ports: ContinuationPorts
       cityId: request.city_id, subject: context.subject, connectionId: connection.id, period });
   }
 
-  // The endpoint row is already locked when it exists. First contact creates a new row
-  // under the same advisory key.
-  const endpoint = await lockChannelEndpoint(client, { id: randomUUID(), connectionId: connection.id,
-    subject: context.subject });
+  // The target endpoint row was already locked FOR NO KEY UPDATE (or created) at Step 3.
+  const { rows: [endpoint] } = await client.query<{ id: string; state: string }>(`SELECT id, state
+    FROM foundation.channel_endpoints WHERE connection_id=$1 AND subject=$2`,
+  [connection.id, context.subject]);
+  if (!endpoint) { return deny('CHANNEL_NOT_READY'); }
+  if (endpoint.state !== 'ACTIVE') { return deny('CHANNEL_PROOF_REQUIRED'); }
   // Channel requests already carry immutable provenance. Staff-created requests instead
   // acquire their association through the trusted verdict for this request and endpoint.
   if (request.origin_endpoint_id !== null && request.origin_endpoint_id !== endpoint.id) {
@@ -1394,6 +1636,9 @@ export async function recordReissue(client: PoolClient, ports: ContinuationPorts
 
   // The period the verdict is about: the OPEN one, locked before the binding and request rows.
   if (!period) { return deny('IDENTITY_CONFLICT'); }
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertScopeResolved(client, 'NUMBER', period.id, 'IDENTITY_CONFLICT');
+  }
   /*
    * The period must be the one this DIGEST names under the SAME digest key. A key rotation
    * leaves older periods findable by their own key, so a period found by `number_digest`
@@ -1435,11 +1680,22 @@ export async function recordReissue(client: PoolClient, ports: ContinuationPorts
   if (!isolated && await everBound(client, endpoint.id)) { return deny('BINDING_REVOKED'); }
   const revokedBindingIds = current.flatMap((participant) => participant.binding_id
     && participant.binding_id !== isolated?.bindingId ? [participant.binding_id] : []).sort();
+  if (ports.revocationGate) {
+    for (const bId of revokedBindingIds) {
+      await ports.revocationGate.assertScopeResolved(client, 'BINDING', bId, 'BINDING_REVOKED');
+    }
+  }
   const mode = await bindingModeOf(client, connection.provider, endpoint.id);
   // `T0` after EVERY lock of the operation, including the revocation set.
   const t0 = await decisionClock(client);
   // 2. Close the previous period exactly once. The guard of 025 refuses a second close,
   //    so a concurrent reissue of the same period cannot pass this line twice.
+  await recordRevocationFence(client, ports, input.preparedFences, {
+    scopeKind: 'NUMBER',
+    scopeId: period.id,
+    fenceKind: 'NUMBER_REISSUED',
+    fenceValue: 'REISSUED',
+  });
   const closed = await client.query(`UPDATE foundation.phone_identity_numbers
       SET valid_to=$2, ended_reason='REISSUED' WHERE id=$1 AND valid_to IS NULL`,
   [period.id, t0]);
@@ -1449,10 +1705,17 @@ export async function recordReissue(client: PoolClient, ports: ContinuationPorts
   //    of the new owner is excluded by id — it is replaced, not revoked, so its identity
   //    keeps its history and its earlier requests keep their owner.
   for (const bindingId of revokedBindingIds) {
+    await recordRevocationFence(client, ports, input.preparedFences, {
+      scopeKind: 'BINDING',
+      scopeId: bindingId,
+      fenceKind: 'REVOKED',
+      fenceValue: 'NUMBER_REISSUED',
+    });
     const revoked = await client.query(`UPDATE foundation.endpoint_bindings
         SET state='REVOKED', revoke_reason='NUMBER_REISSUED' WHERE id=$1 AND state='ACTIVE'`,
     [bindingId]);
     if (revoked.rowCount !== 1) { return deny('IDENTITY_CONFLICT'); }
+    await revokeOpenIntakeDrafts(client, bindingId);
   }
 
   // 4. The new owner's identity: the reused isolated one, or a fresh identity.
@@ -1490,13 +1753,22 @@ export async function recordReissue(client: PoolClient, ports: ContinuationPorts
   // what a reader compares. Revoking happens last, right before the insert, so the
   // one-ACTIVE-binding index is never violated.
   if (isolated) {
+    await ports.revocationGate?.assertScopeResolved(client, 'BINDING', isolated.bindingId, 'BINDING_REVOKED');
+    await recordRevocationFence(client, ports, input.preparedFences, {
+      scopeKind: 'BINDING',
+      scopeId: isolated.bindingId,
+      fenceKind: 'REVOKED',
+      fenceValue: 'NUMBER_REISSUED',
+    });
     await client.query(`UPDATE foundation.endpoint_bindings SET state='REVOKED',
         revoke_reason='NUMBER_REISSUED' WHERE id=$1 AND state='ACTIVE'`, [isolated.bindingId]);
+    await revokeOpenIntakeDrafts(client, isolated.bindingId);
   }
+  const nextVersion = await allocateBindingVersion(client, endpoint.id);
   await client.query(`INSERT INTO foundation.endpoint_bindings
       (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
       VALUES ($1,$2,$3,$4,'ACTIVE',$5,$6,$7)`,
-  [bindingId, endpoint.id, newIdentityId, isolated === undefined ? 1 : isolated.version + 1,
+  [bindingId, endpoint.id, newIdentityId, nextVersion,
     mode.mode, mode.basis, mode.consentId]);
 
   // 5. The audit row, with the reviewed basis and the reviewer, in the same transaction.
@@ -1535,11 +1807,12 @@ interface ReissueParticipant {
   readonly connection_id: string;
   readonly subject: string;
   readonly binding_id: string | null;
+  readonly identity_id: string | null;
 }
 
 async function reissueParticipants(client: PoolClient, context: P07ChannelContext,
   number: ResolvedNumber): Promise<readonly ReissueParticipant[]> {
-  const { rows } = await client.query<ReissueParticipant>(`SELECT e.id,e.connection_id,e.subject,b.id AS binding_id
+  const { rows } = await client.query<ReissueParticipant>(`SELECT e.id,e.connection_id,e.subject,b.id AS binding_id,b.identity_id
     FROM foundation.channel_endpoints e
     LEFT JOIN foundation.endpoint_bindings b ON b.endpoint_id=e.id AND b.state='ACTIVE'
     WHERE (e.connection_id=$1 AND e.subject=$2)
@@ -1597,6 +1870,10 @@ async function replayReissue(client: PoolClient, ports: ContinuationPorts & {
   }
   if (input.period?.id !== event.new_number_id || input.period.identityId !== event.new_identity_id) {
     return deny('BINDING_REVOKED');
+  }
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertScopeResolved(client, 'BINDING', binding.id, 'BINDING_REVOKED');
+    await ports.revocationGate.assertScopeResolved(client, 'NUMBER', input.period.id, 'BINDING_REVOKED');
   }
   return { replayed: true, newIdentityId: event.new_identity_id, newNumberId: event.new_number_id,
     oldNumberId: event.old_number_id };

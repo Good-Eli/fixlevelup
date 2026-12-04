@@ -135,9 +135,27 @@ p07DatabaseIntegration('P07 upgrade from the exact populated S3 snapshot', () =>
       const connectionId = randomUUID();
       const endpointId = randomUUID();
       const identityId = randomUUID();
+      const oldNumberId = randomUUID();
+      const newNumberId = randomUUID();
       const bindingId = randomUUID();
+      const newBindingId = randomUUID();
       const proofId = randomUUID();
+      const intakeProofId = randomUUID();
+      const numProofId = randomUUID();
+      const numberChangeId = randomUUID();
+      const linkOldIdentityId = randomUUID();
+      const linkNewIdentityId = randomUUID();
+      const linkOldEndpointId = randomUUID();
+      const linkNewEndpointId = randomUUID();
+      const linkOldBindingId = randomUUID();
+      const linkNewBindingId = randomUUID();
+      const linkResultBindingId = randomUUID();
+      const linkPeriodId = randomUUID();
+      const confirmationId = randomUUID();
+      const linkOldProofId = randomUUID();
+      const linkNewProofId = randomUUID();
       const digest = randomBytes(32);
+      const digest2 = randomBytes(32);
       await fixture.basis(async (client) => {
         await client.query(`INSERT INTO foundation.channel_connections (id,provider,external_connection_id,environment,state)
           VALUES ($1,'TG',$2,'SYNTHETIC','ACTIVE')`, [connectionId, `ext-${connectionId.slice(0, 8)}`]);
@@ -147,7 +165,7 @@ p07DatabaseIntegration('P07 upgrade from the exact populated S3 snapshot', () =>
         await client.query(`INSERT INTO foundation.phone_identity_numbers
           (id,identity_id,number_digest,digest_key_id,number_key_id,number_nonce,number_cipher,number_tag,aad_context)
           VALUES ($1,$2,$3,'num-2026-01','synthetic-kek',$4,$5,$6,'synthetic')`,
-        [randomUUID(), identityId, digest, randomBytes(12), randomBytes(24), randomBytes(16)]);
+        [oldNumberId, identityId, digest, randomBytes(12), randomBytes(24), randomBytes(16)]);
         await client.query(`INSERT INTO foundation.endpoint_bindings
           (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
           VALUES ($1,$2,$3,1,'ACTIVE','ALLOWED','PLATFORM_UNRESTRICTED',NULL)`,
@@ -158,19 +176,208 @@ p07DatabaseIntegration('P07 upgrade from the exact populated S3 snapshot', () =>
           VALUES ($1,$2,$3,'SYNTHETIC_TEST','SYNTHETIC',$4,$5,
             clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '1 hour','FRESH')`,
         [proofId, connectionId, endpointId, digest, 'a'.repeat(64)]);
+
+        // Seed CONSUMED channel_proof (REQUEST_INTAKE) before 033 (must be inserted FRESH then transitioned to CONSUMED).
+        await client.query(`INSERT INTO foundation.channel_proofs
+          (id,connection_id,endpoint_id,method,sender_link_kind,number_digest,payload_sha256,
+            issued_at,received_at,valid_until,state)
+          VALUES ($1,$2,$3,'SYNTHETIC_TEST','SYNTHETIC',$4,$5,
+            clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '1 hour','FRESH')`,
+        [intakeProofId, connectionId, endpointId, digest, 'b'.repeat(64)]);
+        await client.query(`UPDATE foundation.channel_proofs
+          SET state='CONSUMED', consumed_by_request_id=$2 WHERE id=$1`,
+        [intakeProofId, requestId]);
+
+        // Seed NUMBER_CHANGE + number_action_proof_uses before 033.
+        await client.query(`INSERT INTO foundation.channel_proofs
+          (id,connection_id,endpoint_id,method,sender_link_kind,number_digest,payload_sha256,
+            issued_at,received_at,valid_until,state)
+          VALUES ($1,$2,$3,'SYNTHETIC_TEST','SYNTHETIC',$4,$5,
+            clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '1 hour','FRESH')`,
+        [numProofId, connectionId, endpointId, digest2, 'c'.repeat(64)]);
+        await client.query(`UPDATE foundation.phone_identity_numbers
+          SET valid_to = clock_timestamp(), ended_reason = 'SUPERSEDED' WHERE id = $1`, [oldNumberId]);
+        await client.query(`INSERT INTO foundation.phone_identity_numbers
+          (id,identity_id,number_digest,digest_key_id,number_key_id,number_nonce,number_cipher,number_tag,aad_context)
+          VALUES ($1,$2,$3,'num-2026-01','synthetic-kek',$4,$5,$6,'synthetic')`,
+        [newNumberId, identityId, digest2, randomBytes(12), randomBytes(24), randomBytes(16)]);
+        await client.query(`UPDATE foundation.endpoint_bindings
+          SET state='REVOKED', revoked_at=clock_timestamp(), revoke_reason='NUMBER_CHANGED' WHERE id=$1`, [bindingId]);
+        await client.query(`INSERT INTO foundation.endpoint_bindings
+          (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
+          VALUES ($1,$2,$3,2,'ACTIVE','ALLOWED','PLATFORM_UNRESTRICTED',NULL)`,
+        [newBindingId, endpointId, identityId]);
+        await client.query(`INSERT INTO foundation.identity_number_changes
+          (id,identity_id,endpoint_id,old_number_id,new_number_id,old_binding_id,new_binding_id,proof_id,changed_at)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp())`,
+        [numberChangeId, identityId, endpointId, oldNumberId, newNumberId, bindingId, newBindingId, numProofId]);
+        await client.query(`INSERT INTO foundation.number_action_proof_uses (proof_id, number_change_id)
+          VALUES ($1, $2)`, [numProofId, numberChangeId]);
+
+        // Seed dual-proof LINK_CONFIRMATION + number_action_proof_uses before 033.
+        await client.query('INSERT INTO foundation.phone_identities (id) VALUES ($1), ($2)', [linkOldIdentityId, linkNewIdentityId]);
+        await client.query(`INSERT INTO foundation.phone_identity_numbers
+          (id,identity_id,number_digest,digest_key_id,number_key_id,number_nonce,number_cipher,number_tag,aad_context)
+          VALUES ($1,$2,$3,'num-2026-01','synthetic-kek',$4,$5,$6,'synthetic')`,
+        [linkPeriodId, linkOldIdentityId, digest, randomBytes(12), randomBytes(24), randomBytes(16)]);
+        await client.query(`INSERT INTO foundation.channel_endpoints (id,connection_id,subject,state)
+          VALUES ($1,$3,'upgrade-033-link-old','ACTIVE'), ($2,$3,'upgrade-033-link-new','ACTIVE')`,
+        [linkOldEndpointId, linkNewEndpointId, connectionId]);
+        await client.query(`INSERT INTO foundation.endpoint_bindings
+          (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
+          VALUES ($1,$2,$3,1,'ACTIVE','ALLOWED','PLATFORM_UNRESTRICTED',NULL),
+                 ($4,$5,$6,1,'ACTIVE','ALLOWED','PLATFORM_UNRESTRICTED',NULL)`,
+        [linkOldBindingId, linkOldEndpointId, linkOldIdentityId, linkNewBindingId, linkNewEndpointId, linkNewIdentityId]);
+        await client.query(`INSERT INTO foundation.channel_link_confirmations
+          (id,handoff_digest,new_endpoint_id,old_endpoint_id,new_binding_id,new_binding_version,
+            old_binding_id,old_binding_version,number_period_id,number_digest,issued_at,expires_at,state)
+          VALUES ($1,$2,$3,$4,$5,1,$6,1,$7,$8,clock_timestamp()-interval '5 minutes',clock_timestamp()+interval '1 hour','ISSUED')`,
+        [confirmationId, randomBytes(32), linkNewEndpointId, linkOldEndpointId, linkNewBindingId, linkOldBindingId, linkPeriodId, digest]);
+        await client.query(`INSERT INTO foundation.channel_proofs
+          (id,connection_id,endpoint_id,method,sender_link_kind,number_digest,payload_sha256,
+            issued_at,received_at,valid_until,state)
+          VALUES ($1,$2,$3,'SYNTHETIC_TEST','SYNTHETIC',$4,$5,
+                   clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '1 hour','FRESH'),
+                 ($6,$2,$7,'SYNTHETIC_TEST','SYNTHETIC',$4,$8,
+                   clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '1 hour','FRESH')`,
+        [linkOldProofId, connectionId, linkOldEndpointId, digest, 'd'.repeat(64),
+          linkNewProofId, linkNewEndpointId, 'e'.repeat(64)]);
+        await client.query(`INSERT INTO foundation.channel_link_proof_presentations (confirmation_id,endpoint_id,proof_id)
+          VALUES ($1,$2,$3), ($1,$4,$5)`,
+        [confirmationId, linkOldEndpointId, linkOldProofId, linkNewEndpointId, linkNewProofId]);
+        await client.query(`UPDATE foundation.endpoint_bindings
+          SET state='REVOKED', revoked_at=clock_timestamp(), revoke_reason='LINK_CONFIRMED' WHERE id=$1`, [linkNewBindingId]);
+        await client.query(`INSERT INTO foundation.endpoint_bindings
+          (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
+          VALUES ($1,$2,$3,2,'ACTIVE','ALLOWED','PLATFORM_UNRESTRICTED',NULL)`,
+        [linkResultBindingId, linkNewEndpointId, linkOldIdentityId]);
+        await client.query(`UPDATE foundation.channel_link_confirmations
+          SET state='CONSUMED', consumed_at=clock_timestamp(), new_proof_id=$2, old_proof_id=$3, result_binding_id=$4
+          WHERE id=$1`,
+        [confirmationId, linkNewProofId, linkOldProofId, linkResultBindingId]);
+        await client.query(`INSERT INTO foundation.number_action_proof_uses (proof_id, confirmation_id)
+          VALUES ($1, $3), ($2, $3)`, [linkOldProofId, linkNewProofId, confirmationId]);
       });
       const applied = await fixture.continueChain();
-      expect(applied).toEqual(['20261203000100_p07_channel_link', '20261203000200_p07_preliminary_phone_intake']);
+      expect(applied).toEqual([
+        '20261203000100_p07_channel_link',
+        '20261203000200_p07_preliminary_phone_intake',
+        '20261204000100_p07_history_groups',
+        '20261204000200_p07_client_files',
+        '20261205000100_p07_notifications',
+        '20261205000200_p07_messages_callback',
+        '20261206000100_p07_channel_admin_catalog',
+        '20261206000200_p07_channel_evidence',
+        '20261206000300_p07_channel_admin_acl',
+      ]);
       expect((await verifyOperatorMigrationHistory(fixture.migrator, p07FixtureMigrations)).ok).toBe(true);
       const { rows: [kept] } = await fixture.migrator.query<{
-        req: number; consent: number; binding: number; perm: number;
+        req: number; consent: number; binding: number; perm: number; controls: number;
       }>(`SELECT
         (SELECT count(*)::int FROM foundation.requests WHERE id=$1) AS req,
         (SELECT count(*)::int FROM foundation.consent_records WHERE id=$2) AS consent,
         (SELECT count(*)::int FROM foundation.endpoint_bindings WHERE id=$3 AND state='ACTIVE') AS binding,
-        (SELECT count(*)::int FROM foundation.permissions WHERE code='requests.preliminary.read' AND active) AS perm`,
-      [requestId, given.evidenceId, bindingId]);
-      expect(kept).toEqual({ req: 1, consent: 1, binding: 1, perm: 1 });
+        (SELECT count(*)::int FROM foundation.permissions WHERE code='requests.preliminary.read' AND active) AS perm,
+        -- 040 backfill: a connection written before the upgrade gets its control row.
+        (SELECT count(*)::int FROM foundation.channel_connection_controls
+          WHERE connection_id=$4 AND current_revision IS NULL AND NOT maintenance AND row_version=1) AS controls`,
+      [requestId, given.evidenceId, newBindingId, connectionId]);
+      expect(kept).toEqual({ req: 1, consent: 1, binding: 1, perm: 1, controls: 1 });
+
+      // 036 backfill: pre-033 CONSUMED channel_proofs and number_action_proof_uses are backfilled into channel_proof_consumptions.
+      const { rows: backfilled } = await fixture.migrator.query<{ proof_id: string; consumer_kind: string; consumer_id: string }>(
+        `SELECT proof_id, consumer_kind, consumer_id
+           FROM foundation.channel_proof_consumptions
+          WHERE proof_id = ANY($1::uuid[])`,
+        [[intakeProofId, numProofId, linkOldProofId, linkNewProofId]],
+      );
+      expect(new Map(backfilled.map((r) => [r.proof_id, { kind: r.consumer_kind, id: r.consumer_id }]))).toEqual(new Map([
+        [intakeProofId, { kind: 'REQUEST_INTAKE', id: requestId }],
+        [numProofId, { kind: 'NUMBER_CHANGE', id: numberChangeId }],
+        [linkOldProofId, { kind: 'LINK_CONFIRMATION', id: confirmationId }],
+        [linkNewProofId, { kind: 'LINK_CONFIRMATION', id: confirmationId }],
+      ]));
+
+      // Post-upgrade re-spend of backfilled proofs fails (23505 / 23514).
+      expect(await sqlStateOf(() => fixture.basis((client) =>
+        client.query(`INSERT INTO foundation.channel_proof_consumptions (proof_id, consumer_kind, consumer_id)
+          VALUES ($1, 'REQUEST_INTAKE', $2)`, [intakeProofId, requestId]),
+      ))).toBe('23505');
+      expect(await sqlStateOf(() => fixture.basis((client) =>
+        client.query(`INSERT INTO foundation.channel_proof_consumptions (proof_id, consumer_kind, consumer_id)
+          VALUES ($1, 'NUMBER_CHANGE', $2)`, [numProofId, numberChangeId]),
+      ))).toBe('23505');
+      expect(await sqlStateOf(() => fixture.basis((client) =>
+        client.query(`UPDATE foundation.channel_proofs
+          SET state = 'FRESH', consumed_by_request_id = NULL WHERE id = $1`, [intakeProofId]),
+      ))).toBe('23514');
+    } finally { await fixture.close(); }
+  }, 120_000);
+
+  it('aborts migration 036 DO $$ guard on artificially double-consumed pre-036 channel proof', async () => {
+    const fixture = await startP07Database({ stopBefore: '20261204000100_p07_history_groups' });
+    try {
+      const requestId = await createRequestWithEvent(fixture);
+      const connectionId = randomUUID();
+      const endpointId = randomUUID();
+      const identityId = randomUUID();
+      const oldNumberId = randomUUID();
+      const newNumberId = randomUUID();
+      const bindingId = randomUUID();
+      const newBindingId = randomUUID();
+      const numberChangeId = randomUUID();
+      const conflictProofId = randomUUID();
+      const oldDigest = randomBytes(32);
+      const newDigest = randomBytes(32);
+
+      await fixture.basis(async (client) => {
+        await client.query(`INSERT INTO foundation.channel_connections (id,provider,external_connection_id,environment,state)
+          VALUES ($1,'TG',$2,'SYNTHETIC','ACTIVE')`, [connectionId, `ext-${connectionId.slice(0, 8)}`]);
+        await client.query(`INSERT INTO foundation.channel_endpoints (id,connection_id,subject,state)
+          VALUES ($1,$2,'upgrade-036-conflict-sub','ACTIVE')`, [endpointId, connectionId]);
+        await client.query('INSERT INTO foundation.phone_identities (id) VALUES ($1)', [identityId]);
+        await client.query(`INSERT INTO foundation.phone_identity_numbers
+          (id,identity_id,number_digest,digest_key_id,number_key_id,number_nonce,number_cipher,number_tag,aad_context)
+          VALUES ($1,$2,$3,'num-2026-01','synthetic-kek',$4,$5,$6,'synthetic')`,
+        [oldNumberId, identityId, oldDigest, randomBytes(12), randomBytes(24), randomBytes(16)]);
+        await client.query(`INSERT INTO foundation.endpoint_bindings
+          (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
+          VALUES ($1,$2,$3,1,'ACTIVE','ALLOWED','PLATFORM_UNRESTRICTED',NULL)`,
+        [bindingId, endpointId, identityId]);
+        await client.query(`INSERT INTO foundation.channel_proofs
+          (id,connection_id,endpoint_id,method,sender_link_kind,number_digest,payload_sha256,
+            issued_at,received_at,valid_until,state)
+          VALUES ($1,$2,$3,'SYNTHETIC_TEST','SYNTHETIC',$4,$5,
+            clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '1 hour','FRESH')`,
+        [conflictProofId, connectionId, endpointId, newDigest, 'f'.repeat(64)]);
+        await client.query(`UPDATE foundation.phone_identity_numbers
+          SET valid_to = clock_timestamp(), ended_reason = 'SUPERSEDED' WHERE id = $1`, [oldNumberId]);
+        await client.query(`INSERT INTO foundation.phone_identity_numbers
+          (id,identity_id,number_digest,digest_key_id,number_key_id,number_nonce,number_cipher,number_tag,aad_context)
+          VALUES ($1,$2,$3,'num-2026-01','synthetic-kek',$4,$5,$6,'synthetic')`,
+        [newNumberId, identityId, newDigest, randomBytes(12), randomBytes(24), randomBytes(16)]);
+        await client.query(`UPDATE foundation.endpoint_bindings
+          SET state='REVOKED', revoked_at=clock_timestamp(), revoke_reason='NUMBER_CHANGED' WHERE id=$1`, [bindingId]);
+        await client.query(`INSERT INTO foundation.endpoint_bindings
+          (id,endpoint_id,identity_id,binding_version,state,cross_channel_mode,cross_channel_basis,cross_channel_consent_id)
+          VALUES ($1,$2,$3,2,'ACTIVE','ALLOWED','PLATFORM_UNRESTRICTED',NULL)`,
+        [newBindingId, endpointId, identityId]);
+        await client.query(`INSERT INTO foundation.identity_number_changes
+          (id,identity_id,endpoint_id,old_number_id,new_number_id,old_binding_id,new_binding_id,proof_id,changed_at)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp())`,
+        [numberChangeId, identityId, endpointId, oldNumberId, newNumberId, bindingId, newBindingId, conflictProofId]);
+        // Corrupt pre-036 state: same proof spent both in 033 number_action_proof_uses AND as CONSUMED on channel_proofs.
+        await client.query(`INSERT INTO foundation.number_action_proof_uses (proof_id, number_change_id)
+          VALUES ($1, $2)`, [conflictProofId, numberChangeId]);
+        await client.query(`UPDATE foundation.channel_proofs
+          SET state='CONSUMED', consumed_by_request_id=$2 WHERE id=$1`,
+        [conflictProofId, requestId]);
+      });
+
+      await expect(fixture.continueChain()).rejects.toMatchObject({
+        code: '23505',
+        message: expect.stringMatching(/Historical double consumption of 1 proof\(s\)/) as unknown,
+      });
     } finally { await fixture.close(); }
   }, 120_000);
 });

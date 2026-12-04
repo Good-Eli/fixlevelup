@@ -13,10 +13,13 @@ import { deny, RequestFailure } from '../intake/errors.js';
 import {
   activityOf, bindingModeOf, channelActorScope, decisionClock, findCommandResult, fingerprintMatches,
   isolatedHistoryOf, journalFingerprint, journalKey, lockActiveBindings, lockCommandKey, lockContinuationConnection,
-  lockContinuationEndpoint, lockContinuationNumber, openPeriodOf, recordCommandResult, recordContinuation,
+  lockContinuationEndpoint, lockContinuationNumber, lockIdentityKeys, openPeriodOf, recordCommandResult,
+  recordContinuation, recordRevocationFence, revokeOpenIntakeDrafts,
 } from './continuation.js';
-import type { ActiveBinding, ChannelClaim, CommandOperation, CommandOutcome, ContinuationPorts, OpenPeriod }
-  from './continuation.js';
+import type {
+  ActiveBinding, ChannelClaim, CommandOperation, CommandOutcome, ContinuationPorts, OpenPeriod,
+  PreparedRevocationFence,
+} from './continuation.js';
 
 const HANDOFF_PURPOSE = 'p07-b31-handoff-v1';
 const HANDOFF_TTL_MS = 10 * 60_000;
@@ -77,6 +80,7 @@ export interface LinkConfirmationCommandInput {
   readonly context: P07ChannelContext;
   readonly confirmationId: string;
   readonly key: string;
+  readonly preparedFences?: readonly PreparedRevocationFence[];
 }
 export interface LinkProofPresentationInput {
   readonly confirmationId: string;
@@ -217,7 +221,7 @@ async function lockPair(client: PoolClient, pair: Awaited<ReturnType<typeof part
     await lockContinuationEndpoint(client, { connectionId: party.connection_id, subject: party.subject });
   }
   const { rows } = await client.query<Endpoint>(`SELECT id,connection_id,subject,state
-    FROM foundation.channel_endpoints WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
+    FROM foundation.channel_endpoints WHERE id=ANY($1::uuid[]) ORDER BY id FOR SHARE`,
   [[newParty.id, oldParty.id]]);
   if (rows.length !== 2 || ![newParty, oldParty].every((party) => rows.some((row) => row.id === party.id
     && row.connection_id === party.connection_id && row.subject === party.subject))) { return deny('NOT_READY'); }
@@ -286,6 +290,9 @@ async function rejectTerminal(client: PoolClient, row: Confirmation, state: 'REV
 /** No historical owner lookup, proof registration, or journal write is done here. */
 export async function prepareLinkHandoff(client: PoolClient, ports: ContinuationPorts,
   claim: ChannelClaim): Promise<{ readonly pairHandle: string }> {
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertRuntimeReady(client);
+  }
   const { context, proof } = claim;
   const connection = await lockContinuationConnection(client, context);
   const number = requireProof(ports.ring, context, proof);
@@ -297,6 +304,9 @@ export async function prepareLinkHandoff(client: PoolClient, ports: Continuation
   if (endpoint?.state !== 'ACTIVE') { return deny('HISTORY_NOT_AVAILABLE'); }
   const binding = await isolatedHistoryOf(client, endpoint.id, number.digest);
   if (!binding) { return deny('HISTORY_NOT_AVAILABLE'); }
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertScopeResolved(client, 'BINDING', binding.bindingId, 'HISTORY_NOT_AVAILABLE');
+  }
   const now = await decisionClock(client);
   return { pairHandle: makeHandle(ports, { purpose: HANDOFF_PURPOSE, id: randomUUID(),
     expiresAt: Date.parse(now) + HANDOFF_TTL_MS, endpointId: endpoint.id, bindingId: binding.bindingId,
@@ -306,12 +316,26 @@ export async function prepareLinkHandoff(client: PoolClient, ports: Continuation
 export async function issueLinkConfirmation(client: PoolClient, ports: ContinuationPorts,
   input: LinkConfirmationIssueInput): Promise<LinkConfirmationIssueResult> {
   await client.query('SET LOCAL synchronous_commit=on');
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertRuntimeReady(client);
+  }
   const handle = parseHandle(ports, input.pairHandle);
   const pair = await participants(client, handle.endpointId, input.context);
   if (pair.newParty.environment !== pair.oldParty.environment) { return deny('HISTORY_NOT_AVAILABLE'); }
   const number = digestOnly(Buffer.from(handle.numberDigest, 'hex'), handle.numberKeyId);
   const state = await lockPair(client, pair, input.context, number);
   const isolated = await isolatedHistoryOf(client, pair.newParty.id, number.digest);
+  if (ports.revocationGate) {
+    if (isolated) {
+      await ports.revocationGate.assertScopeResolved(client, 'BINDING', isolated.bindingId, 'HISTORY_NOT_AVAILABLE');
+    }
+    if (state.oldBinding) {
+      await ports.revocationGate.assertScopeResolved(client, 'BINDING', state.oldBinding.id, 'HISTORY_NOT_AVAILABLE');
+    }
+    if (state.period) {
+      await ports.revocationGate.assertScopeResolved(client, 'NUMBER', state.period.id, 'HISTORY_NOT_AVAILABLE');
+    }
+  }
   const { rows: [existing] } = await client.query<Confirmation>(`SELECT ${CONFIRMATION_COLUMNS}
     FROM foundation.channel_link_confirmations WHERE new_endpoint_id=$1 AND state='ISSUED' FOR UPDATE`,
   [pair.newParty.id]);
@@ -377,6 +401,14 @@ async function lockConfirmation(client: PoolClient, id: string, context: P07Chan
   if (!actor) { return deny('HISTORY_NOT_AVAILABLE'); }
   const number = digestOnly(preliminary.number_digest);
   const state = await lockPair(client, pair, context, number);
+  // 04 §3.3 step 5: serialize with group membership/settings/consent after endpoint & binding locks.
+  const identityIds = [
+    ...(state.newBinding ? [state.newBinding.identityId] : []),
+    ...(state.oldBinding ? [state.oldBinding.identityId] : []),
+  ];
+  if (identityIds.length > 0) {
+    await lockIdentityKeys(client, identityIds);
+  }
   // Only completion touches identity activity. Take its lock before the confirmation row.
   if (side === 'old' && state.oldBinding && state.period?.identityId === state.oldBinding.identityId) {
     await activityOf(client, state.oldBinding.identityId, { forUpdate: true });
@@ -391,7 +423,21 @@ async function lockConfirmation(client: PoolClient, id: string, context: P07Chan
 export async function cancelLinkConfirmation(client: PoolClient, ports: ContinuationPorts,
   input: LinkConfirmationCommandInput): Promise<{ readonly replayed: boolean }> {
   await client.query('SET LOCAL synchronous_commit=on');
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertRuntimeReady(client);
+  }
   const { row, state } = await lockConfirmation(client, input.confirmationId, input.context, 'new');
+  if (ports.revocationGate) {
+    if (state.newBinding) {
+      await ports.revocationGate.assertScopeResolved(client, 'BINDING', state.newBinding.id, 'BINDING_REVOKED');
+    }
+    if (state.oldBinding) {
+      await ports.revocationGate.assertScopeResolved(client, 'BINDING', state.oldBinding.id, 'BINDING_REVOKED');
+    }
+    if (state.period) {
+      await ports.revocationGate.assertScopeResolved(client, 'NUMBER', state.period.id, 'NOT_FOUND');
+    }
+  }
   const command = await lockIssuedCommand(client, ports, 'CANCEL_CONFIRMATION', input.context, input.key,
     { confirmationId: row.id });
   if (command.stored) {
@@ -424,8 +470,22 @@ async function checkIssued(client: PoolClient, row: Confirmation, state: PairSta
 export async function presentLinkProof(client: PoolClient, ports: ContinuationPorts,
   input: LinkProofPresentationInput): Promise<void> {
   await client.query('SET LOCAL synchronous_commit=on');
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertRuntimeReady(client);
+  }
   const { context, proof } = input.claim;
   const { row, state, actor } = await lockConfirmation(client, input.confirmationId, context, 'either');
+  if (ports.revocationGate) {
+    if (state.newBinding) {
+      await ports.revocationGate.assertScopeResolved(client, 'BINDING', state.newBinding.id, 'BINDING_REVOKED');
+    }
+    if (state.oldBinding) {
+      await ports.revocationGate.assertScopeResolved(client, 'BINDING', state.oldBinding.id, 'BINDING_REVOKED');
+    }
+    if (state.period) {
+      await ports.revocationGate.assertScopeResolved(client, 'NUMBER', state.period.id, 'NOT_FOUND');
+    }
+  }
   const number = requireProof(ports.ring, context, proof);
   if (!row.number_digest.equals(number.digest) || (state.period && state.period.digestKeyId !== number.keyId)) {
     return deny('CHANNEL_PROOF_REQUIRED');
@@ -441,7 +501,9 @@ export async function presentLinkProof(client: PoolClient, ports: ContinuationPo
     JOIN foundation.channel_link_confirmations c ON c.id=$1
     LEFT JOIN foundation.channel_link_proof_presentations presented ON presented.proof_id=p.id
     WHERE p.id=$2 AND p.connection_id=$3 AND p.endpoint_id=$4 AND p.number_digest=c.number_digest
-      AND p.state='FRESH' AND NOT EXISTS (SELECT 1 FROM foundation.number_action_proof_uses u WHERE u.proof_id=p.id)
+      AND p.state='FRESH'
+      AND NOT EXISTS (SELECT 1 FROM foundation.number_action_proof_uses u WHERE u.proof_id=p.id)
+      AND NOT EXISTS (SELECT 1 FROM foundation.channel_proof_consumptions cpc WHERE cpc.proof_id=p.id)
     FOR UPDATE OF p`, [row.id, proofRow.id, actor.connection_id, actor.id]);
   if (!saved || (saved.confirmation_id && saved.confirmation_id !== row.id)) { return deny('CHANNEL_PROOF_REQUIRED'); }
   if (!saved.eligible) { return deny('CHANNEL_PROOF_STALE'); }
@@ -459,6 +521,7 @@ async function confirmationProofs(client: PoolClient, row: Confirmation,
     JOIN foundation.channel_proofs p ON p.id=presented.proof_id AND p.endpoint_id=presented.endpoint_id
     JOIN foundation.channel_link_confirmations c ON c.id=presented.confirmation_id
     WHERE c.id=$1 AND p.number_digest=c.number_digest AND p.state='FRESH'
+      AND NOT EXISTS (SELECT 1 FROM foundation.channel_proof_consumptions cpc WHERE cpc.proof_id=p.id)
       AND p.issued_at >= c.issued_at AND p.received_at < c.expires_at
       AND ((p.endpoint_id=c.new_endpoint_id AND p.connection_id=$2)
         OR (p.endpoint_id=c.old_endpoint_id AND p.connection_id=$3))
@@ -487,10 +550,22 @@ function completed(binding: Pick<ActiveBinding, 'id' | 'version' | 'identityId'>
 export async function completeLinkConfirmation(client: PoolClient, ports: ContinuationPorts,
   input: LinkConfirmationCommandInput): Promise<LinkConfirmationCompleteResult> {
   await client.query('SET LOCAL synchronous_commit=on');
+  if (ports.revocationGate) {
+    await ports.revocationGate.assertRuntimeReady(client);
+  }
   const { row, state, pair, number } = await lockConfirmation(client, input.confirmationId, input.context, 'old');
   const command = await lockIssuedCommand(client, ports, 'COMPLETE_CONFIRMATION', input.context, input.key,
     { confirmationId: row.id });
   const { newBinding, oldBinding, period } = state;
+  if (ports.revocationGate && newBinding) {
+    await ports.revocationGate.assertScopeResolved(client, 'BINDING', newBinding.id, 'BINDING_REVOKED');
+  }
+  if (ports.revocationGate && oldBinding) {
+    await ports.revocationGate.assertScopeResolved(client, 'BINDING', oldBinding.id, 'BINDING_REVOKED');
+  }
+  if (ports.revocationGate && period) {
+    await ports.revocationGate.assertScopeResolved(client, 'NUMBER', period.id, 'NOT_FOUND');
+  }
   if (command.stored) {
     if (command.stored.resultId !== row.id || command.stored.outcome !== 'CONTINUED' || row.state !== 'CONSUMED'
       || !state.endpointsActive || !oldBinding || oldBinding.id !== row.old_binding_id
@@ -514,9 +589,16 @@ export async function completeLinkConfirmation(client: PoolClient, ports: Contin
     SELECT id,$2 FROM unnest($1::uuid[]) AS proof(id) ORDER BY id ON CONFLICT (proof_id) DO NOTHING`,
   [[newProof.id, oldProof.id], row.id]);
   if (used.rowCount !== 2) { return deny('CHANNEL_PROOF_REQUIRED'); }
+  await recordRevocationFence(client, ports, input.preparedFences, {
+    scopeKind: 'BINDING',
+    scopeId: newBinding.id,
+    fenceKind: 'REVOKED',
+    fenceValue: 'CONTINUATION',
+  });
   const revoked = await client.query(`UPDATE foundation.endpoint_bindings SET state='REVOKED',
       revoke_reason='CONTINUATION' WHERE id=$1 AND state='ACTIVE'`, [newBinding.id]);
   if (revoked.rowCount !== 1) { return deny('NOT_READY'); }
+  await revokeOpenIntakeDrafts(client, newBinding.id);
   // resolveBinding implements first contact (version 1), not a versioned successor.
   const binding = { id: randomUUID(), identityId: oldBinding.identityId, version: newBinding.version + 1 };
   await client.query(`INSERT INTO foundation.endpoint_bindings

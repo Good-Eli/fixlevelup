@@ -148,6 +148,36 @@ export function isPermissionCode(value: unknown): value is PermissionCode {
   return isCapability(value) || isGeoCapability(value) || isP03Capability(value) || isP04Capability(value)
     || isP05Capability(value);
 }
+/**
+ * P07-06a · the ten HUMAN `channels.*` codes of the administrative channel surface (D89,
+ * docs/P07-06-CONTRACT.md §4.1).
+ *
+ * They are deliberately NOT part of `PERMISSION_CODES` / `isPermissionCode`: the closed
+ * legacy dictionary keeps its exact meaning, and `AuthorizationService.policy()` never
+ * turns a `channels.*` row into authority. Each code is an ordinary (never protected)
+ * catalog row in the fixed `channels` module, stored ONLY on the exact SYSTEM ADMIN role
+ * at GLOBAL (migration 042 seeds them there and its guard trigger refuses any other role
+ * with `23514`). The two service codes `channels.readiness.record` and
+ * `channels.live.acceptance.record` are not here on purpose: they are never granted to a
+ * person and never appear in `foundation.permissions`.
+ */
+export const CHANNEL_ADMIN_CAPABILITIES = Object.freeze([
+  'channels.connections.read',
+  'channels.connections.manage',
+  'channels.options.read',
+  'channels.options.manage',
+  'channels.options.publish',
+  'channels.maintenance.manage',
+  'channels.evidence.attest',
+  'channels.readiness.run',
+  'channels.live.acceptance.run',
+  'channels.settings.manage',
+] as const);
+export type ChannelAdminCapability = (typeof CHANNEL_ADMIN_CAPABILITIES)[number];
+export const CHANNEL_ADMIN_MODULE = 'channels' as const;
+export function isChannelAdminCapability(value: unknown): value is ChannelAdminCapability {
+  return typeof value === 'string' && (CHANNEL_ADMIN_CAPABILITIES as readonly string[]).includes(value);
+}
 export function isGrantScope(value: unknown): value is GrantScope {
   return value === 'GLOBAL' || value === 'SELF' || value === 'CITY';
 }

@@ -5,11 +5,13 @@
  * in both directions: it says `true` on the exact chain and `false` on any drift.
  * A pin that is never exercised is a pin that silently rots.
  */
+import { randomUUID } from 'node:crypto';
+import type { P07ChannelContext } from '@fixlevelup/p03-contracts/p07';
 import type { PoolClient } from 'pg';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
-  p07HistoryHeadMatches, P07_EXPECTED_MIGRATION_COUNT, probeP07Catalog, probeP07Family, readP07Metadata,
-  P07_HEAD, P07_MIGRATIONS, P07_P05_DELTA, P07_PROFILE_PINS, P07_TABLES,
+  p07_04HistoryAtLeast, p07HistoryHeadMatches, P07_EXPECTED_MIGRATION_COUNT, probeP07Catalog, probeP07Family,
+  readP07Metadata, P07_HEAD, P07_MIGRATIONS, P07_P05_DELTA, P07_PROFILE_PINS, P07_TABLES,
 } from '../src/infrastructure/database/p07-profile-catalog.js';
 import { verifyP07OperatorProfile, verifyPhysicalProfile } from '../src/infrastructure/admission/physical-profile.js';
 import { PROOF_PROFILES } from '../src/infrastructure/admission/proof.js';
@@ -19,8 +21,36 @@ import { launchBindingOf } from '../src/infrastructure/admission/process-admissi
 import { readRegistryState } from '../src/infrastructure/admission/registry.js';
 import { witnessKeyForInstance } from '../src/infrastructure/admission/runtime-admission.js';
 import { probeAttachmentInterlock } from '../src/files/file-lifecycle/authorization.js';
+import { detachClientRequestFile } from '../src/files/client-files/detach.js';
+import { openClientIntakeDraft } from '../src/files/client-files/draft.js';
+import {
+  createClientFileIntent,
+  processAndPublishClientFile,
+  uploadClientFileAttempt,
+} from '../src/files/client-files/lifecycle.js';
+import { peekReaderIdentity } from '../src/history/access/authorize.js';
+import { inviteToGroup } from '../src/history/invitations/service.js';
+import { readClientCard } from '../src/history/projection/card.js';
+import { readGroupHistory } from '../src/history/projection/history.js';
+import { sealManagedPayload } from '../src/requests/crypto/payload-cipher.js';
+import { normalizeE164, numberDigest } from '../src/requests/identity/number.js';
+import { LocalDurableRevocationJournal } from '../src/history/revocation/port.js';
+import { readChannelAvailability } from '../src/requests/intake/channel-availability.js';
 import { issueVerifiedLaunch, openVerifiedControl, verifiedControlConfig } from './admission-fixture.js';
 import { fixtureCredentials, syntheticLabMode } from './owned-test-database.js';
+import {
+  createHistoryAudit,
+  createMemoryKeySlots,
+  createTestClientFileLedger,
+  createTestClientFileSanitizer,
+  createTestClientFileStorage,
+  createTestKeyring,
+  DEFAULT_ACTIVITY_POLICY,
+  initReadyGate,
+  makeProof,
+  seedChannelConnection,
+  seedFullChannelRequest,
+} from './p07-04-test-helpers.js';
 import { p07DatabaseIntegration, startP07Database } from './p07-fixture.js';
 import type { P07Fixture } from './p07-fixture.js';
 
@@ -40,7 +70,7 @@ p07DatabaseIntegration('P07 physical profile', () => {
     // The history question belongs to the migrator connection: the runtime has no
     // privilege on `_prisma_migrations`, and that refusal is part of the contract.
     expect(await p07HistoryHeadMatches(fixture.migrator)).toBe(true);
-    expect(P07_HEAD).toBe('20261203000200_p07_preliminary_phone_intake');
+    expect(P07_HEAD).toBe('20261206000300_p07_channel_admin_acl');
     // The expected count is derived from the chain list, not written twice.
     expect(P07_EXPECTED_MIGRATION_COUNT).toBe(24 + P07_MIGRATIONS.length);
     // The physical question is answered on the runtime connection.
@@ -173,11 +203,21 @@ END $$`);
     try {
       expect(await p07HistoryHeadMatches(capped.migrator)).toBe(false);
       expect(await capped.asRuntime((client) => probeP07Catalog(client))).toBe(false);
-      expect(await capped.continueChain()).toEqual([first, P07_HEAD]);
+      expect(await capped.continueChain()).toEqual([
+        first,
+        '20261203000200_p07_preliminary_phone_intake',
+        '20261204000100_p07_history_groups',
+        '20261204000200_p07_client_files',
+        '20261205000100_p07_notifications',
+        '20261205000200_p07_messages_callback',
+        '20261206000100_p07_channel_admin_catalog',
+        '20261206000200_p07_channel_evidence',
+        P07_HEAD,
+      ]);
       expect(await p07HistoryHeadMatches(capped.migrator)).toBe(true);
       expect(await capped.asRuntime((client) => probeP07Catalog(client))).toBe(true);
     } finally { await capped.close(); }
-  });
+  }, 30_000);
 
   it('admits P07 through the same verifier every other profile uses', async () => {
     // The one entry point: `verifyPhysicalProfile(..., 'P07')` must be reachable and
@@ -372,4 +412,278 @@ END $$`);
     const measured = [...P07_TABLES, ...P07_P05_DELTA.tables, ...P07_P05_DELTA.coreTables];
     expect(measured.length).toBe(new Set(measured).size);
   });
+
+  it('runs 04a/04b/04c runtime operations cleanly on 001..037 (P07_04_HEAD) without 040 channel_connection_controls', async () => {
+    const capped = await startP07Database({ stopBefore: '20261205000100_p07_notifications' });
+    try {
+      const operator = await capped.migrator.connect();
+      try {
+        expect(await p07_04HistoryAtLeast(operator)).toBe(true);
+      } finally {
+        operator.release();
+      }
+      expect(await capped.asRuntime((c) => probeP07Catalog(c))).toBe(true);
+      expect(await capped.asRuntime((c) => probeP07Family(c, capped.database))).toBe(true);
+      expect(await capped.asRuntime((c) => probeAttachmentInterlock(c))).toBe('S3');
+
+      const ring = createTestKeyring();
+      const keySlots = createMemoryKeySlots();
+      const gate = await initReadyGate(capped);
+      const audit = createHistoryAudit(capped.runtime);
+      const journal = new LocalDurableRevocationJournal();
+      const storage = createTestClientFileStorage();
+      const sanitizer = createTestClientFileSanitizer();
+      const ledger = createTestClientFileLedger();
+      const districtId = randomUUID();
+      const categoryId = randomUUID();
+      const categoryVerId = randomUUID();
+      const brandId = randomUUID();
+      const brandVerId = randomUUID();
+      const modelId = randomUUID();
+      const modelVerId = randomUUID();
+      const faultId = randomUUID();
+      const faultVerId = randomUUID();
+      const sourceEntryId = randomUUID();
+      const sourceVersionId = randomUUID();
+      await capped.basis(async (client) => {
+        await client.query(
+          `INSERT INTO foundation.administrative_districts (id, city_id, code, name, row_version)
+           VALUES ($1, $2, $3, 'Центральный', 1)`,
+          [districtId, capped.cityId, `dist-${districtId.slice(0, 8)}`],
+        );
+        await client.query(
+          `INSERT INTO foundation.catalog_directory_entries (id, kind, code) VALUES ($1, 'CATEGORY', $2)`,
+          [categoryId, `cat-${categoryId.slice(0, 8)}`],
+        );
+        await client.query(
+          `INSERT INTO foundation.catalog_directory_versions (id, entry_id, version, title, reviewed_by)
+           VALUES ($1, $2, 1, 'Стиральные машины', $3)`,
+          [categoryVerId, categoryId, capped.staffId],
+        );
+        await client.query(
+          `UPDATE foundation.catalog_directory_entries SET current_version_id = $2 WHERE id = $1`,
+          [categoryId, categoryVerId],
+        );
+        await client.query(
+          `INSERT INTO foundation.catalog_directory_entries (id, kind, code) VALUES ($1, 'BRAND', $2)`,
+          [brandId, `brand-${brandId.slice(0, 8)}`],
+        );
+        await client.query(
+          `INSERT INTO foundation.catalog_directory_versions (id, entry_id, version, title, reviewed_by)
+           VALUES ($1, $2, 1, 'TestBrand', $3)`,
+          [brandVerId, brandId, capped.staffId],
+        );
+        await client.query(
+          `UPDATE foundation.catalog_directory_entries SET current_version_id = $2 WHERE id = $1`,
+          [brandId, brandVerId],
+        );
+        await client.query(
+          `INSERT INTO foundation.catalog_directory_entries (id, kind, code, category_id, brand_id)
+           VALUES ($1, 'MODEL', $2, $3, $4)`,
+          [modelId, `mod-${modelId.slice(0, 8)}`, categoryId, brandId],
+        );
+        await client.query(
+          `INSERT INTO foundation.catalog_directory_versions (id, entry_id, version, title, reviewed_by)
+           VALUES ($1, $2, 1, 'WM-1000', $3)`,
+          [modelVerId, modelId, capped.staffId],
+        );
+        await client.query(
+          `UPDATE foundation.catalog_directory_entries SET current_version_id = $2 WHERE id = $1`,
+          [modelId, modelVerId],
+        );
+        await client.query(
+          `INSERT INTO foundation.catalog_directory_entries (id, kind, code, category_id)
+           VALUES ($1, 'FAULT', $2, $3)`,
+          [faultId, `flt-${faultId.slice(0, 8)}`, categoryId],
+        );
+        await client.query(
+          `INSERT INTO foundation.catalog_directory_versions (id, entry_id, version, title, reviewed_by)
+           VALUES ($1, $2, 1, 'Не сливает воду', $3)`,
+          [faultVerId, faultId, capped.staffId],
+        );
+        await client.query(
+          `UPDATE foundation.catalog_directory_entries SET current_version_id = $2 WHERE id = $1`,
+          [faultId, faultVerId],
+        );
+        await client.query(
+          `INSERT INTO foundation.reference_entries (id, type, scope, code)
+           VALUES ($1, 'REQUEST_SOURCE', 'COMPANY', $2)`,
+          [sourceEntryId, `src-${sourceEntryId.slice(0, 8)}`],
+        );
+        await client.query(
+          `INSERT INTO foundation.reference_entry_versions (id, entry_id, version, type, label, valid_from, source_ref, reviewed_by)
+           VALUES ($1, $2, 1, 'REQUEST_SOURCE', 'Bot Channel', clock_timestamp(), 'synthetic:p07-profile-db', $3)`,
+          [sourceVersionId, sourceEntryId, capped.staffId],
+        );
+        await client.query(
+          `UPDATE foundation.reference_entries SET current_version_id = $2 WHERE id = $1`,
+          [sourceEntryId, sourceVersionId],
+        );
+      });
+      const catalog = { districtId, categoryId, modelId, faultId, sourceEntryId, sourceVersionId };
+
+      const ownerPhone = '+79998880001';
+      const ownerConnId = await seedChannelConnection(capped, 'TG', 'SYNTHETIC');
+      const ownerCtx: P07ChannelContext = {
+        provider: 'TG',
+        connectionId: ownerConnId,
+        subject: `subj-${randomUUID().slice(0, 8)}`,
+        displayName: 'Test Client',
+        environment: 'SYNTHETIC',
+      };
+      const ownerIdentityId = randomUUID();
+      const ownerNumberId = randomUUID();
+      const ownerEndpointId = randomUUID();
+      const ownerBindingId = randomUUID();
+      const ownerConsentId = randomUUID();
+      const ownerE164 = normalizeE164(ownerPhone);
+      const ownerDig = numberDigest(ring, 'SYNTHETIC', ownerE164);
+      await capped.asRuntime(async (client) => {
+        await client.query(`INSERT INTO foundation.phone_identities(id) VALUES ($1)`, [ownerIdentityId]);
+        const plaintext = Buffer.from(JSON.stringify({ number: ownerE164 }), 'utf8');
+        const ref = { environment: keySlots.environment, requestId: ownerIdentityId, cellId: ownerNumberId, kind: 'IDENTITY_PHONE' as const, revision: 1 };
+        const sealed = sealManagedPayload(ref, ring, plaintext);
+        await keySlots.create(ref, { keyId: sealed.keyId, wrappedDek: sealed.wrappedDek });
+        await client.query(
+          `INSERT INTO foundation.phone_identity_numbers
+             (id, identity_id, number_digest, digest_key_id, number_key_id, number_nonce, number_cipher, number_tag, aad_context)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [ownerNumberId, ownerIdentityId, ownerDig.digest, ownerDig.keyId, sealed.keyId, sealed.nonce, sealed.ciphertext, sealed.authTag, sealed.aadContext],
+        );
+        await client.query(
+          `INSERT INTO foundation.channel_endpoints (id, connection_id, subject, state) VALUES ($1, $2, $3, 'ACTIVE')`,
+          [ownerEndpointId, ownerConnId, ownerCtx.subject],
+        );
+        await client.query(
+          `INSERT INTO foundation.endpoint_bindings
+             (id, endpoint_id, identity_id, binding_version, state, cross_channel_mode, cross_channel_basis, cross_channel_consent_id)
+           VALUES ($1, $2, $3, 1, 'ACTIVE', 'ALLOWED', 'PLATFORM_UNRESTRICTED', NULL)`,
+          [ownerBindingId, ownerEndpointId, ownerIdentityId],
+        );
+        await client.query(
+          `INSERT INTO foundation.consent_records
+             (id, channel_endpoint_id, document_id, document_version_id, purpose, action, legal_basis, source, evidence_ref)
+           SELECT $1, $2, v.document_id, v.id, 'REQUEST_PROCESSING', 'GIVEN', v.legal_basis, 'CHANNEL', $4
+             FROM foundation.legal_document_versions v WHERE v.id = $3`,
+          [ownerConsentId, ownerEndpointId, capped.consentDocumentVersionId, randomUUID()],
+        );
+      });
+      const owner = {
+        context: ownerCtx,
+        identityId: ownerIdentityId,
+        endpointId: ownerEndpointId,
+        bindingId: ownerBindingId,
+        requestProcessingConsentId: ownerConsentId,
+      };
+      await seedFullChannelRequest(capped, ring, keySlots, catalog, {
+        ...owner,
+        phone: ownerPhone,
+      });
+
+      const availability = await capped.asRuntime((client) =>
+        readChannelAvailability(client, owner.context.connectionId));
+      expect(availability).toBe('OPEN');
+
+      const reader = await capped.asRuntime((client) =>
+        peekReaderIdentity(client, owner.context));
+      expect(reader.identityId).toBe(owner.identityId);
+
+      const history = await capped.asRuntime((client) =>
+        readGroupHistory(client, { ring, gate }, { context: owner.context, cursor: null }));
+      expect(history.items).toHaveLength(1);
+      const requestHandle = history.items[0]?.requestHandle;
+      if (!requestHandle) { throw new Error('Expected requestHandle from readGroupHistory'); }
+
+      const invite = await inviteToGroup(capped.runtime, {
+        ring,
+        keySlots,
+        gate,
+        audit,
+        journal,
+        activityPolicy: () => DEFAULT_ACTIVITY_POLICY,
+      }, {
+        context: owner.context,
+        destinationKind: 'NEW_GROUP',
+        targetNumber: '+79998880002',
+        idempotencyKey: randomUUID(),
+      });
+      expect(invite.replayed).toBe(false);
+
+      const draft = await openClientIntakeDraft(capped.runtime, {
+        ring,
+        keySlots,
+        gate,
+        activityPolicy: () => DEFAULT_ACTIVITY_POLICY,
+      }, {
+        context: owner.context,
+        proof: makeProof(owner.context, ownerPhone),
+        documentVersionId: capped.consentDocumentVersionId,
+        evidenceRef: randomUUID(),
+        idempotencyKey: randomUUID(),
+      });
+      expect(draft.replayed).toBe(false);
+
+      const fileBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      const intent = await createClientFileIntent(capped.runtime, {
+        ring,
+        gate,
+        ledger,
+      }, {
+        context: owner.context,
+        targetRequestHandle: requestHandle,
+        declaredMime: 'image/png',
+        declaredBytes: fileBytes.length,
+        consentId: owner.requestProcessingConsentId,
+        idempotencyKey: randomUUID(),
+      });
+      expect(intent.replayed).toBe(false);
+
+      const upload = await uploadClientFileAttempt(capped.runtime, {
+        ring,
+        environment: 'SYNTHETIC',
+        gate,
+        storage,
+        quarantineBucket: 'quarantine',
+      }, {
+        context: owner.context,
+        intentId: intent.intentId,
+        rawBytes: fileBytes,
+      });
+      expect(upload.attemptId).toBeTruthy();
+
+      const published = await processAndPublishClientFile(capped.runtime, {
+        ring,
+        environment: 'SYNTHETIC',
+        gate,
+        storage,
+        sanitizer,
+        sanitizedBucket: 'sanitized',
+        ledger,
+      }, intent.intentId);
+      expect(published.state).toBe('READY');
+      if (!published.fileId) { throw new Error('Expected published fileId'); }
+
+      const card = await capped.asRuntime((client) =>
+        readClientCard(client, { ring, keySlots, environment: 'SYNTHETIC', gate, audit }, {
+          context: owner.context,
+          requestHandle,
+        }));
+
+      const detached = await detachClientRequestFile(capped.runtime, {
+        ring,
+        gate,
+        journal,
+        ledger,
+      }, {
+        context: owner.context,
+        requestHandle,
+        fileId: published.fileId,
+        ifMatch: card.etag,
+        idempotencyKey: randomUUID(),
+      });
+      expect(detached.detached).toBe(true);
+    } finally {
+      await capped.close();
+    }
+  }, 30_000);
 });

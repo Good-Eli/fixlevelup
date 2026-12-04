@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { P05ChannelProvider } from '@fixlevelup/p03-contracts/p05';
 import type { PoolClient } from 'pg';
 import type { SingleCityContext } from '../../settings/geography/city-context.js';
 import type { StaffEvidence } from '../intake/basis.js';
@@ -13,6 +14,13 @@ interface RegistryPosition {
   readonly publicNumber: string;
 }
 
+export type CrmContractVersion = 'p06-v1' | 'p07-v1';
+
+export interface RegistrySource {
+  readonly code: string;
+  readonly provider: P05ChannelProvider | null;
+}
+
 export interface RegistryItem extends RegistryPosition {
   readonly id: string;
   readonly type: string;
@@ -20,10 +28,16 @@ export interface RegistryItem extends RegistryPosition {
   readonly version: number;
 }
 
+export interface RegistrySourceItem extends RegistryItem {
+  readonly source: RegistrySource;
+}
+
 export interface RegistryRow extends RegistryItem {
   readonly evidenceId: string | null;
   readonly procedureRevision: string | null;
   readonly validUntil: Date | null;
+  readonly sourceCode?: string;
+  readonly sourceProvider?: P05ChannelProvider | null;
 }
 
 export const registryVisibleFields = `request.id, request.public_number::text AS "publicNumber",
@@ -155,7 +169,8 @@ function cursorPosition(cursor: string, scope: string): RegistryPosition {
 }
 
 async function scanRegistry(client: Pick<PoolClient, 'query'>, city: SingleCityContext, query: RegistryQuery,
-  after: RegistryPosition | null, scanSize: number, hasChannelRequests: boolean) {
+  after: RegistryPosition | null, scanSize: number, hasChannelRequests: boolean,
+  contractVersion: CrmContractVersion = 'p06-v1') {
   const values: (string | number)[] = [city.cityId];
   const predicates = ['request.city_id = $1'];
   const bind = (value: string | number): string => '$' + String(values.push(value));
@@ -179,8 +194,14 @@ async function scanRegistry(client: Pick<PoolClient, 'query'>, city: SingleCityC
   if (after !== null) {
     predicates.push(`(request.created_at, request.public_number) < (${bind(after.createdAt)}::timestamptz, ${bind(after.publicNumber)}::bigint)`);
   }
+  const sourceFields = contractVersion === 'p07-v1'
+    ? `, source_entry.code AS "sourceCode", ${hasChannelRequests ? 'coalesce(channel.provider, origin.provider)' : 'channel.provider'} AS "sourceProvider"`
+    : '';
+  const sourceJoin = contractVersion === 'p07-v1'
+    ? 'LEFT JOIN foundation.reference_entries AS source_entry ON source_entry.id = source.source_entry_id'
+    : '';
   const { rows } = await client.query<RegistryRow>(`
-    SELECT ${registryVisibleFields}
+    SELECT ${registryVisibleFields}${sourceFields}
     FROM foundation.requests AS request
     LEFT JOIN foundation.request_appliance_revisions AS appliance
       ON appliance.request_id = request.id AND appliance.id = request.current_appliance_revision_id
@@ -189,6 +210,7 @@ async function scanRegistry(client: Pick<PoolClient, 'query'>, city: SingleCityC
     LEFT JOIN foundation.request_preference_revisions AS preference
       ON preference.request_id = request.id AND preference.id = request.current_preference_revision_id
     LEFT JOIN foundation.request_intake_provenance AS source ON source.request_id = request.id
+    ${sourceJoin}
     LEFT JOIN foundation.request_channel_choices AS channel ON channel.request_id = request.id
     ${hasChannelRequests ? 'LEFT JOIN foundation.request_channel_origins AS origin ON origin.request_id = request.id' : ''}
     ${registryBasisJoins}
@@ -201,17 +223,18 @@ async function scanRegistry(client: Pick<PoolClient, 'query'>, city: SingleCityC
 
 /** The caller authorizes the city and holds the legal document lock through the final proof. */
 export async function readVisibleRegistry(client: PoolClient, city: SingleCityContext, query: RegistryQuery,
-  isCurrent: ((evidence: StaffEvidence) => boolean) | undefined, hasChannelRequests = false) {
+  isCurrent: ((evidence: StaffEvidence) => boolean) | undefined, hasChannelRequests = false,
+  contractVersion: CrmContractVersion = 'p06-v1') {
   const scope = cursorScope(city, query);
   let after = query.cursor === null ? null : cursorPosition(query.cursor, scope);
-  const visible: RegistryItem[] = [];
+  const visible: (RegistryItem | RegistrySourceItem)[] = [];
   const scanSize = Math.max(MIN_SCAN_SIZE, query.limit + 1);
   const manualEvidence: StaffEvidence[] = [];
   let scanned = 0;
   while (visible.length <= query.limit) {
     const remaining = MAX_REGISTRY_CANDIDATES - scanned;
     const batchLimit = Math.min(scanSize, remaining + 1);
-    const rows = await scanRegistry(client, city, query, after, batchLimit, hasChannelRequests);
+    const rows = await scanRegistry(client, city, query, after, batchLimit, hasChannelRequests, contractVersion);
     const exhausted = rows.length > remaining;
     const candidates = exhausted ? rows.slice(0, remaining) : rows;
     for (const row of candidates) {
@@ -221,7 +244,13 @@ export async function readVisibleRegistry(client: PoolClient, city: SingleCityCo
         manualEvidence.push(evidence);
       }
       const { id, publicNumber, createdAt, type, status, version } = row;
-      visible.push({ id, publicNumber, createdAt, type, status, version });
+      if (contractVersion === 'p07-v1') {
+        if (typeof row.sourceCode !== 'string') { return deny('NOT_READY'); }
+        visible.push({ id, publicNumber, createdAt, type, status, version,
+          source: { code: row.sourceCode, provider: row.sourceProvider ?? null } });
+      } else {
+        visible.push({ id, publicNumber, createdAt, type, status, version });
+      }
       if (visible.length > query.limit) { break; }
     }
     scanned += candidates.length;

@@ -30,6 +30,7 @@
  */
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { PoolClient, QueryConfig, QueryResult, QueryResultRow } from 'pg';
+import { fenceClientFileGrantsForConsent } from '../files/client-files/access.js';
 import {
   bindIdempotencyKey,
   consentBody,
@@ -1057,6 +1058,13 @@ export class FormSessionService implements FormSessionApi {
       evidenceRef: parsed.evidenceRef,
       supersedesEvidenceId: parsed.supersedesEvidenceId,
     });
+    if (this.schema === 'P07') {
+      const { rows: [hasGrants] } = await client.query<{ exists: boolean }>(`
+        SELECT to_regclass('foundation.client_file_access_grants') IS NOT NULL AS exists`);
+      if (hasGrants?.exists) {
+        await fenceClientFileGrantsForConsent(client, parsed.supersedesEvidenceId);
+      }
+    }
     await this.config.afterProcessingRevoked?.(client,selector,parsed.supersedesEvidenceId);
     return receipt;
   }

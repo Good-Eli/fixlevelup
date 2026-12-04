@@ -22,13 +22,21 @@
  *      inside the transaction; leaking them would turn an audit trail into an oracle about
  *      the other party.
  */
+import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type { P07ChannelContext } from '@fixlevelup/p03-contracts/p07';
+import type { RevocationPrepareInput } from '../../history/revocation/port.js';
+import type { RevocationRuntimeGate } from '../../history/revocation/reconciler.js';
 import type { Actor } from '../intake/effects.js';
 import { deny, RequestFailure } from '../intake/errors.js';
-import { continueHistory, recordReissue, ReissueParticipantsChanged } from './continuation.js';
+import { requireProof } from '../intake/channel.js';
+import {
+  continueHistory, recordReissue, ReissueParticipantsChanged, RevocationScopeChangedError,
+} from './continuation.js';
 import { LinkConfirmationTerminalFailure } from './link-confirmation.js';
-import type { ChannelClaim, ContinuationPorts, ContinueHistoryResult, ReissueEvidencePort } from './continuation.js';
+import type {
+  ChannelClaim, ContinuationPorts, ContinueHistoryResult, PreparedRevocationFence, ReissueEvidencePort,
+} from './continuation.js';
 import {
   cancelLinkConfirmation, completeLinkConfirmation, issueLinkConfirmation, prepareLinkHandoff, presentLinkProof,
 } from './link-confirmation.js';
@@ -54,6 +62,7 @@ export interface StaffCapabilityPort {
 export interface ContinuationApiPorts extends ContinuationPorts {
   readonly staffCapability: StaffCapabilityPort;
   readonly reissueEvidence?: ReissueEvidencePort;
+  readonly revocationGate?: RevocationRuntimeGate;
 }
 
 /** A channel actor's trusted context; the adapter produced it, not the client. */
@@ -176,40 +185,73 @@ export interface LinkCommandExecutor {
     readonly key: string }): Promise<LinkConfirmationCompleteResult>;
 }
 
+function withRollbackFlag(error: unknown, rolledBackCleanly: boolean): unknown {
+  if (typeof error === 'object' && error !== null) {
+    (error as { rolledBackCleanly?: boolean }).rolledBackCleanly = rolledBackCleanly;
+  }
+  return error;
+}
+
 /** One closed transaction of a Б3.1 command, with the terminal-marker rule of §4.3. */
-async function runLinkCommand<T>(pool: LinkPool, run: (client: PoolClient) => Promise<T>): Promise<T> {
+async function runLinkCommand<T>(
+  pool: LinkPool,
+  run: (client: PoolClient) => Promise<T>,
+): Promise<{ readonly result: T; readonly localTxid: string }> {
   const client = await pool.connect().catch(() => deny('NOT_READY'));
   // The same discipline as the intake transaction: a connection whose state is unknown is
   // discarded rather than returned to the pool, and a COMMIT that does not report `COMMIT`
   // is a failed outcome, never a success with an unverified durability.
   let commit = false;
   let discard = false;
+  let rolledBackCleanly = false;
   try {
     await client.query('BEGIN').catch((error: unknown) => { discard = true; throw error; });
     let result: T;
+    let localTxid: string;
     try {
       await client.query('SET LOCAL synchronous_commit=on');
       result = await run(client);
+      const { rows: [txRow] } = await client.query<{ txid: string }>(
+        'SELECT pg_catalog.txid_current()::text AS txid',
+      );
+      if (!txRow?.txid) { return deny('NOT_READY'); }
+      localTxid = txRow.txid;
     } catch (error) {
       if (error instanceof LinkConfirmationTerminalFailure) {
         // The only mutation of this transaction is the terminal UPDATE: commit exactly it.
         commit = true;
-        if ((await client.query('COMMIT')).command !== 'COMMIT') { discard = true; return deny('NOT_READY'); }
+        if ((await client.query('COMMIT')).command !== 'COMMIT') {
+          discard = true;
+          throw withRollbackFlag(new RequestFailure('NOT_READY'), false);
+        }
         commit = false;
-        throw error;
+        throw withRollbackFlag(error, true);
       }
-      await client.query('ROLLBACK').catch(() => { discard = true; });
-      throw error;
+      try {
+        await client.query('ROLLBACK');
+        rolledBackCleanly = true;
+      } catch {
+        discard = true;
+        rolledBackCleanly = false;
+      }
+      throw withRollbackFlag(error, rolledBackCleanly);
     }
     commit = true;
-    if ((await client.query('COMMIT')).command !== 'COMMIT') { discard = true; return deny('NOT_READY'); }
-    return result;
+    if ((await client.query('COMMIT')).command !== 'COMMIT') {
+      discard = true;
+      throw withRollbackFlag(new RequestFailure('NOT_READY'), false);
+    }
+    return { result, localTxid };
   } catch (error) {
     // A failure AFTER the commit point cannot be rolled back; the connection is discarded so a
     // half-known transaction state is never reused.
-    if (commit) { discard = true; if (error instanceof RequestFailure) { throw error; } return deny('NOT_READY'); }
-    if (error instanceof RequestFailure) { throw error; }
-    return deny('NOT_READY');
+    if (commit) {
+      discard = true;
+      if (error instanceof RequestFailure) { throw withRollbackFlag(error, false); }
+      throw withRollbackFlag(new RequestFailure('NOT_READY'), false);
+    }
+    if (error instanceof RequestFailure) { throw withRollbackFlag(error, rolledBackCleanly); }
+    throw withRollbackFlag(new RequestFailure('NOT_READY'), rolledBackCleanly);
   } finally { client.release(discard); }
 }
 
@@ -225,14 +267,14 @@ export interface LinkPool { connect(): Promise<PoolClient> }
  */
 export function linkCommands(pool: LinkPool, ports: ContinuationApiPorts): LinkCommandExecutor {
   return {
-    issue: (input) => runLinkCommand(pool, (client) => issueLinkConfirmationAs(client, ports,
-      input.actor, { pairHandle: input.pairHandle, key: input.key })),
-    cancel: (input) => runLinkCommand(pool, (client) => cancelLinkConfirmationAs(client, ports,
-      input.actor, { confirmationId: input.confirmationId, key: input.key })),
-    present: (input) => runLinkCommand(pool, (client) => presentLinkProofAs(client, ports,
-      input.actor, { confirmationId: input.confirmationId, claim: input.claim })),
-    complete: (input) => runLinkCommand(pool, (client) => completeLinkConfirmationAs(client, ports,
-      input.actor, { confirmationId: input.confirmationId, key: input.key })),
+    issue: async (input) => (await runLinkCommand(pool, (client) => issueLinkConfirmationAs(client, ports,
+      input.actor, { pairHandle: input.pairHandle, key: input.key }))).result,
+    cancel: async (input) => (await runLinkCommand(pool, (client) => cancelLinkConfirmationAs(client, ports,
+      input.actor, { confirmationId: input.confirmationId, key: input.key }))).result,
+    present: async (input) => (await runLinkCommand(pool, (client) => presentLinkProofAs(client, ports,
+      input.actor, { confirmationId: input.confirmationId, claim: input.claim }))).result,
+    complete: async (input) => (await runLinkCommand(pool, (client) => completeLinkConfirmationAs(client, ports,
+      input.actor, { confirmationId: input.confirmationId, key: input.key }))).result,
   };
 }
 
@@ -277,21 +319,50 @@ export interface IdentityContinuationApi {
  */
 export function identityContinuationApi(pool: LinkPool, ports: ContinuationApiPorts): IdentityContinuationApi {
   const links = linkCommands(pool, ports);
-  const inTransaction = <T>(run: (client: PoolClient) => Promise<T>): Promise<T> =>
-    runLinkCommand(pool, run);
-  return {
-    continueHistory: (actor, input) => inTransaction((client) => continueHistoryAs(client, ports,
-      actor, input)),
-    recordReissue: async (actor, input) => {
-      const run = () => inTransaction((client) => recordReissueAs(client, ports, actor, input));
-      try { return await run(); }
-      catch (error) {
-        if (!(error instanceof ReissueParticipantsChanged)) { throw error; }
-        return await run();
+  const inTransaction = async <T>(run: (client: PoolClient, txPorts: ContinuationApiPorts) => Promise<T>): Promise<T> => {
+    const preparedIds: string[] = [];
+    const txPorts: ContinuationApiPorts = {
+      ...ports,
+      onRevocationPrepared: (id) => {
+        preparedIds.push(id);
+        ports.onRevocationPrepared?.(id);
+      },
+    };
+    let res: { readonly result: T; readonly localTxid: string };
+    try {
+      res = await runLinkCommand(pool, (client) => run(client, txPorts));
+    } catch (error) {
+      const rolledBackCleanly = typeof error === 'object' && error !== null
+        && (error as { rolledBackCleanly?: boolean }).rolledBackCleanly === true;
+      if (ports.revocationJournal && rolledBackCleanly) {
+        for (const id of preparedIds) {
+          await ports.revocationJournal.abort(id).catch(() => undefined);
+        }
       }
-    },
-    prepareLinkHandoff: (actor, claim) => inTransaction((client) => prepareLinkHandoffAs(client,
-      ports, actor, claim)),
+      throw error;
+    }
+    if (ports.revocationJournal) {
+      let firstCommitErr: unknown;
+      for (const id of preparedIds) {
+        ports.revocationGate?.recordCommittedFence(id);
+        try {
+          await ports.revocationJournal.commit(id, res.localTxid);
+        } catch (err) {
+          firstCommitErr ??= err;
+        }
+      }
+      if (firstCommitErr !== undefined) {
+        throw firstCommitErr instanceof RequestFailure ? firstCommitErr : deny('DEPENDENCY_UNAVAILABLE');
+      }
+    }
+    return res.result;
+  };
+  return {
+    continueHistory: (actor, input) => inTransaction((client, txPorts) => continueHistoryAs(client, txPorts,
+      actor, input)),
+    recordReissue: (actor, input) => recordReissueWithPool(pool, ports, actor, input),
+    prepareLinkHandoff: (actor, claim) => inTransaction((client, txPorts) => prepareLinkHandoffAs(client,
+      txPorts, actor, claim)),
     // Select input fields explicitly and pass the trusted actor separately.
     issueLinkConfirmation: (actor, input) => links.issue({ pairHandle: input.pairHandle,
       key: input.key, actor }),
@@ -299,12 +370,9 @@ export function identityContinuationApi(pool: LinkPool, ports: ContinuationApiPo
       key: input.key, actor }),
     presentLinkProof: (actor, input) => links.present({ confirmationId: input.confirmationId,
       claim: input.claim, actor }),
-    completeLinkConfirmation: (actor, input) => links.complete({ confirmationId: input.confirmationId,
-      key: input.key, actor }),
-    changeCrossChannelConsent: (actor, input) => inTransaction((client) =>
-      changeCrossChannelConsentAs(client, ports, actor, input)),
-    replaceNumber: (actor, input) => inTransaction((client) => replaceNumberAs(client, ports,
-      actor, input)),
+    completeLinkConfirmation: (actor, input) => completeLinkConfirmationWithPool(pool, ports, actor, input),
+    changeCrossChannelConsent: (actor, input) => changeCrossChannelConsentWithPool(pool, ports, actor, input),
+    replaceNumber: (actor, input) => replaceNumberWithPool(pool, ports, actor, input),
   };
 }
 
@@ -394,8 +462,285 @@ export async function changeCrossChannelConsentAs(client: PoolClient, ports: Con
  */
 export async function replaceNumberAs(client: PoolClient, ports: ContinuationApiPorts,
   actor: ContinuationActor, input: { readonly expectedBindingVersion: number;
-    readonly newClaim: ChannelClaim; readonly key: string }): Promise<ReplaceNumberResult> {
+    readonly newClaim: ChannelClaim; readonly key: string;
+    readonly preparedFences?: readonly PreparedRevocationFence[] }): Promise<ReplaceNumberResult> {
   requireSameAccount(actor, input.newClaim.context);
   return await replaceNumber(client, ports, { expectedBindingVersion: input.expectedBindingVersion,
-    newClaim: input.newClaim, key: input.key });
+    newClaim: input.newClaim, key: input.key,
+    ...(input.preparedFences ? { preparedFences: input.preparedFences } : {}) });
+}
+
+async function runWithPreparedFences<T>(
+  pool: LinkPool,
+  ports: ContinuationApiPorts,
+  planFences: (client: PoolClient) => Promise<readonly RevocationPrepareInput[]>,
+  runTx: (client: PoolClient, preparedFences: readonly PreparedRevocationFence[]) => Promise<T>,
+): Promise<T> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const preparedFences: PreparedRevocationFence[] = [];
+    if (ports.revocationJournal) {
+      const preClient = await pool.connect().catch(() => deny('NOT_READY'));
+      let planned: readonly RevocationPrepareInput[];
+      try {
+        planned = await planFences(preClient);
+      } finally {
+        preClient.release();
+      }
+      for (const fence of planned) {
+        await ports.revocationJournal.prepare(fence);
+        preparedFences.push({
+          correlationId: fence.correlationId,
+          scopeKind: fence.scopeKind,
+          scopeId: fence.scopeId,
+          fenceKind: fence.fenceKind,
+          fenceValue: fence.fenceValue,
+        });
+      }
+    }
+
+    let res: { readonly result: T; readonly localTxid: string };
+    let appliedIds = new Set<string>();
+    try {
+      res = await runLinkCommand(pool, async (client) => {
+        const inner = await runTx(client, preparedFences);
+        if (preparedFences.length > 0) {
+          const { rows } = await client.query<{ correlation_id: string }>(
+            `SELECT correlation_id FROM foundation.restore_fence_applied WHERE correlation_id = ANY($1::uuid[])`,
+            [preparedFences.map((f) => f.correlationId)],
+          );
+          appliedIds = new Set(rows.map((r) => r.correlation_id));
+        }
+        return inner;
+      });
+    } catch (error) {
+      const rolledBackCleanly = typeof error === 'object' && error !== null
+        && (error as { rolledBackCleanly?: boolean }).rolledBackCleanly === true;
+      if (ports.revocationJournal && rolledBackCleanly) {
+        for (const fence of preparedFences) {
+          await ports.revocationJournal.abort(fence.correlationId).catch(() => undefined);
+        }
+      }
+      if ((error instanceof RevocationScopeChangedError || error instanceof ReissueParticipantsChanged) && attempt === 0) {
+        continue;
+      }
+      throw error;
+    }
+    if (ports.revocationJournal) {
+      let firstCommitErr: unknown;
+      for (const fence of preparedFences) {
+        if (appliedIds.has(fence.correlationId)) {
+          ports.revocationGate?.recordCommittedFence(fence.correlationId);
+          try {
+            await ports.revocationJournal.commit(fence.correlationId, res.localTxid);
+          } catch (err) {
+            firstCommitErr ??= err;
+          }
+        } else {
+          await ports.revocationJournal.abort(fence.correlationId).catch(() => undefined);
+        }
+      }
+      if (firstCommitErr !== undefined) {
+        throw firstCommitErr instanceof RequestFailure ? firstCommitErr : deny('DEPENDENCY_UNAVAILABLE');
+      }
+    }
+    return res.result;
+  }
+  return deny('PRECONDITION_FAILED');
+}
+
+export async function replaceNumberWithPool(
+  pool: LinkPool,
+  ports: ContinuationApiPorts,
+  actor: ContinuationActor,
+  input: { readonly expectedBindingVersion: number; readonly newClaim: ChannelClaim; readonly key: string },
+): Promise<ReplaceNumberResult> {
+  requireSameAccount(actor, input.newClaim.context);
+  return runWithPreparedFences(
+    pool,
+    ports,
+    async (client) => {
+      const { rows: [row] } = await client.query<{ binding_id: string; period_id: string | null }>(`
+        SELECT b.id AS binding_id, p.id AS period_id
+          FROM foundation.channel_endpoints e
+          JOIN foundation.endpoint_bindings b ON b.endpoint_id = e.id AND b.state = 'ACTIVE'
+          LEFT JOIN foundation.phone_identity_numbers p ON p.identity_id = b.identity_id AND p.valid_to IS NULL
+         WHERE e.connection_id = $1::uuid AND e.subject = $2`,
+      [input.newClaim.context.connectionId, input.newClaim.context.subject]);
+      if (!row) { return []; }
+      const fences: RevocationPrepareInput[] = [{
+        correlationId: randomUUID(),
+        scopeKind: 'BINDING',
+        scopeId: row.binding_id,
+        fenceKind: 'REVOKED',
+        fenceValue: 'NUMBER_REPLACED',
+      }];
+      if (row.period_id) {
+        fences.push({
+          correlationId: randomUUID(),
+          scopeKind: 'NUMBER',
+          scopeId: row.period_id,
+          fenceKind: 'NUMBER_REPLACED',
+          fenceValue: 'SUPERSEDED',
+        });
+      }
+      return fences;
+    },
+    (client, preparedFences) => replaceNumberAs(client, ports, actor, { ...input, preparedFences }),
+  );
+}
+
+export async function changeCrossChannelConsentWithPool(
+  pool: LinkPool,
+  ports: ContinuationApiPorts,
+  actor: ContinuationActor,
+  input: ChangeCrossChannelConsentInput,
+): Promise<{ readonly replayed: boolean }> {
+  const context = input.action === 'GIVEN' ? input.claim.context : input.context;
+  requireSameAccount(actor, context);
+  return runWithPreparedFences(
+    pool,
+    ports,
+    async (client) => {
+      if (input.action !== 'REVOKED') { return []; }
+      const { rows: [row] } = await client.query<{
+        binding_id: string;
+        period_id: string | null;
+        given_consent_id: string | null;
+      }>(`
+        SELECT b.id AS binding_id,
+               (SELECT p.id FROM foundation.phone_identity_numbers p
+                 WHERE p.identity_id = b.identity_id AND p.valid_to IS NULL LIMIT 1) AS period_id,
+               (SELECT c.id FROM foundation.consent_records c
+                  JOIN foundation.legal_documents d ON d.id = c.document_id
+                 WHERE c.channel_endpoint_id = e.id
+                   AND d.purpose = 'CROSS_CHANNEL_IDENTITY'
+                   AND d.kind = 'CONSENT_FORM'
+                   AND c.action = 'GIVEN'
+                   AND c.source = 'CHANNEL'
+                   AND c.purpose = 'CROSS_CHANNEL_IDENTITY'
+                   AND NOT EXISTS (SELECT 1 FROM foundation.consent_records rev WHERE rev.supersedes_id = c.id)
+                 ORDER BY (c.document_version_id = d.current_version_id) DESC, c.occurred_at DESC, c.id DESC
+                 LIMIT 1) AS given_consent_id
+          FROM foundation.channel_endpoints e
+          JOIN foundation.endpoint_bindings b ON b.endpoint_id = e.id AND b.state = 'ACTIVE'
+         WHERE e.connection_id = $1::uuid AND e.subject = $2`,
+      [context.connectionId, context.subject]);
+      if (!row || !row.given_consent_id) { return []; }
+      const fences: RevocationPrepareInput[] = [{
+        correlationId: randomUUID(),
+        scopeKind: 'CONSENT',
+        scopeId: row.given_consent_id,
+        fenceKind: 'CONSENT_WITHDRAWN',
+        fenceValue: 'REVOKED',
+      }];
+      if (row.period_id !== null) {
+        fences.push({
+          correlationId: randomUUID(),
+          scopeKind: 'BINDING',
+          scopeId: row.binding_id,
+          fenceKind: 'REVOKED',
+          fenceValue: 'CONSENT_WITHDRAWN',
+        });
+      }
+      return fences;
+    },
+    (client, preparedFences) => changeCrossChannelConsentAs(client, ports, actor, { ...input, preparedFences }),
+  );
+}
+
+export async function recordReissueWithPool(
+  pool: LinkPool,
+  ports: ContinuationApiPorts,
+  actor: ContinuationActor,
+  input: { readonly requestId: string; readonly newOwnerClaim: ChannelClaim; readonly evidenceRef: string; readonly key: string },
+): Promise<{ readonly replayed: boolean }> {
+  if (actor.kind !== 'STAFF') { return deny('FORBIDDEN'); }
+  return runWithPreparedFences(
+    pool,
+    ports,
+    async (client) => {
+      const number = requireProof(ports.ring, input.newOwnerClaim.context, input.newOwnerClaim.proof);
+      const { rows: [period] } = await client.query<{ id: string }>(
+        `SELECT id FROM foundation.phone_identity_numbers WHERE number_digest = $1 AND digest_key_id = $2 AND valid_to IS NULL LIMIT 1`,
+        [number.digest, number.keyId],
+      );
+      if (!period) { return []; }
+      const { rows: participants } = await client.query<{ binding_id: string | null; is_isolated_new: boolean }>(`
+        SELECT b.id AS binding_id,
+               (e.connection_id = $1::uuid AND e.subject = $2 AND EXISTS (
+                 SELECT 1 FROM foundation.identity_continuations d
+                  WHERE d.isolated_binding_id = b.id AND d.outcome = 'ISOLATED' AND d.number_digest = $3
+               )) AS is_isolated_new
+          FROM foundation.channel_endpoints e
+          LEFT JOIN foundation.endpoint_bindings b ON b.endpoint_id = e.id AND b.state = 'ACTIVE'
+         WHERE (e.connection_id = $1::uuid AND e.subject = $2)
+            OR EXISTS (SELECT 1 FROM foundation.phone_identity_numbers p WHERE p.identity_id = b.identity_id
+                        AND p.valid_to IS NULL AND p.number_digest = $3 AND p.digest_key_id = $4)
+            OR EXISTS (SELECT 1 FROM foundation.identity_continuations d WHERE d.isolated_binding_id = b.id
+                        AND d.outcome = 'ISOLATED' AND d.number_digest = $3)`,
+      [input.newOwnerClaim.context.connectionId, input.newOwnerClaim.context.subject, number.digest, number.keyId]);
+
+      const fences: RevocationPrepareInput[] = [{
+        correlationId: randomUUID(),
+        scopeKind: 'NUMBER',
+        scopeId: period.id,
+        fenceKind: 'NUMBER_REISSUED',
+        fenceValue: 'REISSUED',
+      }];
+      for (const p of participants) {
+        if (p.binding_id) {
+          fences.push({
+            correlationId: randomUUID(),
+            scopeKind: 'BINDING',
+            scopeId: p.binding_id,
+            fenceKind: 'REVOKED',
+            fenceValue: 'NUMBER_REISSUED',
+          });
+        }
+      }
+      return fences;
+    },
+    async (client, preparedFences) => {
+      const { rows: [request] } = await client.query<{ city_id: string }>(
+        'SELECT city_id FROM foundation.requests WHERE id=$1', [input.requestId]);
+      if (!request) { return deny('NOT_FOUND'); }
+      if (!await ports.staffCapability.permits(client, { staffId: actor.staffId, cityId: request.city_id,
+        capability: 'requests.review' })) { return deny('FORBIDDEN'); }
+      const result = await recordReissue(client, ports, { ...input, staffId: actor.staffId, preparedFences });
+      return { replayed: result.replayed };
+    },
+  );
+}
+
+export async function completeLinkConfirmationWithPool(
+  pool: LinkPool,
+  ports: ContinuationApiPorts,
+  actor: ContinuationActor,
+  input: { readonly confirmationId: string; readonly key: string },
+): Promise<LinkConfirmationCompleteResult> {
+  if (actor.kind !== 'C') { return deny('FORBIDDEN'); }
+  return runWithPreparedFences(
+    pool,
+    ports,
+    async (client) => {
+      const { rows: [row] } = await client.query<{ new_binding_id: string | null }>(
+        `SELECT new_binding_id FROM foundation.channel_link_confirmations WHERE id = $1::uuid`,
+        [input.confirmationId],
+      );
+      if (!row?.new_binding_id) { return []; }
+      return [{
+        correlationId: randomUUID(),
+        scopeKind: 'BINDING',
+        scopeId: row.new_binding_id,
+        fenceKind: 'REVOKED',
+        fenceValue: 'CONTINUATION',
+      }];
+    },
+    (client, preparedFences) => completeLinkConfirmation(client, ports, {
+      confirmationId: input.confirmationId,
+      key: input.key,
+      context: actor.context,
+      preparedFences,
+    }),
+  );
 }

@@ -16,7 +16,7 @@ function object(value: unknown, keys: readonly string[], error: Error = new Regi
   return value as Record<string, unknown>;
 }
 
-export function readRegistryItem(value: unknown) {
+export function readCompactRequestItem(value: unknown) {
   const { createdAt, ...fields } = object(value, ['id', 'publicNumber', 'type', 'status', 'version', 'createdAt']);
   const request = decodeP05StaffRequestData(fields);
   if (!('id' in request) || typeof createdAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(createdAt)
@@ -26,17 +26,28 @@ export function readRegistryItem(value: unknown) {
   return { ...request, createdAt };
 }
 
-export function request(path: string, signal: AbortSignal, authRequest = false) {
+export function readRegistryItem(value: unknown) {
+  const { source, ...compact } = object(value, ['id', 'publicNumber', 'type', 'status', 'version', 'createdAt', 'source']);
+  const item = readCompactRequestItem(compact);
+  const { code, provider } = object(source, ['code', 'provider']);
+  if (typeof code !== 'string' || !code.trim() || (provider !== null && !channelProvider(provider))) {
+    throw new RegistryError('Некорректная запись реестра.');
+  }
+  return { ...item, source: { code, provider } };
+}
+
+export function request(path: string, signal: AbortSignal, authRequest = false, contractVersion?: 'p07-v1') {
   const headers = new Headers({ Accept: 'application/json' });
   if (authRequest) { headers.set('X-Auth-Request', '1'); }
+  if (contractVersion) { headers.set('X-CRM-Contract-Version', contractVersion); }
   return fetch(path, {
     signal, cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', redirect: 'error',
     headers,
   });
 }
 
-async function readData(path: string, signal: AbortSignal) {
-  const response = await request(path, signal);
+async function readData(path: string, signal: AbortSignal, contractVersion?: 'p07-v1') {
+  const response = await request(path, signal, false, contractVersion);
   if (response.status === 401) { throw new RegistryError('Войдите в CRM, чтобы открыть реестр.'); }
   if (response.status === 403 || response.status === 404) { throw new RegistryError('Реестр недоступен для этой учётной записи.'); }
   if (response.status === 400) { throw new RegistryError('Проверьте фильтры или начните просмотр с первой страницы.'); }
@@ -46,7 +57,7 @@ async function readData(path: string, signal: AbortSignal) {
 }
 
 export async function readRegistry(query: URLSearchParams, signal: AbortSignal) {
-  const { items, nextCursor } = object(await readData(`/api/v1/requests?${query.toString()}`, signal), ['items', 'nextCursor']);
+  const { items, nextCursor } = object(await readData(`/api/v1/requests?${query.toString()}`, signal, 'p07-v1'), ['items', 'nextCursor']);
   if (!Array.isArray(items) || items.length > 100 || (nextCursor !== null && (typeof nextCursor !== 'string'
     || nextCursor.length === 0 || nextCursor.length > 256))) {
     throw new RegistryError('Некорректная страница реестра.');
@@ -85,7 +96,7 @@ export async function searchRegistry(kind: RegistrySearchKind, query: string, si
   if (!Array.isArray(items) || items.length > 50 || typeof truncated !== 'boolean') {
     throw new RegistryError('Некорректный ответ поиска.');
   }
-  return { items: items.map(readRegistryItem), truncated };
+  return { items: items.map(readCompactRequestItem), truncated };
 }
 
 function choices(value: unknown) {
@@ -125,6 +136,9 @@ const eventLabels = {
   ChooseCallback: 'Выбран обратный звонок',
   WithdrawPhonePermission: 'Отозвано разрешение на звонки',
   CancelRequest: 'Заявка отменена',
+  BindPhoneRequestEndpoint: 'Подключён мессенджер клиента',
+  ConfirmPhoneCallback: 'Подтверждён телефонный контакт',
+  CompleteChannelLink: 'Подтверждена привязка мессенджера',
 };
 
 function cardObject(value: unknown, keys: readonly string[]) {
@@ -142,9 +156,32 @@ function channelProvider(value: unknown): value is P05ChannelProvider {
 
 function readCardChannel(value: unknown) {
   if (value === null) { return null; }
-  const { provider } = cardObject(value, ['provider']);
-  if (!channelProvider(provider)) { throw new RequestCardError('Некорректный канал заявки.'); }
-  return { provider };
+  const { provider, proofMethod, proofAt, bindingState, consentState } = cardObject(
+    value, ['provider', 'proofMethod', 'proofAt', 'bindingState', 'consentState'],
+  );
+  if (!channelProvider(provider)
+    || typeof proofMethod !== 'string' || !proofMethod.trim()
+    || !cardTimestamp(proofAt)
+    || (bindingState !== 'ACTIVE' && bindingState !== 'INACTIVE')
+    || (consentState !== 'GIVEN' && consentState !== 'REVOKED')) {
+    throw new RequestCardError('Некорректный канал заявки.');
+  }
+  return { provider, proofMethod, proofAt, bindingState, consentState } as const;
+}
+
+export type ContactAttestation = 'MANAGER_ENTERED_UNVERIFIED' | 'MANAGER_CONFIRMED_CALLBACK' | 'CLIENT_CONFIRMED';
+
+function readPhoneLink(value: unknown) {
+  if (value === null) { return null; }
+  const { activeInvitationId, contactAttestation } = cardObject(value, ['activeInvitationId', 'contactAttestation']);
+  if ((activeInvitationId !== null && (typeof activeInvitationId !== 'string' || !requestUuid.test(activeInvitationId)))
+    || (contactAttestation !== null
+      && contactAttestation !== 'MANAGER_ENTERED_UNVERIFIED'
+      && contactAttestation !== 'MANAGER_CONFIRMED_CALLBACK'
+      && contactAttestation !== 'CLIENT_CONFIRMED')) {
+    throw new RequestCardError('Некорректные данные привязки телефона.');
+  }
+  return { activeInvitationId, contactAttestation } as const;
 }
 
 function requestPath(id: string, resource: string) {
@@ -155,7 +192,7 @@ function requestPath(id: string, resource: string) {
 }
 
 async function readCardData(id: string, resource: 'card' | 'events', signal: AbortSignal) {
-  const response = await request(requestPath(id, resource), signal, resource === 'card');
+  const response = await request(requestPath(id, resource), signal, resource === 'card', resource === 'card' ? 'p07-v1' : undefined);
   if (response.status === 401) { throw new RequestCardError('Войдите в CRM, чтобы открыть заявку.'); }
   if (response.status === 403 || response.status === 404) { throw new RequestCardError('Заявка недоступна.'); }
   if (!response.ok) { throw new RequestCardError('Не удалось загрузить данные заявки.'); }
@@ -181,31 +218,44 @@ export async function readRequestCard(id: string, signal: AbortSignal) {
     return { kind: 'restricted' as const, version };
   }
 
-  const keys = ['id', 'publicNumber', 'type', 'status', 'version', 'createdAt', 'contactMode', 'provider', 'facts', 'canStartReview', 'unavailable'];
-  const hasChannel = data !== null && typeof data === 'object' && Object.hasOwn(data, 'channel');
-  if (hasChannel) { keys.push('channel'); }
-  const { createdAt, contactMode, provider, channel, facts, canStartReview, unavailable, ...fields } = cardObject(data, keys);
+  const keys = [
+    'id', 'publicNumber', 'type', 'status', 'version', 'createdAt', 'contactMode', 'provider', 'facts',
+    'canStartReview', 'unavailable', 'channel', 'callPolicy', 'contactRevisionId', 'phoneLink',
+  ];
+  const {
+    createdAt, contactMode, provider, channel, callPolicy, contactRevisionId, phoneLink,
+    facts, canStartReview, unavailable, ...fields
+  } = cardObject(data, keys);
   const card = decodeP05StaffRequestData(fields);
   const sections = cardObject(unavailable, Object.keys(unavailableSections));
   if (!('id' in card) || card.id !== id || !cardTimestamp(createdAt) || typeof canStartReview !== 'boolean'
     || (contactMode !== null && contactMode !== 'PHONE' && contactMode !== 'CHANNEL')
     || (provider !== null && !channelProvider(provider))
+    || (callPolicy !== null && callPolicy !== 'DO_NOT_CALL' && callPolicy !== 'UNSPECIFIED')
+    || (contactRevisionId !== null && (typeof contactRevisionId !== 'string' || !requestUuid.test(contactRevisionId)))
     || Object.entries(sections).some(([key, value]) => value !== 'not_ready'
-      && (value !== 'available' || (key !== 'comments' && key !== 'contactDetails')))) {
+      && (value !== 'available' || (key !== 'comments' && key !== 'contactDetails' && key !== 'messages')))) {
     throw new RequestCardError('Некорректный ответ карточки заявки.');
   }
   const etag = headers.get('X-Command-ETag');
   const csrf = headers.get('X-Command-CSRF');
   const commentCsrf = headers.get('X-Comment-CSRF');
+  const rawStaffCsrf = headers.get('X-Staff-CSRF');
   const commandEtag = etag !== null && parseP05Etag(etag) !== null ? etag : null;
+  const staffCsrf = rawStaffCsrf !== null && csrfToken.test(rawStaffCsrf) ? rawStaffCsrf : null;
   const startReview = canStartReview && commandEtag && csrf && csrfToken.test(csrf) ? { etag: commandEtag, csrf } : null;
   const commentsAvailable = sections['comments'] === 'available';
   const contactDetailsAvailable = sections['contactDetails'] === 'available';
+  const messagesAvailable = sections['messages'] === 'available';
   const addComment = commentsAvailable && commandEtag && commentCsrf && csrfToken.test(commentCsrf)
     ? { etag: commandEtag, csrf: commentCsrf } : null;
-  return { kind: 'full', ...card, createdAt, contactMode, provider, facts: readCardFacts(facts), canStartReview, startReview,
-    ...(hasChannel ? { channel: readCardChannel(channel) } : {}),
-    commentsAvailable, contactDetailsAvailable, addComment } as const;
+  return {
+    kind: 'full', ...card, createdAt, contactMode, provider, facts: readCardFacts(facts),
+    canStartReview, startReview, channel: readCardChannel(channel),
+    callPolicy, contactRevisionId, phoneLink: readPhoneLink(phoneLink),
+    commandEtag, staffCsrf,
+    commentsAvailable, contactDetailsAvailable, messagesAvailable, addComment,
+  } as const;
 }
 
 type FullCard = Extract<Awaited<ReturnType<typeof readRequestCard>>, { kind: 'full' }>;
@@ -282,6 +332,204 @@ export async function readRequestContactDetails(id: string, signal: AbortSignal)
   return { name, phone };
 }
 
+export type StaffCommandProof = { etag: string; csrf: string };
+
+async function postPhoneCommand(
+  path: string, proof: StaffCommandProof, key: string, body: Record<string, unknown>, signal: AbortSignal,
+) {
+  const lifetime = AbortSignal.any([signal, AbortSignal.timeout(panelTimeout)]);
+  const response = await fetch(path, {
+    method: 'POST', body: JSON.stringify(body), signal: lifetime,
+    cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', redirect: 'error',
+    headers: {
+      Accept: 'application/json', 'Content-Type': 'application/json',
+      'X-Auth-Request': '1', 'X-CSRF-Token': proof.csrf, 'If-Match': proof.etag, 'Idempotency-Key': key,
+    },
+  });
+  const data = await panelData(response, P05_RESPONSE_BYTES.json);
+  lifetime.throwIfAborted();
+  return data;
+}
+
+export async function confirmPhoneCallback(
+  id: string, proof: StaffCommandProof, key: string, input: { contactRevisionId: string; callRef: string }, signal: AbortSignal,
+) {
+  const data = await postPhoneCommand(requestPath(id, 'phone-callbacks/confirm'), proof, key, input, signal);
+  const { requestId, version, contactRevisionId, commandEtag, replayed } = cardObject(
+    data, ['requestId', 'version', 'contactRevisionId', 'commandEtag', 'replayed'],
+  );
+  if (requestId !== id || typeof contactRevisionId !== 'string' || !requestUuid.test(contactRevisionId)
+    || typeof commandEtag !== 'string' || parseP05Etag(commandEtag) === null || typeof replayed !== 'boolean') {
+    throw new RequestCardError('Некорректный ответ CRM.');
+  }
+  return { requestId, version: decodeP05StaffRequestData({ version }).version, contactRevisionId, commandEtag, replayed };
+}
+
+export async function issuePhoneLink(
+  id: string, proof: StaffCommandProof, key: string, input: { contactRevisionId: string; callRef: string }, signal: AbortSignal,
+) {
+  const data = await postPhoneCommand(requestPath(id, 'phone-links'), proof, key, input, signal);
+  const { invitationId, requestId, state, token, expiresAt } = cardObject(
+    data, ['invitationId', 'requestId', 'state', 'token', 'expiresAt'],
+  );
+  if (typeof invitationId !== 'string' || !requestUuid.test(invitationId) || requestId !== id
+    || state !== 'ISSUED' || typeof token !== 'string' || !cardTimestamp(expiresAt)) {
+    throw new RequestCardError('Некорректный ответ CRM.');
+  }
+  return { invitationId, requestId, state, token, expiresAt };
+}
+
+export async function cancelPhoneLink(
+  id: string, invitationId: string, proof: StaffCommandProof, key: string, input: { contactRevisionId: string }, signal: AbortSignal,
+) {
+  if (!requestUuid.test(invitationId)) { throw new RequestCardError('Некорректный идентификатор приглашения.'); }
+  const data = await postPhoneCommand(requestPath(id, `phone-links/${invitationId}/cancel`), proof, key, input, signal);
+  const { invitationId: returnedId, state, expiresAt } = cardObject(data, ['invitationId', 'state', 'expiresAt']);
+  if (returnedId !== invitationId || state !== 'REVOKED' || !cardTimestamp(expiresAt)) {
+    throw new RequestCardError('Некорректный ответ CRM.');
+  }
+  return { invitationId: returnedId, state, expiresAt };
+}
+
+export type StaffRequestMessage = {
+  id: string;
+  requestId: string;
+  authorKind: string;
+  visibility: 'CLIENT' | 'INTERNAL';
+  body: string;
+  createdAt: string;
+  requestVersion: number;
+};
+
+export async function readRequestMessages(id: string, signal: AbortSignal): Promise<StaffRequestMessage[]> {
+  const lifetime = AbortSignal.any([signal, AbortSignal.timeout(panelTimeout)]);
+  const response = await request(requestPath(id, 'messages'), lifetime);
+  const { items } = cardObject(await panelData(response, 512 * 1024), ['items']);
+  lifetime.throwIfAborted();
+  if (!Array.isArray(items) || items.length > 200) {
+    throw new RequestCardError('Некорректный ответ CRM.');
+  }
+  return items.map((item: unknown) => {
+    const {
+      id: messageId, requestId, authorKind, visibility, body, createdAt, requestVersion,
+    } = cardObject(item, ['id', 'requestId', 'authorKind', 'visibility', 'body', 'createdAt', 'requestVersion']);
+    if (
+      typeof messageId !== 'string' || !requestUuid.test(messageId)
+      || requestId !== id
+      || typeof authorKind !== 'string' || !authorKind
+      || (visibility !== 'CLIENT' && visibility !== 'INTERNAL')
+      || typeof body !== 'string' || !body.trim() || body.length > 4000
+      || !cardTimestamp(createdAt)
+    ) {
+      throw new RequestCardError('Некорректный ответ CRM.');
+    }
+    return {
+      id: messageId,
+      requestId,
+      authorKind,
+      visibility,
+      body,
+      createdAt,
+      requestVersion: decodeP05StaffRequestData({ version: requestVersion }).version,
+    };
+  });
+}
+
+export async function sendRequestMessage(
+  id: string,
+  proof: StaffCommandProof,
+  key: string,
+  input: { text: string; visibility: 'CLIENT' | 'INTERNAL' },
+  signal: AbortSignal,
+) {
+  const lifetime = AbortSignal.any([signal, AbortSignal.timeout(panelTimeout)]);
+  const response = await fetch(requestPath(id, 'messages'), {
+    method: 'POST',
+    body: JSON.stringify(input),
+    signal: lifetime,
+    cache: 'no-store',
+    credentials: 'same-origin',
+    mode: 'same-origin',
+    redirect: 'error',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'X-Auth-Request': '1',
+      'X-CSRF-Token': proof.csrf,
+      'If-Match': proof.etag,
+      'Idempotency-Key': key,
+    },
+  });
+  const data = await panelData(response, P05_RESPONSE_BYTES.json);
+  lifetime.throwIfAborted();
+  if (response.status !== 200 && response.status !== 201) {
+    throw new RequestCardError('Некорректный ответ CRM.');
+  }
+  const { messageId, replayed, requestVersion } = cardObject(data, ['messageId', 'replayed', 'requestVersion']);
+  if (typeof messageId !== 'string' || !requestUuid.test(messageId) || typeof replayed !== 'boolean') {
+    throw new RequestCardError('Некорректный ответ CRM.');
+  }
+  return {
+    messageId,
+    replayed,
+    requestVersion: decodeP05StaffRequestData({ version: requestVersion }).version,
+  };
+}
+
+export type StaffUndeliveredNotification = {
+  id: string;
+  sourceId: string;
+  purpose: string;
+  attemptKind: string;
+  state: 'FAILED' | 'UNKNOWN';
+  failureCode: string | null;
+  settledBy: string | null;
+  createdAt: string;
+  settledAt: string | null;
+};
+
+export async function readUndeliveredNotifications(
+  id: string,
+  signal: AbortSignal,
+): Promise<StaffUndeliveredNotification[]> {
+  const lifetime = AbortSignal.any([signal, AbortSignal.timeout(panelTimeout)]);
+  const response = await request(requestPath(id, 'undelivered-notifications'), lifetime);
+  const { items } = cardObject(await panelData(response, 512 * 1024), ['items']);
+  lifetime.throwIfAborted();
+  if (!Array.isArray(items) || items.length > 200) {
+    throw new RequestCardError('Некорректный ответ CRM.');
+  }
+  return items.map((item: unknown) => {
+    const {
+      id: notifId, sourceId, purpose, attemptKind, state, failureCode, settledBy, createdAt, settledAt,
+    } = cardObject(item, ['id', 'sourceId', 'purpose', 'attemptKind', 'state', 'failureCode', 'settledBy', 'createdAt', 'settledAt']);
+    if (
+      typeof notifId !== 'string' || !requestUuid.test(notifId)
+      || typeof sourceId !== 'string' || !requestUuid.test(sourceId)
+      || typeof purpose !== 'string' || !purpose
+      || typeof attemptKind !== 'string' || !attemptKind
+      || (state !== 'FAILED' && state !== 'UNKNOWN')
+      || (failureCode !== null && typeof failureCode !== 'string')
+      || (settledBy !== null && typeof settledBy !== 'string')
+      || !cardTimestamp(createdAt)
+      || (settledAt !== null && !cardTimestamp(settledAt))
+    ) {
+      throw new RequestCardError('Некорректный ответ CRM.');
+    }
+    return {
+      id: notifId,
+      sourceId,
+      purpose,
+      attemptKind,
+      state,
+      failureCode,
+      settledBy,
+      createdAt,
+      settledAt,
+    };
+  });
+}
+
 export async function startRequestReview(
   card: FullCard, proof: NonNullable<FullCard['startReview']>, key: string, signal: AbortSignal,
 ) {
@@ -322,12 +570,15 @@ export async function readRequestEvents(id: string, signal: AbortSignal) {
     if (typeof command !== 'string' || !Object.hasOwn(eventLabels, command) || !cardTimestamp(createdAt)) {
       throw new RequestCardError('Некорректная запись истории заявки.');
     }
+    const numericVersion = decodeP05StaffRequestData({ version }).version;
     const event = {
-      version: decodeP05StaffRequestData({ version }).version,
+      version: numericVersion,
       label: eventLabels[command as keyof typeof eventLabels], createdAt,
     };
     if (actorKind === 'F' || actorKind === 'STAFF') { return { ...event, actorKind }; }
-    if (actorKind === 'C' && command === 'CreateRepair' && version === 1 && channelProvider(actorChannel)) {
+    if (actorKind === 'C'
+      && ((command === 'CreateRepair' && numericVersion === 1) || (command === 'BindPhoneRequestEndpoint' && numericVersion > 1))
+      && channelProvider(actorChannel)) {
       return { ...event, actorKind, actorChannel };
     }
     throw new RequestCardError('Некорректная запись истории заявки.');

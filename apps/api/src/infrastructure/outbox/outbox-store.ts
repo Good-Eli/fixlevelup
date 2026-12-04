@@ -1,3 +1,4 @@
+import type { PoolClient } from 'pg';
 import type { DatabaseConfig } from '../database/runtime-database.js';
 import { admittedPool } from '../admission/pool-guard.js';
 import type { GuardedPool } from '../admission/pool-guard.js';
@@ -12,12 +13,54 @@ export interface OutboxLease {
   readonly generation: bigint;
   readonly attemptCount: number;
 }
+/**
+ * `DEFER` (P07-06 §4.4 п.7, M2) is the NON-terminal pause of a delivery whose channel is in
+ * `maintenance`: the row returns to `PENDING` with a later `next_attempt_at`, the increment of
+ * `attempt_count` made by `claim()` is rolled back (a pause must never spend the
+ * `OUTBOX_MAX_ATTEMPTS` budget) and `last_error_code` is left untouched.
+ */
+export type LeaseFinish = 'KEEP' | 'COMPLETE' | 'RETRY' | 'DEFER';
+
+/** The default pause of a deferred delivery (P07-06 §4.4 п.7). */
+export const OUTBOX_DEFER_DELAY_MS = 60_000;
+
 interface ClaimedRow {
   id: string; event_id: string; event_type: string; payload: unknown;
   lease_owner: string | null; lease_generation: string; attempt_count: number; status: string;
 }
 
-const maxAttempts = 3;
+export const OUTBOX_MAX_ATTEMPTS = 3;
+
+const COMPLETE_SQL = `UPDATE foundation.outbox_events
+  SET status='EXPANDED',lease_owner=NULL,lease_expires_at=NULL,last_error_code=NULL
+  WHERE id=$1 AND status='PENDING' AND lease_owner=$2 AND lease_generation=$3
+    AND lease_expires_at>clock_timestamp()`;
+
+const RETRY_SQL = `UPDATE foundation.outbox_events SET
+  status=CASE WHEN attempt_count >= $4 THEN 'FAILED' ELSE 'PENDING' END,
+  last_error_code=CASE WHEN attempt_count >= $4 THEN 'ATTEMPTS_EXHAUSTED' ELSE 'HANDLER_FAILED' END,
+  next_attempt_at=clock_timestamp()+LEAST(30000,power(2,LEAST(attempt_count-1,5))*1000)::int*interval '1 millisecond',
+  lease_owner=NULL,lease_expires_at=NULL
+  WHERE id=$1 AND status='PENDING' AND lease_owner=$2 AND lease_generation=$3
+    AND lease_expires_at>clock_timestamp()`;
+
+// Fenced like COMPLETE/RETRY. `GREATEST(0, attempt_count - 1)` undoes the claim() increment so
+// any number of maintenance pauses never reaches ATTEMPTS_EXHAUSTED; last_error_code is kept.
+const DEFER_SQL = `UPDATE foundation.outbox_events SET
+  status='PENDING',
+  attempt_count=GREATEST(0,attempt_count-1),
+  next_attempt_at=clock_timestamp()+($4::int*interval '1 millisecond'),
+  lease_owner=NULL,lease_expires_at=NULL
+  WHERE id=$1 AND status='PENDING' AND lease_owner=$2 AND lease_generation=$3
+    AND lease_expires_at>clock_timestamp()`;
+
+function deferDelayOf(value: number | undefined): number {
+  const delay = value ?? OUTBOX_DEFER_DELAY_MS;
+  if (!Number.isSafeInteger(delay) || delay < 0 || delay > 86_400_000) {
+    throw new Error('Invalid outbox defer delay');
+  }
+  return delay;
+}
 
 /** Technical queue persistence. No transport calls or arbitrary error strings. */
 export class OutboxStore {
@@ -55,7 +98,7 @@ export class OutboxStore {
         lease_generation=lease_generation+CASE WHEN attempt_count >= $4 THEN 0 ELSE 1 END,
         attempt_count=attempt_count+CASE WHEN attempt_count >= $4 THEN 0 ELSE 1 END,
         last_error_code=CASE WHEN attempt_count >= $4 THEN 'ATTEMPTS_EXHAUSTED' ELSE last_error_code END
-      FROM candidate c WHERE e.id=c.id RETURNING e.*`, [owner, [...eventTypes], leaseMs, maxAttempts]);
+      FROM candidate c WHERE e.id=c.id RETURNING e.*`, [owner, [...eventTypes], leaseMs, OUTBOX_MAX_ATTEMPTS]);
     const row = result.rows[0];
     if (!row || row.status !== 'PENDING' || !row.lease_owner) { return undefined; }
     return { id: row.id, eventId: row.event_id, eventType: row.event_type, payload: row.payload,
@@ -63,20 +106,77 @@ export class OutboxStore {
   }
 
   async complete(lease: OutboxLease): Promise<boolean> {
-    return this.fencedUpdate(lease, `UPDATE foundation.outbox_events
-      SET status='EXPANDED',lease_owner=NULL,lease_expires_at=NULL,last_error_code=NULL
-      WHERE id=$1 AND status='PENDING' AND lease_owner=$2 AND lease_generation=$3
-        AND lease_expires_at>clock_timestamp()`);
+    return this.fencedUpdate(lease, COMPLETE_SQL);
   }
 
   async retry(lease: OutboxLease): Promise<boolean> {
-    return this.fencedUpdate(lease, `UPDATE foundation.outbox_events SET
-      status=CASE WHEN attempt_count >= $4 THEN 'FAILED' ELSE 'PENDING' END,
-      last_error_code=CASE WHEN attempt_count >= $4 THEN 'ATTEMPTS_EXHAUSTED' ELSE 'HANDLER_FAILED' END,
-      next_attempt_at=clock_timestamp()+LEAST(30000,power(2,LEAST(attempt_count-1,5))*1000)::int*interval '1 millisecond',
-      lease_owner=NULL,lease_expires_at=NULL
-      WHERE id=$1 AND status='PENDING' AND lease_owner=$2 AND lease_generation=$3
-        AND lease_expires_at>clock_timestamp()`, [maxAttempts]);
+    return this.fencedUpdate(lease, RETRY_SQL, [OUTBOX_MAX_ATTEMPTS]);
+  }
+
+  async withLease<T>(
+    lease: OutboxLease,
+    work: (client: PoolClient) => Promise<{ finish: LeaseFinish; value: T; deferDelayMs?: number }>,
+    options?: { readonly minRemainingMs?: number },
+  ): Promise<{ owned: boolean; value?: T; leaseRemainingMs?: number; measuredAtMs?: number; deferred?: boolean }> {
+    if (this.closing) { return { owned: false }; }
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const keys = [lease.id, lease.owner, lease.generation.toString()];
+      const locked = await client.query(
+        "SELECT id FROM foundation.outbox_events WHERE id=$1 AND status='PENDING' AND lease_owner=$2 AND lease_generation=$3 FOR UPDATE",
+        keys,
+      );
+      const aliveRes = await client.query<{ alive: boolean }>(
+        'SELECT (lease_expires_at > clock_timestamp()) AS alive FROM foundation.outbox_events WHERE id=$1',
+        [lease.id],
+      );
+      const aliveRow = aliveRes.rows[0];
+      if (locked.rowCount !== 1 || !aliveRow?.alive) {
+        await client.query('ROLLBACK');
+        return { owned: false };
+      }
+      const { finish, value, deferDelayMs } = await work(client);
+      if (finish === 'DEFER') {
+        const res = await client.query(DEFER_SQL, [...keys, deferDelayOf(deferDelayMs)]);
+        if (res.rowCount !== 1) {
+          await client.query('ROLLBACK');
+          return { owned: false };
+        }
+        await client.query('COMMIT');
+        return { owned: true, value, deferred: true };
+      }
+      if (finish === 'COMPLETE' || finish === 'RETRY') {
+        const res = finish === 'COMPLETE'
+          ? await client.query(COMPLETE_SQL, keys)
+          : await client.query(RETRY_SQL, [...keys, OUTBOX_MAX_ATTEMPTS]);
+        if (res.rowCount !== 1) {
+          await client.query('ROLLBACK');
+          return { owned: false };
+        }
+        await client.query('COMMIT');
+        return { owned: true, value };
+      }
+      const measuredAtMs = performance.now();
+      const remRes = await client.query<{ remaining_ms: number }>(
+        `SELECT GREATEST(0, floor(extract(epoch FROM (lease_expires_at - clock_timestamp())) * 1000))::int AS remaining_ms
+         FROM foundation.outbox_events
+         WHERE id=$1 AND status='PENDING' AND lease_owner=$2 AND lease_generation=$3
+           AND lease_expires_at > clock_timestamp() + ($4::int * interval '1 millisecond')`,
+        [...keys, options?.minRemainingMs ?? 0],
+      );
+      if (remRes.rowCount !== 1 || remRes.rows[0] === undefined) {
+        await client.query('ROLLBACK');
+        return { owned: false };
+      }
+      await client.query('COMMIT');
+      return { owned: true, value, leaseRemainingMs: remRes.rows[0].remaining_ms, measuredAtMs };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   private async fencedUpdate(lease: OutboxLease, sql: string, extra: readonly number[] = []): Promise<boolean> {

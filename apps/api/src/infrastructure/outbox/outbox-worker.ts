@@ -12,7 +12,14 @@ import type { OutboxLease } from './outbox-store.js';
 import { runPreliminaryMaintenance } from '../database/preliminary-maintenance.js';
 import type { PreliminaryKeyAvailability } from '../database/preliminary-maintenance.js';
 
-export type OutboxHandler = (lease: OutboxLease, signal: AbortSignal) => Promise<void>;
+// eslint-disable-next-line @typescript-eslint/no-invalid-void-type
+export type OutboxHandler = (lease: OutboxLease, signal: AbortSignal) => Promise<void | 'SETTLED'>;
+
+export interface OutboxNotificationPort {
+  bind(store: OutboxStore): ReadonlyMap<string, OutboxHandler>;
+  sweep(pool: GuardedPool): Promise<void>;
+  readonly leaseMs?: number;
+}
 
 /** No handlers are registered in production until a real implementation exists. */
 export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
@@ -30,8 +37,9 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
 
   constructor(config: DatabaseConfig | undefined, private readonly logger: SafeLogger,
     handlers: ReadonlyMap<string, OutboxHandler> = new Map(), authorization?: ProcessAuthorization,
-    private readonly preliminaryKeys?: PreliminaryKeyAvailability) {
-    this.handlers = new Map(handlers);
+    private readonly preliminaryKeys?: PreliminaryKeyAvailability,
+    private readonly notifications?: OutboxNotificationPort) {
+    const merged = new Map(handlers);
     if (config) {
       // P05-01 §7: the worker's DB consumers exist only behind a COMPLETED
       // process admission (launcher-approved); the branded authorization
@@ -40,6 +48,11 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
       requireRuntimeAuthorization(authorization, 'WORKER', config);
       this.database = new RuntimeDatabase(config, false, authorization, 'WORKER');
       this.store = new OutboxStore(config, authorization);
+      if (notifications) {
+        for (const [eventType, handler] of notifications.bind(this.store)) {
+          merged.set(eventType, handler);
+        }
+      }
       if (authorization.admission.binding.profile === 'P07') {
         this.maintenancePool = admittedPool({ authorization, kind: 'WORKER' }, config, {
           max: 1, connectionTimeoutMillis: 1000, query_timeout: 2000, statement_timeout: 1000,
@@ -48,6 +61,7 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
         this.maintenancePool.on('error', () => { this.logger.event('intake_maintenance_unavailable'); });
       }
     }
+    this.handlers = merged;
   }
 
   onApplicationBootstrap(): void {
@@ -76,22 +90,30 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
       this.nextMaintenanceAt = Date.now() + 60_000;
       try { await runPreliminaryMaintenance(this.maintenancePool, 50, this.preliminaryKeys); }
       catch { this.logger.event('intake_maintenance_unavailable'); }
+      if (this.notifications) {
+        try { await this.notifications.sweep(this.maintenancePool); }
+        catch { this.logger.event('notification_maintenance_unavailable'); }
+      }
     }
     if (this.isClosing()) { return; }
-    const lease = await this.store.claim(this.owner, [...this.handlers.keys()]);
+    const lease = await this.store.claim(this.owner, [...this.handlers.keys()], this.notifications?.leaseMs ?? 30_000);
     if (!lease) { return; }
     // Shutdown can race the claim commit. Leave that lease to expire; never
     // execute a new handler after closing starts or mark it successful.
     if (this.isClosing() || !await this.database.ready() || this.isClosing()) { return; }
     const handler = this.handlers.get(lease.eventType);
     if (!handler) { return; }
+    // eslint-disable-next-line @typescript-eslint/no-invalid-void-type
+    let outcome: void | 'SETTLED';
     try {
-      await handler(lease, this.abort.signal);
+      outcome = await handler(lease, this.abort.signal);
     } catch {
       if (!this.isClosing() && !await this.store.retry(lease)) { this.logger.event('outbox_lease_lost'); }
       return;
     }
-    if (!this.isClosing() && !await this.store.complete(lease)) { this.logger.event('outbox_lease_lost'); }
+    if (outcome !== 'SETTLED' && !this.isClosing() && !await this.store.complete(lease)) {
+      this.logger.event('outbox_lease_lost');
+    }
   }
 
   private isClosing(): boolean { return this.closing; }

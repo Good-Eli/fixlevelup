@@ -11,6 +11,7 @@ export interface DashboardSubject extends SingleCityContext {
 
 export interface DashboardSnapshot {
   readonly id: string;
+  readonly definitionsVersion?: string;
   readonly subject: DashboardSubject;
   readonly material: DashboardMaterial;
   readonly expiresAt: number;
@@ -26,7 +27,7 @@ export class DashboardSnapshots {
   constructor(private readonly monotonicNow: () => number = () => performance.now()) {}
 
   issue(subject: DashboardSubject, material: DashboardMaterial): DashboardSnapshot {
-    return {id:randomUUID(),subject,material,expiresAt:this.monotonicNow()+TTL_MS};
+    return {id:randomUUID(),definitionsVersion:DASHBOARD_VERSION,subject,material,expiresAt:this.monotonicNow()+TTL_MS};
   }
 
   remember(snapshot: DashboardSnapshot) {
@@ -48,7 +49,7 @@ export class DashboardSnapshots {
     const snapshot = this.snapshots.get(id);
     if (!snapshot) { return undefined; }
     const owner = snapshot.subject;
-    if (owner.staffId !== subject.staffId || owner.sessionId !== subject.sessionId
+    if (snapshot.definitionsVersion !== DASHBOARD_VERSION || owner.staffId !== subject.staffId || owner.sessionId !== subject.sessionId
       || owner.cityId !== subject.cityId || owner.cityVersionId !== subject.cityVersionId || owner.timezone !== subject.timezone
       || !this.live(snapshot)) { return undefined; }
     return snapshot;

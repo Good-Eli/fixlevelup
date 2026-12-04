@@ -70,7 +70,9 @@ export interface P07Fixture {
   close(): Promise<void>;
 }
 
-export async function startP07Database(options: { readonly stopBefore?: string } = {}): Promise<P07Fixture> {
+export async function startP07Database(
+  options: { readonly stopBefore?: string; readonly runtimePoolMax?: number; readonly migratorPoolMax?: number } = {},
+): Promise<P07Fixture> {
   if (process.env['FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS'] !== '1') {
     throw new Error('P07 fixture requires FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS=1');
   }
@@ -114,9 +116,21 @@ export async function startP07Database(options: { readonly stopBefore?: string }
     } finally {
       await operator.end().catch(() => undefined);
     }
-    const migratorPool = new Pool({ ...connection, database, user: 'fixlevelup_migrator', password: migratorPassword, max: 4 });
+    const migratorPool = new Pool({
+      ...connection,
+      database,
+      user: 'fixlevelup_migrator',
+      password: migratorPassword,
+      max: options.migratorPoolMax ?? 4,
+    });
     migrator = migratorPool;
-    const runtimePool = new Pool({ ...connection, database, user: 'fixlevelup_runtime', password: runtimePassword, max: 4 });
+    const runtimePool = new Pool({
+      ...connection,
+      database,
+      user: 'fixlevelup_runtime',
+      password: runtimePassword,
+      max: options.runtimePoolMax ?? 4,
+    });
     runtime = runtimePool;
     const staffId = (await bootstrapFirstAdmin(migratorPool, {
       login: `p07-${randomBytes(12).toString('hex')}`,
@@ -311,7 +325,20 @@ export async function createConnection(db: Sql,
   await db.query(`INSERT INTO foundation.channel_connections
     (id,provider,external_connection_id,environment,state) VALUES ($1,$2,$3,$4,'ACTIVE')`,
   [id, provider, `synthetic-${provider.toLowerCase()}-${id.slice(0, 8)}`, environment]);
+  await seedConnectionControls(db, id);
   return { id, provider, environment };
+}
+
+/**
+ * P07-06a (040): every connection carries a managed control row. Seeded only when the
+ * table exists, so `stopBefore` upgrade fixtures capped before 040 keep working.
+ */
+export async function seedConnectionControls(db: Sql, connectionId: string): Promise<void> {
+  const { rows: [probe] } = await db.query<{ present: boolean }>(
+    "SELECT to_regclass('foundation.channel_connection_controls') IS NOT NULL AS present");
+  if (probe?.present !== true) { return; }
+  await db.query(`INSERT INTO foundation.channel_connection_controls (connection_id)
+    VALUES ($1) ON CONFLICT (connection_id) DO NOTHING`, [connectionId]);
 }
 
 /** One platform account of a connection. */

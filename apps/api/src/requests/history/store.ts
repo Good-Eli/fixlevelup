@@ -21,6 +21,7 @@ import type { PoolClient } from 'pg';
 import type { P07HistoryItem, P07HistoryPage } from '@fixlevelup/p03-contracts/p07';
 import { clientStatusOf } from './status.js';
 import { deny } from '../intake/errors.js';
+import { hasChannelConnectionControls } from '../intake/channel-availability.js';
 import { bindingSuccessorCtes } from '../identity/binding-successors.js';
 
 /** Page size bounds; the upper one keeps one response bounded. */
@@ -124,10 +125,14 @@ export const HISTORY_VISIBILITY_SQL = `(
     (origin.endpoint_id=$2 AND EXISTS (SELECT FROM local_walk WHERE identity_id=origin.identity_id))
     OR EXISTS (SELECT FROM cross_walk WHERE identity_id=origin.identity_id)
   )
+  AND EXISTS (SELECT FROM foundation.consent_records consent
+    WHERE consent.id=origin.consent_id
+      AND consent.purpose='REQUEST_PROCESSING'
+      AND consent.action='GIVEN'
+      AND NOT EXISTS (SELECT FROM foundation.consent_records revoked WHERE revoked.supersedes_id=consent.id))
   AND (
     origin.created_event_id IS NULL
-    OR (
-      EXISTS (SELECT FROM foundation.request_contact_attestations attestation
+    OR EXISTS (SELECT FROM foundation.request_contact_attestations attestation
         JOIN foundation.request_phone_link_challenges invitation
           ON invitation.id=attestation.invitation_id
         WHERE attestation.request_id=origin.request_id
@@ -141,15 +146,12 @@ export const HISTORY_VISIBILITY_SQL = `(
           AND invitation.consumed_event_id=origin.created_event_id
           AND invitation.consumed_proof_id=origin.proof_id
           AND invitation.consumed_endpoint_id=origin.endpoint_id)
-      AND EXISTS (SELECT FROM active_bindings bound
-        WHERE bound.id=$3 AND bound.endpoint_id=origin.endpoint_id
-          AND bound.identity_id=origin.identity_id)
-    )
   )
 )`;
 
 /** The database, not the supplied mode, determines which bases are still effective. */
-const ACTIVE_BINDINGS_SQL = `
+function activeBindingsSql(hasControls: boolean): string {
+  return `
   SELECT binding.id,binding.identity_id,binding.endpoint_id,binding.binding_version,binding.cross_channel_mode,
     CASE WHEN binding.cross_channel_mode='ALLOWED' THEN CASE
       WHEN binding.cross_channel_basis='PLATFORM_UNRESTRICTED' AND connection.provider='TG' THEN 'TG'
@@ -163,10 +165,14 @@ const ACTIVE_BINDINGS_SQL = `
   FROM foundation.endpoint_bindings binding
   JOIN foundation.channel_endpoints endpoint ON endpoint.id=binding.endpoint_id AND endpoint.state='ACTIVE'
   JOIN foundation.channel_connections connection ON connection.id=endpoint.connection_id AND connection.state='ACTIVE'
+  ${hasControls ? 'LEFT JOIN foundation.channel_connection_controls connection_ctl ON connection_ctl.connection_id=connection.id' : ''}
   LEFT JOIN foundation.consent_records consent ON consent.id=binding.cross_channel_consent_id
     AND consent.channel_endpoint_id=endpoint.id AND consent.purpose='CROSS_CHANNEL_IDENTITY'
     AND consent.source='CHANNEL' AND consent.action='GIVEN'
-  WHERE binding.state='ACTIVE'`;
+  WHERE binding.state='ACTIVE'${hasControls ? `
+    -- P07-06 §4.4 п.6: a connection in maintenance contributes no active binding.
+    AND coalesce(connection_ctl.maintenance,false)=false` : ''}`;
+}
 
 /**
  * Read under the caller's admission locks. One statement supplies one snapshot for
@@ -176,8 +182,9 @@ export async function readChannelPage(client: PoolClient, input: {
   readonly identityId: string; readonly endpointId: string; readonly mode: string;
   readonly bindingId: string; readonly position: HistoryPosition | null; readonly limit: number;
 }): Promise<P07HistoryPage> {
+  const hasControls = await hasChannelConnectionControls(client);
   const { rows: [result] } = await client.query<{ overflow: boolean; visibility: string; page: HistoryRow[] }>(`
-    WITH RECURSIVE active_bindings AS NOT MATERIALIZED (${ACTIVE_BINDINGS_SQL}),
+    WITH RECURSIVE active_bindings AS NOT MATERIALIZED (${activeBindingsSql(hasControls)}),
     root AS (
       SELECT id,binding_version,cross_basis FROM active_bindings
       WHERE id=$3 AND endpoint_id=$2 AND identity_id=$1 AND cross_channel_mode=$7

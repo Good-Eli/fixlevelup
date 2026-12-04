@@ -352,7 +352,8 @@ const material = (queues: Partial<Record<ReadyMetric, RegistryItem[]>> = {}): Da
   queues: { newRequests: [], createdToday: [], callbackRequired: [], awaitingChannel: [], readyForAssignment: [], ...queues },
   evidence: [],
 });
-const snapshotOf = (snapshotId: string, expiresAt: number): DashboardSnapshot => ({ id: snapshotId, subject, material: material(), expiresAt });
+const snapshotOf = (snapshotId: string, expiresAt: number): DashboardSnapshot =>
+  ({ id: snapshotId, definitionsVersion: DASHBOARD_VERSION, subject, material: material(), expiresAt });
 
 describe('P06 dashboard snapshots', () => {
   it('issues a 90-second snapshot bound to the exact subject', () => {

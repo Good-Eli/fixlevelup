@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url';
 const api = fileURLToPath(new URL('../', import.meta.url));
 const require = createRequire(import.meta.url);
 const prohibited = [
-  'form-session', 'requests', 'tests',
+  'form-session', 'requests', 'tests', 'channels',
+  'history', 'notifications', 'contact-tasks',
+  'files/client-files', 'files/file-restore/p07-client-restore.js',
   'files/file-access/ready-attachment.js',
   'infrastructure/admission/launcher.js', 'infrastructure/admission/registry.js',
   'infrastructure/admission/control-contour.js',

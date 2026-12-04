@@ -12,7 +12,12 @@ export type RequestFailureCode = 'INVALID_REQUEST' | 'UNPROCESSABLE' | 'NOT_FOUN
   // `LINK_SESSION_MISMATCH` is NOT here on purpose: it stays an internal journal
   // marker, so a foreign link and a missing one are indistinguishable (NOT_FOUND).
   | 'LINK_EXPIRED' | 'LINK_ALREADY_USED' | 'LINK_CLAIM_REQUIRED' | 'LINK_CONFIRMATION_REQUIRED'
-  | 'LINK_CANDIDATE_CHANGED';
+  | 'LINK_CANDIDATE_CHANGED'
+  // P07-04: history groups, invitations and client file reading (docs/P07-04-CONTRACT.md §9).
+  | 'GROUP_CONFLICT' | 'ALREADY_IN_GROUP' | 'INVITATION_INVALID' | 'INVITATION_SUPERSEDED'
+  | 'STALE_CLAIM' | 'ACCESS_LIMIT'
+  // P07-05: notifications, messages & callbacks (docs/P07-05-CONTRACT.md §8).
+  | 'CALLBACK_ALREADY_OPEN' | 'INQUIRY_ALREADY_OPEN' | 'CALLBACK_PERMISSION_LOST' | 'RESERVE_UNAVAILABLE';
 
 const STATUS: Record<RequestFailureCode, number> = {
   INVALID_REQUEST: 400, UNPROCESSABLE: 422, NOT_FOUND: 404, NOT_READY: 503, FORBIDDEN: 403,
@@ -30,6 +35,10 @@ const STATUS: Record<RequestFailureCode, number> = {
   // changed candidate version or pairing challenge is a conflict, not a retry.
   LINK_EXPIRED: 410, LINK_ALREADY_USED: 409, LINK_CLAIM_REQUIRED: 409,
   LINK_CONFIRMATION_REQUIRED: 428, LINK_CANDIDATE_CHANGED: 409,
+  GROUP_CONFLICT: 409, ALREADY_IN_GROUP: 409, INVITATION_INVALID: 404,
+  INVITATION_SUPERSEDED: 409, STALE_CLAIM: 409, ACCESS_LIMIT: 429,
+  CALLBACK_ALREADY_OPEN: 409, INQUIRY_ALREADY_OPEN: 409,
+  CALLBACK_PERMISSION_LOST: 409, RESERVE_UNAVAILABLE: 409,
 };
 
 export class RequestFailure extends HttpException {

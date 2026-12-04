@@ -21,12 +21,19 @@
  * share material with the idempotency fingerprint of a command. A leaked code digest
  * then reveals nothing about any other HMAC domain.
  */
-export type KeyPurpose = 'PAYLOAD_KEK' | 'IDEMPOTENCY_HMAC' | 'NUMBER_DIGEST' | 'PRELIMINARY_CODE_HMAC';
+/**
+ * `CLIENT_HANDLE_AEAD` (P07-04b) is a fifth, separate purpose for opaque client
+ * request handles (`v1.<keyId>.<nonce>.<ciphertext+tag>`). Retired keys carry
+ * `retiredAt` so rotation enforces the 72-hour acceptance window (Q04-7).
+ */
+export type KeyPurpose = 'PAYLOAD_KEK' | 'IDEMPOTENCY_HMAC' | 'NUMBER_DIGEST' | 'PRELIMINARY_CODE_HMAC'
+  | 'CLIENT_HANDLE_AEAD';
 
 export interface VersionedKey {
   readonly keyId: string;
   readonly purpose: KeyPurpose;
   readonly material: Buffer;
+  readonly retiredAt?: Date;
 }
 
 export type KeyringErrorCode = 'MISSING_KEY' | 'UNKNOWN_KEY' | 'INVALID_KEY_MATERIAL' | 'DOMAIN_MISMATCH';
@@ -58,12 +65,21 @@ export interface KeyringConfig {
    * purpose.
    */
   readonly activePreliminaryCodeKeyId?: string;
+  /** Active key of the CLIENT_HANDLE_AEAD purpose (P07-04b). */
+  readonly activeClientHandleKeyId?: string;
 }
 
 const KEY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$/;
 const SECRET_HEX_PATTERN = /^[0-9a-f]{64}$/;
 
-interface KeyInput { readonly keyId: string; readonly secretHex: string }
+interface KeyInput { readonly keyId: string; readonly secretHex: string; readonly retiredAt?: Date | string }
+
+function parseRetiredAt(value: Date | string | undefined): Date | undefined {
+  if (value === undefined) { return undefined; }
+  const date = value instanceof Date ? new Date(value.getTime()) : new Date(value);
+  if (!Number.isFinite(date.getTime())) { throw new KeyringError('INVALID_KEY_MATERIAL'); }
+  return date;
+}
 
 function parseKeys(purpose: KeyPurpose, inputs: readonly KeyInput[]): VersionedKey[] {
   const seen = new Set<string>();
@@ -75,7 +91,13 @@ function parseKeys(purpose: KeyPurpose, inputs: readonly KeyInput[]): VersionedK
     }
     if (seen.has(input.keyId)) { throw new KeyringError('INVALID_KEY_MATERIAL'); }
     seen.add(input.keyId);
-    keys.push({ keyId: input.keyId, purpose, material: Buffer.from(input.secretHex, 'hex') });
+    const retiredAt = parseRetiredAt(input.retiredAt);
+    keys.push({
+      keyId: input.keyId,
+      purpose,
+      material: Buffer.from(input.secretHex, 'hex'),
+      ...(retiredAt === undefined ? {} : { retiredAt }),
+    });
   }
   return keys;
 }
@@ -92,16 +114,19 @@ export function loadKeyring(input: {
   hmac: readonly KeyInput[];
   numberDigest?: readonly KeyInput[];
   preliminaryCode?: readonly KeyInput[];
+  clientHandle?: readonly KeyInput[];
   activeKekId: string;
   activeHmacKeyId: string;
   activeNumberDigestKeyId?: string;
   activePreliminaryCodeKeyId?: string;
+  activeClientHandleKeyId?: string;
 }): KeyringConfig {
   const keys = [
     ...parseKeys('PAYLOAD_KEK', input.kek),
     ...parseKeys('IDEMPOTENCY_HMAC', input.hmac),
     ...parseKeys('NUMBER_DIGEST', input.numberDigest ?? []),
     ...parseKeys('PRELIMINARY_CODE_HMAC', input.preliminaryCode ?? []),
+    ...parseKeys('CLIENT_HANDLE_AEAD', input.clientHandle ?? []),
   ];
   // Cross-purpose material reuse is forbidden: the same bytes must never
   // appear as a KEK and as an HMAC key (or twice anywhere in the ring).
@@ -123,6 +148,11 @@ export function loadKeyring(input: {
       && key.keyId === input.activePreliminaryCodeKeyId)) {
     throw new KeyringError('MISSING_KEY');
   }
+  if (input.activeClientHandleKeyId !== undefined
+    && !keys.some((key) => key.purpose === 'CLIENT_HANDLE_AEAD'
+      && key.keyId === input.activeClientHandleKeyId)) {
+    throw new KeyringError('MISSING_KEY');
+  }
   return Object.freeze({
     keys,
     activeKeyId: activeKek.keyId,
@@ -130,6 +160,8 @@ export function loadKeyring(input: {
     ...(input.activeNumberDigestKeyId === undefined ? {} : { activeNumberDigestKeyId: input.activeNumberDigestKeyId }),
     ...(input.activePreliminaryCodeKeyId === undefined
       ? {} : { activePreliminaryCodeKeyId: input.activePreliminaryCodeKeyId }),
+    ...(input.activeClientHandleKeyId === undefined
+      ? {} : { activeClientHandleKeyId: input.activeClientHandleKeyId }),
   });
 }
 
@@ -138,7 +170,8 @@ export function activeKey(ring: KeyringConfig, purpose: KeyPurpose): VersionedKe
   const target = purpose === 'PAYLOAD_KEK' ? ring.activeKeyId
     : purpose === 'IDEMPOTENCY_HMAC' ? ring.activeHmacKeyId
       : purpose === 'NUMBER_DIGEST' ? ring.activeNumberDigestKeyId
-        : ring.activePreliminaryCodeKeyId;
+        : purpose === 'PRELIMINARY_CODE_HMAC' ? ring.activePreliminaryCodeKeyId
+          : ring.activeClientHandleKeyId;
   const active = target === undefined ? undefined : ring.keys.find((key) => key.purpose === purpose && key.keyId === target);
   if (active === undefined) { throw new KeyringError('MISSING_KEY'); }
   return active;

@@ -54,6 +54,23 @@ const expectedP07Steps = [
   // P07-03b: the self-call code, the city queue, the phone invitation and the
   // attestations of a phone request.
   '20261203000200_p07_preliminary_phone_intake',
+  // P07-04a/b: history groups, invitations, visibility settings, revocation journal.
+  '20261204000100_p07_history_groups',
+  // P07-04c: client intake drafts, client files, dual-branch grants and detachments.
+  '20261204000200_p07_client_files',
+  // P07-05a: notifications, delivery attempts, reserve settings and D80 number prompts.
+  '20261205000100_p07_notifications',
+  // P07-05b: request messages, general inquiries, callbacks and reply deliveries.
+  '20261205000200_p07_messages_callback',
+  // P07-06a: connection revisions and controls, customer channel options, the offer
+  // catalog and the channel policy with their current pointers, the admin journal and
+  // the proof admission verdicts.
+  '20261206000100_p07_channel_admin_catalog',
+  // P07-06a: D capability evidence, C-tech check runs/results, C-live runs/results.
+  '20261206000200_p07_channel_evidence',
+  // P07-06a: append-only and guard triggers, ownership FKs, channels.* catalogue codes
+  // for SYSTEM ADMIN and the per-column runtime ACL.
+  '20261206000300_p07_channel_admin_acl',
 ];
 function discoverAllMigrations(): readonly string[] {
   return readdirSync(migrationRoot, { withFileTypes: true })

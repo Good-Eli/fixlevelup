@@ -45,9 +45,13 @@ function mock(...responses: Response[]) {
 }
 afterEach(() => { vi.unstubAllGlobals(); });
 
-type RegistryItem = { id: string; publicNumber: string; type: string; status: string; version: number; createdAt: string };
-const registryItem = (overrides: Partial<RegistryItem> = {}): RegistryItem => ({
+type CompactItem = { id: string; publicNumber: string; type: string; status: string; version: number; createdAt: string };
+type RegistryItem = CompactItem & { source: { code: string; provider: 'TG' | 'VK' | 'MAX' | null } };
+const compactItem = (overrides: Partial<CompactItem> = {}): CompactItem => ({
   id: REQUEST_ID, publicNumber: '1001', type: 'REPAIR', status: 'NEW', version: 1, createdAt: CREATED_AT, ...overrides,
+});
+const registryItem = (overrides: Partial<RegistryItem> = {}): RegistryItem => ({
+  ...compactItem(overrides), source: { code: 'WEB', provider: null }, ...overrides,
 });
 
 describe('P06 registry decoders', () => {
@@ -56,6 +60,7 @@ describe('P06 registry decoders', () => {
     const page = await readRegistry(new URLSearchParams({ status: 'NEW' }), signal());
     expect(page).toEqual({ items: [registryItem()], nextCursor: null });
     expect(fetch.mock.calls[0]?.[0]).toBe('/api/v1/requests?status=NEW');
+    expect(new Headers(fetch.mock.calls[0]?.[1]?.headers).get('x-crm-contract-version')).toBe('p07-v1');
   });
 
   it('rejects malformed registry pages with RegistryError', async () => {
@@ -102,9 +107,9 @@ describe('P06 registry decoders', () => {
 
 describe('P06 registry search decoder', () => {
   it('posts an exact registry search and decodes the bounded result', async () => {
-    const fetch = mock(reply({ items: [registryItem()], truncated: false }));
+    const fetch = mock(reply({ items: [compactItem()], truncated: false }));
     const result = await searchRegistry('phone', '+7 999', signal());
-    expect(result).toEqual({ items: [registryItem()], truncated: false });
+    expect(result).toEqual({ items: [compactItem()], truncated: false });
     const call = fetch.mock.calls[0];
     expect(call?.[0]).toBe('/api/v1/requests/search');
     expect(typeof call?.[0] === 'string' && call[0].includes('?')).toBe(false);
@@ -136,9 +141,9 @@ describe('P06 registry search decoder', () => {
   it('rejects a non-JSON search response and out-of-contract result shapes', async () => {
     const responses = [
       new Response('{}', { status: 200, headers: { 'content-type': 'text/plain' } }),
-      reply({ items: Array.from({ length: 51 }, () => registryItem()), truncated: false }),
+      reply({ items: Array.from({ length: 51 }, () => compactItem()), truncated: false }),
       reply({ items: [], truncated: 'no' }),
-      reply({ items: [{ ...registryItem(), extra: true }], truncated: false }),
+      reply({ items: [{ ...compactItem(), extra: true }], truncated: false }),
     ];
     mock(...responses);
     await Promise.all(responses.map(() => expect(searchRegistry('number', '1001', signal())).rejects.toBeInstanceOf(RegistryError)));
@@ -182,12 +187,14 @@ const sections = (comments: string = 'available', contactDetails: string = 'avai
 type FullCard = {
   id: string; publicNumber: string; type: string; status: string; version: number; createdAt: string; contactMode: unknown;
   provider: unknown; facts: Record<string, unknown>; canStartReview: boolean; unavailable: Record<string, unknown>;
+  channel: unknown; callPolicy: unknown; contactRevisionId: unknown; phoneLink: unknown;
 };
 const fullCard = (overrides: Partial<FullCard> = {}): FullCard => ({
   id: REQUEST_ID, publicNumber: '1001', type: 'REPAIR', status: 'NEW', version: 3,
   createdAt: CREATED_AT, contactMode: 'PHONE', provider: 'TG',
   facts: { source: null, category: null, district: null, urgency: 'URGENT', coverage: 'IN_ZONE' },
-  canStartReview: true, unavailable: sections(), ...overrides,
+  canStartReview: true, unavailable: sections(),
+  channel: null, callPolicy: null, contactRevisionId: null, phoneLink: null, ...overrides,
 });
 const cardReply = (data: unknown, headers: Record<string, string> = {}) => Response.json({ data }, { headers });
 async function readFullCard() {
@@ -203,27 +210,38 @@ describe('P06 request card decoder', () => {
   });
 
   it('decodes a full card with the exact projection and command proofs', async () => {
-    mock(cardReply(fullCard(), { 'x-command-etag': ETAG, 'x-command-csrf': CSRF, 'x-comment-csrf': COMMENT_CSRF }));
+    mock(cardReply(fullCard(), {
+      'x-command-etag': ETAG, 'x-command-csrf': CSRF, 'x-comment-csrf': COMMENT_CSRF, 'x-staff-csrf': CSRF,
+    }));
     const card = await readFullCard();
     expect(Object.keys(card).sort()).toEqual([
-      'addComment', 'canStartReview', 'commentsAvailable', 'contactDetailsAvailable', 'contactMode',
-      'createdAt', 'facts', 'id', 'kind', 'provider', 'publicNumber', 'startReview', 'status', 'type', 'version',
+      'addComment', 'callPolicy', 'canStartReview', 'channel', 'commandEtag', 'commentsAvailable',
+      'contactDetailsAvailable', 'contactMode', 'contactRevisionId', 'createdAt', 'facts', 'id', 'kind',
+      'messagesAvailable', 'phoneLink', 'provider', 'publicNumber', 'staffCsrf', 'startReview', 'status', 'type', 'version',
     ].sort());
     expect(card).toEqual({
       kind: 'full', id: REQUEST_ID, publicNumber: '1001', type: 'REPAIR', status: 'NEW', version: 3,
       createdAt: CREATED_AT, contactMode: 'PHONE', provider: 'TG',
       facts: { source: null, category: null, district: null, urgency: 'URGENT', coverage: 'IN_ZONE' },
       canStartReview: true, startReview: { etag: ETAG, csrf: CSRF },
-      commentsAvailable: true, contactDetailsAvailable: true,
+      channel: null, callPolicy: null, contactRevisionId: null, phoneLink: null,
+      commandEtag: ETAG, staffCsrf: CSRF,
+      commentsAvailable: true, contactDetailsAvailable: true, messagesAvailable: false,
       addComment: { etag: ETAG, csrf: COMMENT_CSRF },
     });
   });
 
   it('decodes the optional P07 channel projection for channel and historical requests', async () => {
-    mock(cardReply({ ...fullCard({ contactMode: 'CHANNEL', provider: 'VK' }), channel: { provider: 'VK' } }),
-      cardReply({ ...fullCard({ provider: null }), channel: null }));
-    expect(await readFullCard()).toMatchObject({ provider: 'VK', channel: { provider: 'VK' } });
-    expect(await readFullCard()).toMatchObject({ provider: null, channel: null });
+    const channel = { provider: 'VK', proofMethod: 'BOT_START', proofAt: CREATED_AT, bindingState: 'ACTIVE', consentState: 'GIVEN' };
+    const phoneLink = { activeInvitationId: OTHER_ID, contactAttestation: 'MANAGER_CONFIRMED_CALLBACK' };
+    mock(
+      cardReply(fullCard({ contactMode: 'CHANNEL', provider: 'VK', channel, callPolicy: 'DO_NOT_CALL' })),
+      cardReply(fullCard({ provider: null, channel: null, callPolicy: 'UNSPECIFIED', contactRevisionId: OTHER_ID, phoneLink })),
+    );
+    expect(await readFullCard()).toMatchObject({ provider: 'VK', channel, callPolicy: 'DO_NOT_CALL' });
+    expect(await readFullCard()).toMatchObject({
+      provider: null, channel: null, callPolicy: 'UNSPECIFIED', contactRevisionId: OTHER_ID, phoneLink,
+    });
   });
 
   it('gates startReview and addComment proofs on headers and section state', async () => {
@@ -259,10 +277,10 @@ describe('P06 request card decoder', () => {
       fullCard({ createdAt: '2026-11-27T10:00:00Z' }),
       fullCard({ contactMode: 'EMAIL' }),
       fullCard({ provider: 'WA' }),
-      { ...fullCard(), channel: { provider: 'WA' } },
-      { ...fullCard(), channel: { provider: 'TG', endpointId: OTHER_ID } },
+      { ...fullCard(), channel: { provider: 'WA', proofMethod: 'BOT_START', proofAt: CREATED_AT, bindingState: 'ACTIVE', consentState: 'GIVEN' } },
+      { ...fullCard(), channel: { provider: 'TG', proofMethod: 'BOT_START', proofAt: CREATED_AT, bindingState: 'ACTIVE', consentState: 'GIVEN', endpointId: OTHER_ID } },
       fullCard({ unavailable: { ...sections(), appointments: 'pending' } }),
-      fullCard({ unavailable: { ...sections(), messages: 'available' } }),
+      fullCard({ unavailable: { ...sections(), quotes: 'available' } }),
       fullCard({ facts: { source: null, category: null, district: null, urgency: 'SOON', coverage: 'IN_ZONE' } }),
       fullCard({ facts: { source: null, category: null, district: null, urgency: 'URGENT', coverage: 'MAYBE' } }),
     ];
@@ -355,6 +373,8 @@ const eventCases = [
   ['ChooseCallback', 'Выбран обратный звонок'],
   ['WithdrawPhonePermission', 'Отозвано разрешение на звонки'],
   ['CancelRequest', 'Заявка отменена'],
+  ['ConfirmPhoneCallback', 'Подтверждён телефонный контакт'],
+  ['CompleteChannelLink', 'Подтверждена привязка мессенджера'],
 ] as const;
 const event = (command: string, version: number) => ({ version, command, actorKind: version % 2 === 1 ? 'F' : 'STAFF', createdAt: CREATED_AT });
 
@@ -369,11 +389,16 @@ describe('P06 request events decoder', () => {
 
   it.each([['TG', 'Клиент (Telegram)'], ['VK', 'Клиент (ВКонтакте)'], ['MAX', 'Клиент (MAX)']])(
     'decodes the public provider and identifies a %s channel actor', async (actorChannel, actorLabel) => {
-      mock(reply({ items: [{ ...event('CreateRepair', 1), actorKind: 'C', actorChannel }] }));
+      mock(
+        reply({ items: [{ ...event('CreateRepair', 1), actorKind: 'C', actorChannel }] }),
+        reply({ items: [{ ...event('BindPhoneRequestEndpoint', 2), actorKind: 'C', actorChannel }] }),
+      );
       const [created] = await readRequestEvents(REQUEST_ID, signal());
       expect(created).toEqual({ version: 1, label: 'Создана заявка на ремонт', actorKind: 'C', actorChannel, createdAt: CREATED_AT });
       if (!created) { throw new Error('Missing channel event'); }
       expect(requestEventActorLabel(created)).toBe(actorLabel);
+      const [bound] = await readRequestEvents(REQUEST_ID, signal());
+      expect(bound).toEqual({ version: 2, label: 'Подключён мессенджер клиента', actorKind: 'C', actorChannel, createdAt: CREATED_AT });
     },
   );
 
@@ -409,7 +434,7 @@ const validMetrics = (): Record<string, unknown> => ({
   ...Object.fromEntries(Object.keys(unavailableMetrics).map(key => [key, { state: 'not_ready' }])),
 });
 const dashboard = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
-  snapshotId: SNAPSHOT_ID, asOf: AS_OF, definitionsVersion: 'p06-v1',
+  snapshotId: SNAPSHOT_ID, asOf: AS_OF, definitionsVersion: 'p07-v1',
   cityId: CITY_ID, cityVersionId: CITY_VERSION_ID, timezone: 'Europe/Moscow',
   localDay: { from: DAY_FROM, to: DAY_TO }, metrics: validMetrics(), ...overrides,
 });
@@ -424,7 +449,7 @@ describe('P06 dashboard decoder', () => {
     expect(data.localAsOf).toBe(localAsOf);
     expect(Object.keys(data).sort()).toEqual(['asOf', 'definitionsVersion', 'localAsOf', 'metrics', 'snapshotId', 'timezone']);
     expect(data).toEqual({
-      snapshotId: SNAPSHOT_ID, asOf: AS_OF, definitionsVersion: 'p06-v1', timezone: 'Europe/Moscow', localAsOf,
+      snapshotId: SNAPSHOT_ID, asOf: AS_OF, definitionsVersion: 'p07-v1', timezone: 'Europe/Moscow', localAsOf,
       metrics: Object.fromEntries((Object.keys(readyMetrics) as ReadyMetric[]).map(key =>
         [key, { count: 5, href: snapshotHref(SNAPSHOT_ID, key) }])),
     });
@@ -432,6 +457,7 @@ describe('P06 dashboard decoder', () => {
 
   it('rejects contract drift in versions, metrics, filters, days and time zones', async () => {
     const payloads = [
+      dashboard({ definitionsVersion: 'p06-v1' }),
       dashboard({ definitionsVersion: 'p06-v2' }),
       dashboard({ metrics: { ...validMetrics(), extra: { state: 'not_ready' } } }),
       withMetric('newRequests', { ...ready('newRequests'), state: 'not_ready' }),
