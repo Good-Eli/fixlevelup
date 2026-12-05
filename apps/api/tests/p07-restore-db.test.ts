@@ -896,7 +896,10 @@ async function populateP07_04Slice(fixture: P07Fixture, slots: PayloadKeySlots) 
   await revokeInvitation(fixture.runtime, invPorts, {
     context: a.context,
     invitationId: invC.invitationId,
-    ifMatch: String(grp.stateVersion + 1),
+    // `revokeInvitation` compares `ifMatch` with the invitation's `destination_version`,
+    // which for an EXISTING_GROUP invite is the group's `state_version` read at issue
+    // time — issuing does not bump it, only accept does.
+    ifMatch: String(grp.stateVersion),
     idempotencyKey: randomUUID(),
   });
 
@@ -1036,7 +1039,7 @@ async function archiveP07_04Slice(db: Sql) {
     (SELECT jsonb_agg(to_jsonb(n) ORDER BY n.id) FROM foundation.membership_notices n) AS notices,
     (SELECT jsonb_agg(to_jsonb(s) ORDER BY s.identity_id) FROM foundation.identity_visibility_settings s) AS settings,
     (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM foundation.identity_visibility_setting_events e) AS setting_events,
-    (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM foundation.history_group_command_results c) AS command_results,
+    (SELECT jsonb_agg(to_jsonb(c) ORDER BY c.operation, c.actor_scope, c.key_digest) FROM foundation.history_group_command_results c) AS command_results,
     (SELECT jsonb_agg(to_jsonb(u) ORDER BY u.correlation_id) FROM foundation.restore_unresolved_scopes u) AS unresolved,
     (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM foundation.client_intake_draft d) AS drafts,
     (SELECT jsonb_agg(to_jsonb(ci) ORDER BY ci.id) FROM foundation.client_file_intents ci) AS intents,
@@ -1353,7 +1356,7 @@ describe.runIf(enabled)('P07 isolated PostgreSQL archive restore', () => {
           client_file_privacy_controls: 2,
         });
         expect(await archiveP07_04Slice(restored)).toEqual(p07_04Before);
-        expect(await sqlStateOf(() => restored.query(`UPDATE foundation.identity_visibility_setting_events SET action = 'REVEALED'`))).toBe('23514');
+        expect(await sqlStateOf(() => restored.query(`UPDATE foundation.identity_visibility_setting_events SET address_visible = NOT address_visible`))).toBe('23514');
         expect(await sqlStateOf(() => restored.query(`DELETE FROM foundation.history_group_command_results`))).toBe('23514');
       } finally { await target.dispose(async () => { await restored.end(); }); }
     } finally {
