@@ -15,6 +15,11 @@ overrides:
   # Use 7.1.2: 7.1.0/7.1.1 had a Windows regression repaired in 7.1.2.
   cross-spawn: 7.1.2
   '@prisma/config@7.10.1>effect': '3.22.1'
+  # Security pin for GHSA-3924-r96c-gp9w (low), dev graph only: eslint's
+  # @eslint/config-array pulled minimatch 11.0.9. The advisory is patched in
+  # 11.0.10, a patch release inside eslint's own range, so the pin moves the
+  # single resolved copy forward instead of widening any range.
+  minimatch: 11.0.10
 
 # No dependency lifecycle scripts are approved in P01-01.1.
 ignoreScripts: true
