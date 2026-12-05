@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  body, closeAt, estimateFields, fixedFields, isClosable, minor, periodStatus, policyFields, ruleFields, sameRevision, schedule, utc,
+  body, closeAt, estimateCreateFields, estimateFields, expressThreshold, fixedFields, isClosable, minor, periodStatus, policyFields,
+  ruleFields, sameRevision, schedule, utc,
   type TemporalRevision,
 } from '../app/crm/access/p04/city-wires';
 
@@ -81,5 +82,42 @@ describe('P04-04 city editor request boundaries', () => {
     expect(isClosable({ ...current, validFrom: t3 }, t2)).toBe(false);
     expect(closeAt(current, t3, t2)).toBe(t3);
     expect(() => closeAt(current, t4, t2)).toThrow();
+  });
+  it('binds the optional estimate symptom to its own category and keeps the DTO backward compatible', () => {
+    const third = '33333333-3333-4333-8333-333333333333';
+    const categories = [{ id: first, code: 'category-a' }, { id: second, code: 'category-b' }];
+    const faults = [
+      { id: first, code: 'fault-a', name: 'Симптом A', categoryId: second },
+      { id: second, code: 'fault-b', name: 'Симптом B', categoryId: first },
+    ];
+    expect(estimateCreateFields(input({ code: 'range-qa', categoryId: first }), categories, faults))
+      .toEqual({ code: 'range-qa', categoryId: first });
+    expect(estimateCreateFields(input({ code: 'range-qa', categoryId: first, faultId: second }), categories, faults))
+      .toEqual({ code: 'range-qa', categoryId: first, faultId: second });
+    // A symptom of another category or an unknown id is refused before any request.
+    expect(() => estimateCreateFields(input({ code: 'range-qa', categoryId: first, faultId: first }), categories, faults)).toThrow();
+    expect(() => estimateCreateFields(input({ code: 'range-qa', categoryId: first, faultId: third }), categories, faults)).toThrow();
+    expect(body('estimateCreate', { code: 'range-qa', categoryId: first })).toEqual({ code: 'range-qa', categoryId: first });
+    expect(body('estimateCreate', { code: 'range-qa', categoryId: first, faultId: second }))
+      .toEqual({ code: 'range-qa', categoryId: first, faultId: second });
+  });
+  it('keeps the optional ЭКСПРЕСС threshold inside 15..1440 and omits a blank field', () => {
+    const values = { currency: 'RUB', taxDisplay: 'Tax included', roundingMode: 'HALF_UP', maxManualDeltaMinor: '0',
+      'unit-0': 'piece', 'scale-0': '0' };
+    const rows = { units: 1, priorities: 0, compatibilities: 0 };
+    expect(policyFields(input(values), rows, labels)).not.toHaveProperty('expressThresholdMinutes');
+    expect(body('policyPublish', { ...policyFields(input(values), rows, labels), ...scheduleFields }))
+      .not.toHaveProperty('expressThresholdMinutes');
+    expect(policyFields(input({ ...values, expressThresholdMinutes: '120' }), rows, labels).expressThresholdMinutes).toBe(120);
+    expect(body('policyPublish', { ...policyFields(input({ ...values, expressThresholdMinutes: '120' }), rows, labels),
+      ...scheduleFields }).expressThresholdMinutes).toBe(120);
+    expect(expressThreshold(input({ expressThresholdMinutes: '15' }))).toBe(15);
+    expect(expressThreshold(input({ expressThresholdMinutes: '1440' }))).toBe(1440);
+    expect(expressThreshold(input({}))).toBeNull();
+    // Surrounding whitespace is trimmed by the shared form reader, not accepted as digits.
+    expect(expressThreshold(input({ expressThresholdMinutes: ' 120 ' }))).toBe(120);
+    for (const bad of ['14', '1441', '0', '-1', '1.5', '1e3', '1 20']) {
+      expect(() => expressThreshold(input({ expressThresholdMinutes: bad })), bad).toThrow();
+    }
   });
 });

@@ -39,6 +39,7 @@ family('mapping', '/catalog/fault-service-mappings', [
 family('rule', '/pricing/rules', directory.filter(([action]) => ['List','Get','Create','Archive'].includes(action)));
 family('city', '/pricing/cities', [
   ['List','GET',''], ['Categories','GET','/{cityId}/categories'], ['Items','GET','/{cityId}/items'], ['Rules','GET','/{cityId}/rules'],
+  ['Faults','GET','/{cityId}/faults'],
 ]);
 family('pricing', '/pricing/readiness', [['Readiness','GET','']]);
 const stream = [['List','GET',''],['Get','GET','/{versionId}'],['Publish','POST',''],['Close','POST','/{versionId}/close'],['Replace','POST','/{versionId}/replace']];
@@ -152,6 +153,54 @@ only(() => decodeP04Query('categoryList', { kind: 'CATEGORY' }));
 only(() => decodeP04Query('cityRules', { includeArchived: 'true' }));
 only(() => decodeP04Query('itemGet', { limit: '20' }));
 
+// D114: the city-scoped symptom picker is a paged, active/published FAULT projection
+// under `pricing.read` on `{cityId}` — the same capability the CITY estimate editor has.
+const cityFault = { id, code: 'synthetic-fault', name: 'Synthetic fault', categoryId: id2 };
+const cityFaultPage = { ...page, items: [cityFault] };
+assert.deepEqual(decodeP04Data('cityFaults', cityFaultPage), cityFaultPage);
+assert.deepEqual(P04_ROUTES.cityFaults.permissions, ['pricing.read']);
+assert.equal(P04_ROUTES.cityFaults.scope, 'CITY');
+only(() => decodeP04Data('cityFaults', { ...cityFaultPage, items: [{ ...cityFault, cityId: id }] }));
+only(() => decodeP04Data('cityFaults', { ...cityFaultPage, items: [{ ...cityFault, categoryId: null }] }));
+only(() => decodeP04Data('cityFaults', { ...cityFaultPage, items: [{ ...cityFault, id: id.toUpperCase() }] }));
+
+// D114: `faultId`/`faultLabel` are optional on the estimate DTOs and on series creation,
+// so a projection written before `044` (or without a symptom) still decodes.
+const estimateIdentity = { id, code: 'synthetic-estimate', version: 1, archivedAt: null, cityId: id2, categoryId: id };
+assert.deepEqual(decodeP04Data('estimateGet', estimateIdentity), estimateIdentity);
+const estimateWithFault = { ...estimateIdentity, faultId: id2, faultLabel: 'Synthetic fault' };
+assert.deepEqual(decodeP04Data('estimateGet', estimateWithFault), estimateWithFault);
+assert.deepEqual(decodeP04Data('estimateGet', { ...estimateIdentity, faultId: null, faultLabel: null }),
+  { ...estimateIdentity, faultId: null, faultLabel: null });
+only(() => decodeP04Data('estimateGet', { ...estimateIdentity, faultId: 'not-a-uuid' }));
+assert.deepEqual(decodeP04Body('estimateCreate', { code: 'synthetic-estimate', categoryId: id }),
+  { code: 'synthetic-estimate', categoryId: id });
+assert.deepEqual(decodeP04Body('estimateCreate', { code: 'synthetic-estimate', categoryId: id, faultId: id2 }),
+  { code: 'synthetic-estimate', categoryId: id, faultId: id2 });
+only(() => decodeP04Body('estimateCreate', { code: 'synthetic-estimate', categoryId: id, faultId: 'not-a-uuid' }));
+const estimateVersion = { id, seriesId: id2, cityId: id, cityVersionId: id2, version: 1, validFrom: at, validUntil: null,
+  effectiveUntil: null, publishedAt: at, title: 'Synthetic range', currency: 'RUB', minMinor: '0', maxMinor: '1',
+  conditions: null, disclaimer: 'Not a price', sourceRef: 'fixture' };
+assert.deepEqual(decodeP04Data('estimateVersion', estimateVersion), estimateVersion);
+const estimateVersionWithFault = { ...estimateVersion, faultId: id2, faultLabel: 'Synthetic fault' };
+assert.deepEqual(decodeP04Data('estimateVersion', estimateVersionWithFault), estimateVersionWithFault);
+only(() => decodeP04Data('estimateVersion', { ...estimateVersion, faultLabel: 'Synthetic fault', faultId: 'not-a-uuid' }));
+
+// D114: the policy DTO carries the optional `expressThresholdMinutes` (15..1440, default 120).
+const policyVersion = { id, seriesId: id2, cityId: id, cityVersionId: id2, version: 1, validFrom: at, validUntil: null,
+  effectiveUntil: null, publishedAt: at, currency: 'RUB', taxDisplay: 'Included', roundingMode: 'HALF_UP', units: { unit: 0 },
+  maxManualDeltaMinor: '0', priorities: [], compatibilities: [], sourceRef: 'fixture' };
+assert.deepEqual(decodeP04Data('policyGet', policyVersion), policyVersion);
+assert.deepEqual(decodeP04Data('policyGet', { ...policyVersion, expressThresholdMinutes: 120 }),
+  { ...policyVersion, expressThresholdMinutes: 120 });
+for (const bad of [14, 1441, 120.5, '120', null]) {
+  only(() => decodeP04Data('policyGet', { ...policyVersion, expressThresholdMinutes: bad }));
+}
+assert.equal(fields(artifact.components.schemas.PolicyReplaceBody).expressThresholdMinutes.minimum, 15);
+assert.equal(fields(artifact.components.schemas.PolicyReplaceBody).expressThresholdMinutes.maximum, 1440);
+assert(!artifact.components.schemas.PolicyReplaceBody.required.includes('expressThresholdMinutes'));
+assert(!artifact.components.schemas.EstimateCreateBody.required.includes('faultId'));
+
 const sample = {
   categoryCreate: { code: 'fridges' }, modelCreate: { code: 'fridge', categoryId: id, brandId: id2 },
   itemCreate: { code: 'test-work', unit: 'unit', kind: 'WORK', categoryId: id },
@@ -161,7 +210,8 @@ const sample = {
   ruleVersionPublish: { kind: 'EVENING', title: 'Fixture', method: 'RATE', base: 'WORKS', currency: 'RUB', rateBps: 50,
     startMinute: 1200, endMinute: 30, wrapsMidnight: true, categoryIds: [id], sourceRef: 'fixture', validFrom: at },
   policyReplace: { at, sourceRef: 'fixture', currency: 'RUB', taxDisplay: 'fixture', roundingMode: 'HALF_UP', units: { unit: 0 },
-    maxManualDeltaMinor: '100', priorities: [{ ruleId: id, priority: 0 }], compatibilities: [{ leftRuleId: id, rightRuleId: id2 }] },
+    maxManualDeltaMinor: '100', priorities: [{ ruleId: id, priority: 0 }], compatibilities: [{ leftRuleId: id, rightRuleId: id2 }],
+    expressThresholdMinutes: 120 },
   estimatePublish: { validFrom: at, sourceRef: 'fixture', title: 'Fixture', currency: 'RUB', minMinor: '300', maxMinor: '500', disclaimer: 'synthetic' },
   avitoCreate: { kind: 'REVIEW', profileId: id, code: 'fixture' },
   avitoPublish: { title: 'Synthetic', sourceUrl: 'https://avito.ru/review/sample', permissionRef: 'fixture', sourceDate: '2028-02-29', excerpt: 'Synthetic text', rating: null },
@@ -180,6 +230,8 @@ for (const [op, patch] of [
   ['ruleVersionPublish',{ wrapsMidnight: false }], ['ruleVersionPublish',{ fixedMinor: '23' }],
   ['ruleVersionPublish',{ categoryIds: [id, id] }], ['ruleVersionPublish',{ rateBps: 1.5 }],
   ['policyReplace',{ validFrom: at }], ['policyReplace',{ units: {} }], ['policyReplace',{ units: { unit: -0 } }],
+  ['policyReplace',{ expressThresholdMinutes: 14 }], ['policyReplace',{ expressThresholdMinutes: 1441 }],
+  ['policyReplace',{ expressThresholdMinutes: 120.5 }], ['policyReplace',{ expressThresholdMinutes: '120' }],
   ['policyReplace',{ priorities: [{ ruleId: id, priority: 1 }, { ruleId: id, priority: 2 }] }],
   ['policyReplace',{ compatibilities: [{ leftRuleId: id, rightRuleId: id2 }, { leftRuleId: id2, rightRuleId: id }] }],
   ['estimatePublish',{ minMinor: '501' }], ['avitoCreate',{ kind: 'PROFILE' }],

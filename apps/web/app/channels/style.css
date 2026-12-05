@@ -1,0 +1,25 @@
+/* D112 · посадочная страница выбора канала: спокойный премиум-сервис без визуального шума. */
+.channels { color: #142b37; max-width: 42rem; margin: 0 auto; padding: 2rem 1rem 4rem; font: 1rem/1.55 system-ui, sans-serif; overflow-wrap: anywhere; }
+.channels header { border-bottom: .2rem solid #20675f; margin-bottom: 1.25rem; padding-bottom: .5rem; }
+.channels h1 { font-size: 1.6rem; line-height: 1.2; margin: .25rem 0 .5rem; }
+.channels h2 { font-size: 1.1rem; line-height: 1.25; margin: 0 0 .4rem; }
+.channels h3 { font-size: 1.05rem; margin: 0 0 .25rem; }
+.channels .eyebrow { color: #455763; font-weight: 650; margin: 0; font-size: .9rem; }
+.channels .intro { color: #35474f; margin: 0; }
+.channels .notice { border-left: .3rem solid #856300; background: #fffae9; padding: .7rem .8rem; margin: 1.25rem 0; }
+.channels .cards ul { list-style: none; padding: 0; margin: 0; display: grid; gap: .75rem; }
+.channels .card { border: 1px solid #afc2c7; border-radius: .45rem; padding: .9rem 1rem; background: #fbfdfc; }
+.channels .card .label { font-weight: 600; margin: 0 0 .25rem; }
+.channels .card .hint, .channels .card .actions { color: #465961; margin: 0; font-size: .95rem; }
+.channels .panel { border: 1px solid #afc2c7; border-radius: .45rem; padding: .9rem 1rem; margin: 1rem 0; }
+.channels .panel p { margin: 0 0 .5rem; color: #35474f; }
+.channels .cta { display: inline-block; font: inherit; color: #103c39; background: #edf6f3; border: 1px solid #7c9c97; border-radius: .25rem; padding: .45rem .8rem; text-decoration: none; }
+.channels .cta:focus-visible { outline: .15rem solid #20675f; outline-offset: .15rem; }
+@media (prefers-color-scheme: dark) {
+  .channels { color: #e8efee; }
+  .channels .intro, .channels .panel p, .channels .card .hint, .channels .card .actions { color: #c2cfce; }
+  .channels .card { background: #16211f; border-color: #3d5754; }
+  .channels .panel { border-color: #3d5754; }
+  .channels .notice { background: #2a2415; color: #f0e6c8; }
+  .channels .cta { color: #e8efee; background: #1d3a36; border-color: #4f7a74; }
+}

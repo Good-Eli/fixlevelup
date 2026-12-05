@@ -29,7 +29,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import type { PoolClient } from 'pg';
 import type { P07ChannelContext, P07ChannelProof, P07Environment, P07Provider } from '@fixlevelup/p03-contracts/p07';
 import { canonicalJson } from '../../infrastructure/admission/proof.js';
-import { activeKey, keyById } from '../crypto/keyring.js';
+import { activeKey, keyById, ringKeys } from '../crypto/keyring.js';
 import type { KeyringConfig } from '../crypto/keyring.js';
 import { CandidateEnvelopeError, openCandidateSnapshot, sealCandidateSnapshot } from '../crypto/channel-link-envelope.js';
 import type { CandidateSnapshot } from '../crypto/channel-link-envelope.js';
@@ -257,6 +257,28 @@ export function claimActorScope(ring: KeyringConfig, channel: Pick<P07ChannelCon
     .toString('base64url')}`;
 }
 
+/**
+ * `AC-P1-2` (§4.2 of `P07-MAX-CONTRACT`): resolve a SINGLE deep-link token to its link id.
+ *
+ * The adapter receives only the opaque token (MAX `bot_started` payload `link_<token>`),
+ * so the link id is recovered by trying every accepted `IDEMPOTENCY_HMAC` key: the token
+ * is stored ONLY as a keyed digest, and a key rotation must not make an already issued
+ * link unresolvable. A token that matches nothing is the same neutral `NOT_FOUND` a
+ * missing link gets; the link's STATE is judged by `readChannelLink`/`claimChannelLink`,
+ * never here.
+ */
+export async function resolveChannelLinkIdByToken(client: PoolClient, ring: KeyringConfig,
+  token: string): Promise<{ readonly linkId: string }> {
+  if (token.length === 0) { return deny('NOT_FOUND'); }
+  for (const key of ringKeys(ring, 'IDEMPOTENCY_HMAC')) {
+    const { rows: [row] } = await client.query<{ id: string }>(
+      `SELECT id FROM foundation.channel_link_challenges WHERE token_hash=$1`,
+      [digestOf(key.material, 'p07/link/v1', token)]);
+    if (row) { return { linkId: row.id }; }
+  }
+  return deny('NOT_FOUND');
+}
+
 /* -------------------------------------------------------------------------- */
 /* Number mask                                                                 */
 /* -------------------------------------------------------------------------- */
@@ -372,6 +394,183 @@ async function reportSessionMismatch(ports: ChannelLinkPorts,
     // Internal attempt logging must never turn a foreign link's neutral 404 NOT_FOUND
     // into an error (e.g. 503 NOT_READY) that would distinguish it from a missing link.
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* The E permits over the live channel tables (§5.2)                           */
+/* -------------------------------------------------------------------------- */
+
+const endpointPermissionsCache = new WeakMap<object, true>();
+
+/**
+ * Whether migration `044` created `foundation.channel_endpoint_permissions` in the
+ * database behind `client`. Caches only `true` per client, so a pool client opened before
+ * the migration re-checks until the table appears (the same rule as
+ * `hasChannelConnectionControls` in `channel-availability.ts`).
+ */
+export async function hasChannelEndpointPermissions(
+  client: Pick<PoolClient, 'query'>,
+): Promise<boolean> {
+  if (endpointPermissionsCache.has(client)) { return true; }
+  const { rows: [row] } = await client.query<{ present: boolean }>(
+    `SELECT pg_catalog.to_regclass('foundation.channel_endpoint_permissions') IS NOT NULL AS present`);
+  if (row?.present === true) {
+    endpointPermissionsCache.set(client, true);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The DEFAULT `ChannelLinkPorts.permits` over the live channel tables (`§5.2`).
+ *
+ * `platform` is the technical permit: the connection must be `ACTIVE` and not in
+ * maintenance (`coalesce(ctl.maintenance, false) = false`, through the pre-`040`-safe
+ * `readConnectionGate`). `optIn` is the customer's permission to be messaged, read from
+ * `foundation.channel_endpoint_permissions` when migration `044` created it:
+ *   * TG / MAX — a `DENIED` row refuses; the ABSENCE of a row means `true` (the customer
+ *     initiated the dialogue with the bot);
+ *   * VK — only an `ALLOWED` row permits; absence or `DENIED` is `false`.
+ * On a pre-`044` database (`to_regclass(...) IS NULL`) the pre-`044` behaviour is kept:
+ * `optIn = true`.
+ */
+export const channelLinkPermits: ChannelLinkPorts['permits'] = async (client, input) => {
+  const gate = await readConnectionGate(client, input.connectionId);
+  const platform = gate?.state === 'ACTIVE' && !gate.maintenance;
+  if (!await hasChannelEndpointPermissions(client)) { return { platform, optIn: true }; }
+  const { rows: [permission] } = await client.query<{ permission_state: string }>(
+    `SELECT permission_state FROM foundation.channel_endpoint_permissions WHERE endpoint_id=$1::uuid`,
+    [input.endpointId]);
+  const optIn = input.provider === 'VK'
+    ? permission?.permission_state === 'ALLOWED'
+    : permission?.permission_state !== 'DENIED';
+  return { platform, optIn };
+};
+
+/* -------------------------------------------------------------------------- */
+/* Pending intake context (channel_intake_builder_states, migration 044)       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The sealed envelope the inline-AEAD cipher of `channels/shared/inline-cipher.ts`
+ * produces (`key_id`, wrapped DEK, nonce, ciphertext, tag, AAD context). This module only
+ * STORES it in the `044` shape of `foundation.channel_intake_builder_states`; it never
+ * invents a cipher of its own.
+ */
+export interface PendingIntakeEnvelope {
+  readonly keyId: string;
+  readonly wrappedDek: Buffer;
+  readonly nonce: Buffer;
+  readonly ciphertext: Buffer;
+  readonly authTag: Buffer;
+  readonly aadContext: string;
+}
+
+/** The waiting flows that keep a proof/context between platform messages (`AC-P1-2`). */
+export type PendingIntakeStepCode = 'A1_CLAIM' | 'G1_INVITE' | 'A3_BIND';
+
+export interface PendingIntakeState {
+  readonly stateId: string;
+  readonly stepCode: PendingIntakeStepCode;
+  readonly draftId: string | null;
+  readonly envelope: PendingIntakeEnvelope;
+  readonly stateVersion: number;
+  readonly expiresAt: string;
+}
+
+const builderStatesCache = new WeakMap<object, true>();
+
+/** Whether migration `044` created `foundation.channel_intake_builder_states`. */
+export async function hasChannelIntakeBuilderStates(
+  client: Pick<PoolClient, 'query'>,
+): Promise<boolean> {
+  if (builderStatesCache.has(client)) { return true; }
+  const { rows: [row] } = await client.query<{ present: boolean }>(
+    `SELECT pg_catalog.to_regclass('foundation.channel_intake_builder_states') IS NOT NULL AS present`);
+  if (row?.present === true) {
+    builderStatesCache.set(client, true);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Stores (or versions) the pending context of `A1_CLAIM` / `G1_INVITE` / `A3_BIND` — the
+ * resolved link/invitation plus the sealed `P07ChannelProof` that must survive until
+ * `applyChannelSubmit` (or the consent/binding step), because `D106` wipes `channel_inbox`
+ * immediately. Returns `false` on a pre-`044` database, where the table does not exist and
+ * the caller must not assume a durable context.
+ */
+export async function savePendingIntakeState(client: PoolClient, input: {
+  readonly context: P07ChannelContext;
+  readonly stepCode: PendingIntakeStepCode;
+  readonly draftId?: string | null;
+  readonly envelope: PendingIntakeEnvelope;
+  readonly expiresAt: string;
+}): Promise<boolean> {
+  if (!await hasChannelIntakeBuilderStates(client)) { return false; }
+  const { rowCount } = await client.query(`
+    INSERT INTO foundation.channel_intake_builder_states
+      (id,connection_id,subject,draft_id,step_code,key_id,wrapped_dek,nonce,ciphertext,auth_tag,aad_context,
+       state_version,expires_at,updated_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,$12,pg_catalog.clock_timestamp())
+    ON CONFLICT (connection_id, subject) WHERE submitted_at IS NULL DO UPDATE SET
+      draft_id=EXCLUDED.draft_id,
+      step_code=EXCLUDED.step_code,
+      key_id=EXCLUDED.key_id,
+      wrapped_dek=EXCLUDED.wrapped_dek,
+      nonce=EXCLUDED.nonce,
+      ciphertext=EXCLUDED.ciphertext,
+      auth_tag=EXCLUDED.auth_tag,
+      aad_context=EXCLUDED.aad_context,
+      expires_at=EXCLUDED.expires_at,
+      updated_at=pg_catalog.clock_timestamp(),
+      state_version=foundation.channel_intake_builder_states.state_version + 1`,
+  [randomUUID(), input.context.connectionId, input.context.subject, input.draftId ?? null, input.stepCode,
+    input.envelope.keyId, input.envelope.wrappedDek, input.envelope.nonce, input.envelope.ciphertext,
+    input.envelope.authTag, input.envelope.aadContext, input.expiresAt]);
+  return rowCount === 1;
+}
+
+/** Reads the live pending context of this actor, if the `044` table exists. */
+export async function readPendingIntakeState(client: PoolClient, input: {
+  readonly context: P07ChannelContext;
+}): Promise<PendingIntakeState | undefined> {
+  if (!await hasChannelIntakeBuilderStates(client)) { return undefined; }
+  const { rows: [row] } = await client.query<{ id: string; step_code: string; draft_id: string | null;
+    key_id: string | null; wrapped_dek: Buffer | null; nonce: Buffer | null; ciphertext: Buffer | null;
+    auth_tag: Buffer | null; aad_context: string | null; state_version: string; expires_at: string }>(`
+    SELECT id,step_code,draft_id,key_id,wrapped_dek,nonce,ciphertext,auth_tag,aad_context,state_version,expires_at
+      FROM foundation.channel_intake_builder_states
+     WHERE connection_id=$1::uuid AND subject=$2 AND submitted_at IS NULL`,
+  [input.context.connectionId, input.context.subject]);
+  if (!row || row.key_id === null || row.wrapped_dek === null || row.nonce === null
+    || row.ciphertext === null || row.auth_tag === null || row.aad_context === null) { return undefined; }
+  return {
+    stateId: row.id,
+    stepCode: row.step_code as PendingIntakeStepCode,
+    draftId: row.draft_id,
+    envelope: { keyId: row.key_id, wrappedDek: row.wrapped_dek, nonce: row.nonce,
+      ciphertext: row.ciphertext, authTag: row.auth_tag, aadContext: row.aad_context },
+    stateVersion: Number(row.state_version),
+    expiresAt: row.expires_at,
+  };
+}
+
+/**
+ * Scrub/delete the pending context through the `044` `SECURITY DEFINER` procedure (the
+ * runtime role has no table-level `DELETE`). Returns `false` on a pre-`044` database.
+ */
+export async function clearPendingIntakeState(client: PoolClient, input: {
+  readonly context: P07ChannelContext;
+  readonly expectedVersion: number;
+  readonly mode?: 'SCRUB' | 'DELETE';
+}): Promise<boolean> {
+  if (!await hasChannelIntakeBuilderStates(client)) { return false; }
+  const { rows: [row] } = await client.query<{ cleared: boolean }>(
+    `SELECT foundation.channel_intake_builder_scrub_or_delete($1::uuid,$2::varchar,$3::bigint,$4::varchar) AS cleared`,
+    [input.context.connectionId, input.context.subject, input.expectedVersion, input.mode ?? 'SCRUB']);
+  return row?.cleared === true;
 }
 
 /* -------------------------------------------------------------------------- */

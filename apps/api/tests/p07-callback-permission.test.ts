@@ -286,46 +286,67 @@ p07DatabaseIntegration('P07-05b · callback permission, number change, binding r
     expect(auditRows).toHaveLength(1);
   });
 
-  async function seedSecondMaxEndpoint(identityId: string, tgEndpointId: string): Promise<P07ChannelContext> {
-    const maxConnId = await seedConnection(fixture, 'MAX', 'SYNTHETIC');
-    const maxEndpointId = randomUUID();
-    const maxBindingId = randomUUID();
-    const maxContext: P07ChannelContext = {
-      provider: 'MAX',
-      connectionId: maxConnId,
-      subject: `max-${randomUUID().slice(0, 8)}`,
-      displayName: 'Test Client MAX',
+  /**
+   * A SECOND endpoint of an existing identity on its own connection.
+   *
+   * `P07-ADAPTER-CORE` §4.3 (`MAX-02`) forbids Г3 on a MAX endpoint, so the "another
+   * endpoint of this identity changes the number" scenario is played on a second TG
+   * endpoint: the identity-level period still closes, while the FIRST TG binding stays
+   * ACTIVE — which is exactly the shape `[SHOULD-09]` is about.
+   */
+  async function seedSecondEndpoint(identityId: string, firstEndpointId: string,
+    provider: 'TG' | 'MAX'): Promise<P07ChannelContext> {
+    const connectionId = await seedConnection(fixture, provider, 'SYNTHETIC');
+    const endpointId = randomUUID();
+    const bindingId = randomUUID();
+    const context: P07ChannelContext = {
+      provider,
+      connectionId,
+      subject: `${provider.toLowerCase()}-${randomUUID().slice(0, 8)}`,
+      displayName: 'Test Client second endpoint',
       environment: 'SYNTHETIC',
     };
+    const mode = provider === 'TG' ? 'ALLOWED' : 'LOCAL_ONLY';
+    const basis = provider === 'TG' ? 'PLATFORM_UNRESTRICTED' : null;
     await fixture.asRuntime(async (tx) => {
       await tx.query(
         `INSERT INTO foundation.channel_endpoints (id, connection_id, subject, state) VALUES ($1, $2, $3, 'ACTIVE')`,
-        [maxEndpointId, maxConnId, maxContext.subject],
+        [endpointId, connectionId, context.subject],
       );
       await tx.query(
         `INSERT INTO foundation.endpoint_bindings
            (id, endpoint_id, identity_id, binding_version, state, cross_channel_mode, cross_channel_basis)
-         VALUES ($1, $2, $3, 1, 'ACTIVE', 'LOCAL_ONLY', NULL)`,
-        [maxBindingId, maxEndpointId, identityId],
+         VALUES ($1, $2, $3, 1, 'ACTIVE', $4, $5)`,
+        [bindingId, endpointId, identityId, mode, basis],
       );
       await tx.query(
         `INSERT INTO foundation.channel_proofs
            (id, connection_id, endpoint_id, method, number_digest, payload_sha256, sender_link_kind, issued_at, received_at, valid_until, state)
-         SELECT $1, $2, $3, 'MAX_BOT_CONTACT', p.number_digest, $4, 'MAX_BOT_HMAC',
+         SELECT $1, $2, $3, $4, p.number_digest, $5, $6,
                 clock_timestamp() - interval '1 minute', clock_timestamp() - interval '30 seconds', clock_timestamp() + interval '10 minutes', 'FRESH'
            FROM foundation.channel_proofs p
-          WHERE p.endpoint_id = $5::uuid
+          WHERE p.endpoint_id = $7::uuid
           LIMIT 1`,
-        [randomUUID(), maxConnId, maxEndpointId, createHash('sha256').update(maxEndpointId).digest('hex'), tgEndpointId],
+        [randomUUID(), connectionId, endpointId,
+          provider === 'TG' ? 'TG_CONTACT_REQUEST' : 'MAX_BOT_CONTACT',
+          createHash('sha256').update(endpointId).digest('hex'),
+          provider === 'TG' ? 'TG_USER_ID_MATCH' : 'MAX_BOT_HMAC', firstEndpointId],
       );
     });
-    return maxContext;
+    return context;
   }
 
-  it('[SHOULD-09] catches cell.id !== task.call_number_period_id on takeContactTask & readCallbackNumber when a second MAX endpoint replaces number while TG binding stays ACTIVE', async () => {
-    // 1. acc1 (TG) creates CALLBACK; acc2 (MAX) replaces number -> takeContactTask catches period mismatch
+  it('[SHOULD-09] catches cell.id !== task.call_number_period_id on takeContactTask & readCallbackNumber when a second endpoint of the same identity replaces the number while the first TG binding stays ACTIVE (MAX Г3 is refused)', async () => {
+    // 1. acc1 (TG) creates CALLBACK; acc2 (TG, same identity) replaces number -> takeContactTask catches period mismatch
     const acc1 = await seedBoundAccount(fixture, ring, keySlots, '+79995020008', { provider: 'TG' });
-    const acc2Context = await seedSecondMaxEndpoint(acc1.identityId, acc1.endpointId);
+    const acc2Context = await seedSecondEndpoint(acc1.identityId, acc1.endpointId, 'TG');
+    // §4.3 MAX-02: the MAX endpoint of the same identity cannot replace the number at all.
+    const maxContext = await seedSecondEndpoint(acc1.identityId, acc1.endpointId, 'MAX');
+    await expect(fixture.asRuntime((tx) => replaceNumber(tx,
+      { ring, keySlots, revocationJournal: journal, revocationGate: gate },
+      { expectedBindingVersion: 1,
+        newClaim: { context: maxContext, proof: makeProof(maxContext, '+79995020012') },
+        key: randomUUID() }))).rejects.toMatchObject({ code: 'IDENTITY_CONFLICT' });
 
     const cbForTake = await requestCallback(fixture.runtime, ports(), {
       context: acc1.context,
@@ -372,9 +393,10 @@ p07DatabaseIntegration('P07-05b · callback permission, number change, binding r
     expect(takeRow?.state).toBe('CANCELLED');
     expect(takeRow?.close_reason).toBe('ACCESS_LOST');
 
-    // 2. acc1b (TG) creates CALLBACK and staff takes it; acc2b (MAX) replaces number -> readCallbackNumber catches period mismatch
+    // 2. acc1b (TG) creates CALLBACK and staff takes it; acc2b (TG, same identity) replaces
+    // the number -> readCallbackNumber catches period mismatch
     const acc1b = await seedBoundAccount(fixture, ring, keySlots, '+79995020010', { provider: 'TG' });
-    const acc2bContext = await seedSecondMaxEndpoint(acc1b.identityId, acc1b.endpointId);
+    const acc2bContext = await seedSecondEndpoint(acc1b.identityId, acc1b.endpointId, 'TG');
 
     const cbForRead = await requestCallback(fixture.runtime, ports(), {
       context: acc1b.context,

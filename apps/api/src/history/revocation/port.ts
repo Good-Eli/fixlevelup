@@ -3,7 +3,55 @@
  * (docs/P07-04-CONTRACT.md §11.3, Q04-13).
  */
 import { randomUUID } from 'node:crypto';
-import { deny } from '../../requests/intake/errors.js';
+import { deny, RequestFailure } from '../../requests/intake/errors.js';
+
+/**
+ * The closed vocabulary a witness refusal may be reported with (P07-STORE §2.1:54-55).
+ *
+ * It is a literal list — not an import from `infrastructure/cloud-witness` — on purpose: the
+ * domain talks to the `RevocationJournalPort` abstraction and must not depend on the cloud
+ * adapter's module, and only these two literals are ever copied out of a port error.
+ */
+const WITNESS_REFUSAL_CODES = ['DEPENDENCY_UNAVAILABLE', 'CLOUD_WITNESS_INTEGRITY_VIOLATION'] as const;
+
+/**
+ * STORE-18 · translates a witness-port refusal into the request-domain type.
+ *
+ * `sendClientProblem` maps only `RequestFailure` codes (`client-routes.ts:417-457`), so a live
+ * cloud refusal that escaped as its own error class surfaced as a `500` instead of the
+ * contractual `503 NOT_READY` for `DEPENDENCY_UNAVAILABLE` (§2.1:54-55). EVERY
+ * `RevocationJournalPort.prepare` call site wraps the call in this helper; leaving even one
+ * bare reintroduces exactly that 500 on that route.
+ *
+ * A port that already answers the domain type is passed through UNCHANGED, so no existing
+ * behaviour is altered. The original failure is preserved for logs in SANITIZED form only: the
+ * port's closed `code` when it is one of the two allowed literals, otherwise the fixed marker
+ * `WITNESS_PORT_REFUSED`. No SDK message, endpoint, bucket, key, credential or stack is copied,
+ * and `cause` is a frozen object with that single field.
+ */
+export function revocationPrepareFailure(error: unknown): RequestFailure {
+  if (error instanceof RequestFailure) { return error; }
+  let code: unknown;
+  try {
+    code = typeof error === 'object' && error !== null
+      ? Reflect.getOwnPropertyDescriptor(error, 'code')?.value
+      : undefined;
+  } catch { code = undefined; }
+  const reason = WITNESS_REFUSAL_CODES.find((candidate) => candidate === code) ?? 'WITNESS_PORT_REFUSED';
+  const failure = new RequestFailure('DEPENDENCY_UNAVAILABLE');
+  failure.cause = Object.freeze({ reason });
+  return failure;
+}
+
+/** `prepare` with the domain mapping applied: the ONLY form a route may call. */
+export async function prepareRevocationFence(journal: RevocationJournalPort,
+  input: RevocationPrepareInput): Promise<RevocationPrepareReceipt> {
+  try {
+    return await journal.prepare(input);
+  } catch (error) {
+    throw revocationPrepareFailure(error);
+  }
+}
 
 export type RevocationScopeKind =
   | 'MEMBERSHIP'
@@ -169,7 +217,10 @@ export async function runWithRevocationFence<T>(
 ): Promise<T> {
   const correlationId = randomUUID();
   if (journal) {
-    await journal.prepare({ ...prep, correlationId });
+    // P2-N5: this helper is a fence path the contract names, so it MUST use the same mapping
+    // as every route. A bare `journal.prepare` here would resurrect the original 500 on any
+    // future caller, even though all current call sites go through `prepareRevocationFence`.
+    await prepareRevocationFence(journal, { ...prep, correlationId });
   }
   const state = { rolledBack: false };
   const markRolledBack = () => {
@@ -185,7 +236,13 @@ export async function runWithRevocationFence<T>(
     throw error;
   }
   if (journal) {
-    await journal.commit(correlationId, correlationId);
+    try {
+      await journal.commit(correlationId, correlationId);
+    } catch (error) {
+      // A refused COMMIT is an off-site refusal of a fence that is already prepared, so it is
+      // the same closed `DEPENDENCY_UNAVAILABLE` — never the adapter's own error type.
+      throw revocationPrepareFailure(error);
+    }
   }
   return result;
 }

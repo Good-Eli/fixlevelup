@@ -42,6 +42,8 @@ const EXCLUDED = [
   'infrastructure/admission/launcher', // launcher-side supervision (test/operator contour)
   'infrastructure/admission/registry', // control-DB launch registry
   'infrastructure/admission/control-contour', // control contour provisioning
+  'infrastructure/cloud-witness', // P07-STORE cloud witness client & CRM controller (isolated T only)
+  'bootstrap/t-main', // the T bootstrap entry point that mounts that subtree
 ] as const;
 const EXCLUDED_DIRECTORIES = new Set([
   'form-session',
@@ -51,6 +53,7 @@ const EXCLUDED_DIRECTORIES = new Set([
   'notifications',
   'contact-tasks',
   'files/client-files',
+  'infrastructure/cloud-witness',
 ]);
 
 /** The canonical P05 route surface, derived from the shared contract (16 routes). */
@@ -138,6 +141,8 @@ describe('P05 release composition boundary (static, clean override build)', () =
       'crm/preliminary-intakes/:id/cancel', 'crm/phone-intakes',
       'requests/:id/phone-callbacks/confirm', 'requests/:id/phone-links', 'requests/:id/phone-links/:invitationId/cancel',
       'channel-connections', 'customer-channel-options', 'public/customer-channels',
+      // P07-STORE: the cloud witness CRM surface is isolated T only.
+      '/api/v1/admin/cloud-witness', 'cloud-witness',
     ]) {
       const hits = sources.filter(({ text }) => text.includes(route)).map(({ path }) => path);
       expect({ route, hits }).toEqual({ route, hits: [] });
@@ -156,6 +161,8 @@ describe('P05 release composition boundary (static, clean override build)', () =
       'FormSessionController', 'RequestIntakeController', 'REQUEST_INTAKE_HTTP', 'FormSessionService',
       'ChannelAdminController', 'PublicCustomerChannelsController', 'ClientHistoryController',
       'createWorkerNotificationPort', 'createNotificationHandlers',
+      // P07-STORE: neither the controller nor its exception filter may be registered in R.
+      'CloudWitnessController', 'CloudWitnessExceptionFilter',
     ]) {
       expect(appModule).not.toContain(marker);
       expect(factories).not.toContain(marker);

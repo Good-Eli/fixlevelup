@@ -5,6 +5,7 @@ import { readSingleCityContext } from '../../settings/geography/city-context.js'
 import { resolveReferenceForUse } from '../../settings/configuration/references.js';
 import { requestBasisSql } from '../registry/basis.js';
 import { deny } from './errors.js';
+import type { OfferBasis, RequestOffers } from '../../common/request-offers.js';
 
 export async function dbClock(client: PoolClient): Promise<Date> {
   const { rows: [row] } = await client.query<{ now: Date }>('SELECT clock_timestamp() AS now');
@@ -92,20 +93,9 @@ export async function activeReference(client: PoolClient, type: 'REQUEST_SOURCE'
   } catch { return deny('CONFLICT'); }
 }
 
-export interface OfferBasis {
-  readonly provider: P05ChannelSelection['provider'];
-  readonly catalogVersionId: string;
-  readonly optionVersionId: string;
-  readonly purpose: 'REQUEST_CONFIRMATION';
-  readonly basisId: string;
-  readonly validUntil: Date;
-}
-/** Only composition T supplies this port. Writers and this read share the
- * source's transaction fence, acquired separately from the authoritative read. */
-export interface RequestOffers {
-  lock(client: PoolClient): Promise<void>;
-  validateNewOffer(client: PoolClient, choice: P05ChannelSelection): Promise<OfferBasis>;
-}
+// P07-ADAPTER-CORE §1.4: the port contract lives in the R-safe `common/` layer so the
+// administrative contour implements it without importing `src/requests`.
+export type { OfferBasis, RequestOffers } from '../../common/request-offers.js';
 
 export async function confirmOffer(client: PoolClient, port: RequestOffers | undefined, choice: P05ChannelSelection): Promise<OfferBasis> {
   if (!port) { return deny('CHANNEL_NOT_READY'); }

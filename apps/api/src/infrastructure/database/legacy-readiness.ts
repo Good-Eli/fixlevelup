@@ -1,5 +1,63 @@
 import type { Client, QueryResultRow } from 'pg';
 import { P04_CAPABILITIES } from '../../authz/capability.js';
+import {
+  P07_043_FUNCTIONS, P07_043_TABLES, P07_044_FUNCTIONS, P07_044_TABLES,
+  P07_POST_04_FUNCTIONS, P07_POST_04_TABLES,
+} from './p07-profile-catalog.js';
+
+/**
+ * A SQL predicate that is `true` only when EVERY artifact of migration `044` is absent.
+ *
+ * Used by the historical `043` catalog pin: `044` rewrites the body of
+ * `request_effect_guard()`, adds the `action` column of `channel_binding_consent_changes`
+ * and the D114 pricing columns, so its additive deltas move the measured catalog metadata.
+ * A sentinel-only probe would admit a PARTIALLY applied `044` (six tables, ten functions).
+ */
+function absent044ArtifactsSql(): string {
+  const parts: string[] = [...new Set(P07_044_TABLES)]
+    .map((table) => `to_regclass('foundation.${table}') IS NULL`);
+  parts.push(...[...new Set(P07_044_FUNCTIONS)]
+    .map((fn) => `to_regprocedure('foundation.${fn}()') IS NULL`));
+  // The `044` column deltas belong to the same generation: a schema that already carries
+  // them is not the historical snapshot even if a table was dropped again.
+  for (const [table, column] of [
+    ['channel_binding_consent_changes', 'action'],
+    ['public_price_estimate_series', 'fault_id'],
+    ['pricing_policy_versions', 'express_threshold_minutes'],
+  ] as const) {
+    parts.push(`NOT EXISTS (SELECT 1 FROM pg_attribute
+      WHERE attrelid = to_regclass('foundation.${table}') AND attname = '${column}' AND NOT attisdropped)`);
+  }
+  return parts.join('\n        AND ');
+}
+
+/**
+ * A SQL predicate that is `true` only when EVERY artifact of `038..044` is absent.
+ *
+ * The `P07_035_CATALOG_PIN` branch admits a PRE-P07-05 schema, so it must exclude the whole
+ * `038..044` range: probing just a couple of sentinels would let a partially applied `043`
+ * (or `044`, or `038..042`) pass, which is exactly what §7.1 forbids. The lists come from the
+ * same registries the profile probe uses, so a new migration cannot silently escape this predicate.
+ */
+function absentArtifactsSql(): string {
+  const tables = [...P07_POST_04_TABLES, ...P07_043_TABLES, ...P07_044_TABLES];
+  const functions = [...P07_POST_04_FUNCTIONS, ...P07_043_FUNCTIONS, ...P07_044_FUNCTIONS];
+  const parts: string[] = [
+    ...new Set(tables),
+  ].map((table) => `to_regclass('foundation.${table}') IS NULL`);
+  parts.push(...[...new Set(functions)].map((fn) => `to_regprocedure('foundation.${fn}()') IS NULL`));
+  // §7.1: the contract names the predicate EXACTLY as `code LIKE 'cloud.witness.%'`, not as an
+  // enumeration of the two seeded codes. The prefix form is strictly wider and therefore
+  // fail-closed: a partially applied `043` that already inserted any future `cloud.witness.*`
+  // row can never pass the pre-P07-05 branch by hiding behind an unknown code.
+  parts.push(`NOT EXISTS (SELECT 1 FROM foundation.permissions WHERE code LIKE 'cloud.witness.%')`);
+  // The `channels.*` admin guard belongs to `042` and is checked by the historical branch too.
+  parts.push("to_regprocedure('foundation.channel_role_permissions_admin_only_guard()') IS NULL");
+  parts.push(`NOT EXISTS (SELECT 1 FROM foundation.permissions WHERE code LIKE 'channels.%')`);
+  // The `044` column deltas are not visible through a table name.
+  parts.push(`(${absent044ArtifactsSql()})`);
+  return parts.join('\n        AND ');
+}
 
 const S3_SETTINGS_PIN = '5d51e88aaf1d3b95476e6576d1fad431554816446dc5799445b03819e0599574';
 // Includes the migration-024 request_role_grant_guard trigger/function measured in the isolated S3 lab.
@@ -7,15 +65,25 @@ const S3_CATALOG_PIN = 'a1400f3e7e922fedeee48fac1cc409937869bd6311d4f451cf9fb78f
 /**
  * The SAME measurement on a P07 schema.
  *
- * `P07_CATALOG_PIN` covers the full P07 schema through P07-06 (`040–042`), where
+ * `P07_CATALOG_PIN` covers the full P07 schema through P07-ADAPTER-CORE (`044`), where
  * `20261206000300_p07_channel_admin_acl` adds `channel_role_permissions_admin_only_guard`
  * on `role_permissions` in addition to migration 035's derived-only storage ban trigger
- * (§3, O4). `P07_035_CATALOG_PIN` covers the pre-P07-05/06 P07-04 snapshot at migration
- * 035 (admitted only when `channel_role_permissions_admin_only_guard`, `channels.*`
- * permissions, and `identity_notification_settings` are absent). An S3 database still
- * matches only `S3_CATALOG_PIN`, and neither family can be admitted by the other's value.
+ * (§3, O4), `20261207000100_p07_cloud_event_witness` adds
+ * `cloud_witness_role_permissions_admin_only_guard` plus the two `cloud.witness.*` rows, and
+ * `20261208000100_p07_channel_adapter_runtime` adds the D114 estimate-fault/express-threshold
+ * columns and replaces both pricing guards. `P07_043_CATALOG_PIN` is the historical 043
+ * snapshot, admitted only while the `044` generation is genuinely absent. `P07_035_CATALOG_PIN`
+ * covers the pre-P07-05/06 P07-04 snapshot at migration 035 (admitted only when both admin-only
+ * guards, `channels.*`/`cloud.witness.*` permissions, the whole `038..044` object set and
+ * `identity_notification_settings` are absent). There is deliberately NO `042` pin: a `042`
+ * database predates `043`, so it must not be admitted as catalog-management-ready for the `P07`
+ * profile (§7.1) — the only historical snapshots admitted are the ones the contract names.
+ * An S3 database still matches only `S3_CATALOG_PIN`, and neither family can be admitted by the
+ * other's value.
  */
-const P07_CATALOG_PIN = '07c161c69774c2c4d01174e5c6e008eb1ac430a6c3645d3d0134ed4f08bf0ecf';
+const P07_CATALOG_PIN = '5682cbec61fe2446c39071ed71efa8e9d90396852c0185ebf0c8fd9af9413bae';
+/** The historical 043 snapshot, admitted only when the `044` adapter-runtime objects are absent. */
+const P07_043_CATALOG_PIN = 'ab985263859090f8f25cac78ce933e7055873120d86bc539a5a8b901c0195de2';
 const P07_035_CATALOG_PIN = '2422a61db8856ae0bbe2c2471a752267fb7e090f1f62e70abb8dfd27f945d2fc';
 
 export interface ReadinessRow {
@@ -668,11 +736,21 @@ export class LegacyReadinessProbes {
     }
     if (this.schemaProfile !== 'P07') { return false; }
     if (m.metadata === P07_CATALOG_PIN) { return true; }
+    if (m.metadata === P07_043_CATALOG_PIN) {
+      // The 043 snapshot is admitted only while `044` is genuinely absent.
+      const { rows: [preAdapter] } = await this.client.query<{ p07_store_only: boolean }>(
+        `SELECT (${absent044ArtifactsSql()}) AS p07_store_only`,
+      );
+      return preAdapter?.p07_store_only === true;
+    }
     if (m.metadata !== P07_035_CATALOG_PIN) { return false; }
     const { rows: [postCheck] } = await this.client.query<{ p07_04_only: boolean }>(
-      `SELECT (to_regprocedure('foundation.channel_role_permissions_admin_only_guard()') IS NULL
-        AND NOT EXISTS (SELECT 1 FROM foundation.permissions WHERE code LIKE 'channels.%')
-        AND to_regclass('foundation.identity_notification_settings') IS NULL) AS p07_04_only`,
+      // The historical fallback is admitted ONLY when EVERY artifact of `038..043` is absent.
+      // Probing just a couple of sentinels would let a PARTIALLY applied `043` (or `038..042`)
+      // pass through this branch, which is exactly what §7.1 forbids. The table and function
+      // lists are generated from the same registries the profile probe uses, so a future
+      // migration cannot forget to extend this predicate.
+      `SELECT (${absentArtifactsSql()}) AS p07_04_only`,
     );
     return postCheck?.p07_04_only === true;
   }

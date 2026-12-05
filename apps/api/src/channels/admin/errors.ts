@@ -2,6 +2,16 @@ import { HttpException } from '@nestjs/common';
 import type { ChannelEvidenceFailure, ReadinessBlocker } from './types.js';
 
 /**
+ * P07-ADAPTER-CORE §1.4 (`AC-P0-1`, `CS-3`): the administrative contour re-exports the shared
+ * `RequestFailure` of the R-safe `common/` layer. Both `channels/admin` and
+ * `requests/intake/errors.ts` point at the SAME class, so `error instanceof RequestFailure`
+ * holds on either side while `channels/admin` never imports the release-prohibited
+ * `src/requests` subtree.
+ */
+export { RequestFailure, deny } from '../../common/request-failure.js';
+export type { RequestFailureCode } from '../../common/request-failure.js';
+
+/**
  * P07-ADM refusal codes (docs/P07-06-CONTRACT.md §7). They are deliberately NOT part of
  * `RequestFailureCode`: the administrative contour never mixes its codes with the request
  * domain. The class extends `HttpException` so that `AuthorizationService.transaction()`

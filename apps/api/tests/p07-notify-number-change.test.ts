@@ -18,6 +18,7 @@ import {
   type EvaluateNumberPromptPorts,
 } from '../src/notifications/index.js';
 import { changeCrossChannelConsent, replaceNumber } from '../src/requests/identity/number-change.js';
+import { actorOf, replaceNumberWithPool } from '../src/requests/identity/api.js';
 import { normalizeE164, numberDigest } from '../src/requests/identity/number.js';
 import { RequestFailure } from '../src/requests/intake/errors.js';
 import {
@@ -477,14 +478,55 @@ p07DatabaseIntegration('P07-05a · D79/D80 Stale-number prompt lifecycle', () =>
       expect(p2).not.toBeNull();
       if (!p1 || !p2) { throw new Error('Expected prompts'); }
 
-      // Case 1: OPEN prompt + different number (phone3) -> Tx 1 sets DISMISSED, Tx 2 runs Г3 replaceNumber
+      // Case 1: OPEN prompt + DIFFERENT number on MAX -> §4.3 MAX-02: the prompt is
+      // DISMISSED, Step B never runs, and the answer carries the calm new-profile hint.
+      // Г3 is impossible on MAX (`replaceNumber` refuses it), so `replaced` is `false`.
+      const maxChangesBefore = await fixture.runtime.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM foundation.identity_number_changes WHERE endpoint_id = $1::uuid`,
+        [max1.endpointId],
+      );
       const res1 = await confirmNumberPrompt(fixture.runtime, { ...evalPorts, gate, revocationJournal: journal }, {
         context: max1.context,
         promptId: p1.promptId,
         proof: freshProofAfterReplace(max1.context, phone3),
       });
-      expect(res1.state).toBe('DISMISSED');
-      expect('replaced' in res1 && res1.replaced).toBe(true);
+      expect(res1).toEqual({
+        promptId: p1.promptId,
+        state: 'DISMISSED',
+        replaced: false,
+        replayed: false,
+        maxNewProfileHint: true,
+      });
+      // No Step B: the MAX endpoint still stands for the old number and no number-change
+      // row / new period was written for it.
+      const maxChangesAfter = await fixture.runtime.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM foundation.identity_number_changes WHERE endpoint_id = $1::uuid`,
+        [max1.endpointId],
+      );
+      expect(maxChangesAfter.rows[0]?.count).toBe(maxChangesBefore.rows[0]?.count);
+      expect(maxChangesAfter.rows[0]?.count).toBe('0');
+      // The MAX binding keeps the version the GIVEN consent of `attachEndpoint` produced
+      // (1 -> 2): Step B never touched it.
+      const { rows: [max1Binding] } = await fixture.runtime.query<{ binding_version: number }>(
+        `SELECT binding_version FROM foundation.endpoint_bindings
+          WHERE endpoint_id = $1::uuid AND state = 'ACTIVE'`, [max1.endpointId]);
+      expect(max1Binding?.binding_version).toBe(2);
+      // The domain barrier itself: Г3 is refused for a MAX endpoint, both entry points.
+      await expect(fixture.asRuntime((client) => replaceNumber(client,
+        { ring, keySlots, revocationGate: gate, revocationJournal: journal }, {
+          expectedBindingVersion: 2,
+          newClaim: { context: max1.context, proof: freshProofAfterReplace(max1.context, phone4) },
+          key: randomUUID(),
+        }))).rejects.toSatisfy((err: unknown) =>
+        err instanceof RequestFailure && err.code === 'IDENTITY_CONFLICT' && err.getStatus() === 409);
+      await expect(replaceNumberWithPool(fixture.runtime,
+        { ring, keySlots, activityPolicy: () => ({ inactivityDays: 180, absoluteMonths: 24, months: 24,
+          revision: 'p07-05-test' }), revocationGate: gate, staffCapability: {
+          permits: () => Promise.resolve(false) } },
+        actorOf(max1.context), { expectedBindingVersion: 2,
+          newClaim: { context: max1.context, proof: freshProofAfterReplace(max1.context, phone4) },
+          key: randomUUID() })).rejects.toSatisfy((err: unknown) =>
+        err instanceof RequestFailure && err.code === 'IDENTITY_CONFLICT');
 
       const { rows: [p1Row] } = await fixture.runtime.query<{ state: string }>(
         `SELECT state FROM foundation.endpoint_number_prompts WHERE id = $1::uuid`,
@@ -492,13 +534,13 @@ p07DatabaseIntegration('P07-05a · D79/D80 Stale-number prompt lifecycle', () =>
       );
       expect(p1Row?.state).toBe('DISMISSED');
 
-      // Case 2: On already DISMISSED prompt (after re-evaluating p2? Note: p1's Г3 superseded phone2 -> phone3, so evaluate p2 for phone3 first)
-      const p2New = await fixture.asRuntime((client) => evaluateNumberPrompt(client, evalPorts, max2.endpointId));
-      expect(p2New).not.toBeNull();
-      if (!p2New) { throw new Error('Expected p2New'); }
+      // Case 2: an ALREADY DISMISSED prompt on MAX answers the same calm result with
+      // `replayed: true` and issues no second audit/UPDATE (§4.3 MAX-02, D80 idempotency).
+      // The MAX prompt is never replaced now, so the SAME prompt row is used — that is the
+      // exact state a retry of the button reaches.
       await dismissNumberPrompt(fixture.runtime, { gate }, {
         context: max2.context,
-        promptId: p2New.promptId,
+        promptId: p2.promptId,
       });
 
       const { rows: [beforeAudit] } = await fixture.runtime.query<{ count: string }>(
@@ -506,17 +548,23 @@ p07DatabaseIntegration('P07-05a · D79/D80 Stale-number prompt lifecycle', () =>
            FROM foundation.audit_logs
           WHERE operation = 'P07_NUMBER_PROMPT_DISMISSED'
             AND details->>'promptId' = $1`,
-        [p2New.promptId],
+        [p2.promptId],
       );
       expect(Number(beforeAudit?.count)).toBe(1);
 
       const res2 = await confirmNumberPrompt(fixture.runtime, { ...evalPorts, gate, revocationJournal: journal }, {
         context: max2.context,
-        promptId: p2New.promptId,
+        promptId: p2.promptId,
         proof: freshProofAfterReplace(max2.context, phone4),
       });
-      expect(res2.state).toBe('DISMISSED');
-      expect('replaced' in res2 && res2.replaced).toBe(true);
+      // Already DISMISSED on MAX: the same calm answer, marked as a replay (§4.3 MAX-02).
+      expect(res2).toEqual({
+        promptId: p2.promptId,
+        state: 'DISMISSED',
+        replaced: false,
+        replayed: true,
+        maxNewProfileHint: true,
+      });
 
       // No extra P07_NUMBER_PROMPT_DISMISSED audit/UPDATE was issued
       const { rows: [afterAudit] } = await fixture.runtime.query<{ count: string }>(
@@ -524,7 +572,7 @@ p07DatabaseIntegration('P07-05a · D79/D80 Stale-number prompt lifecycle', () =>
            FROM foundation.audit_logs
           WHERE operation = 'P07_NUMBER_PROMPT_DISMISSED'
             AND details->>'promptId' = $1`,
-        [p2New.promptId],
+        [p2.promptId],
       );
       expect(Number(afterAudit?.count)).toBe(1);
     });
@@ -593,6 +641,11 @@ p07DatabaseIntegration('P07-05a · D79/D80 Stale-number prompt lifecycle', () =>
         throw new Error('Expected prompt');
       }
 
+      /*
+       * §4.3 MAX-02: a DIFFERENT number on the MAX endpoint never starts Step B, so this
+       * answer must NOT prepare a single revocation fence — that is the "zero hanging
+       * PREPARED rows" half of the invariant, now asserted for the refused path.
+       */
       const confirmKey = randomUUID();
       const confirmProof = freshProofAfterReplace(maxEp.context, phone3);
       const res = await confirmNumberPrompt(fixture.runtime, { ...evalPorts, revocationJournal: journal }, {
@@ -601,19 +654,37 @@ p07DatabaseIntegration('P07-05a · D79/D80 Stale-number prompt lifecycle', () =>
         proof: confirmProof,
         idempotencyKey: confirmKey,
       });
-      expect(res.state).toBe('DISMISSED');
-      expect('replaced' in res && res.replaced).toBe(true);
+      expect(res).toEqual({ promptId: prompt.promptId, state: 'DISMISSED', replaced: false,
+        replayed: false, maxNewProfileHint: true });
+      expect(journal.snapshot()).toEqual([]);
 
-      // [SHOULD-R2-01] Idempotent replay after Tx 2 commit with same promptId & idempotencyKey
+      // [SHOULD-R2-01] Idempotent replay after the dismissal: same calm answer, replayed.
       const resReplay = await confirmNumberPrompt(fixture.runtime, { ...evalPorts, revocationJournal: journal }, {
         context: maxEp.context,
         promptId: prompt.promptId,
         proof: confirmProof,
         idempotencyKey: confirmKey,
       });
-      expect(resReplay.state).toBe('DISMISSED');
-      expect('replaced' in resReplay && resReplay.replaced).toBe(true);
-      expect('replayed' in resReplay && resReplay.replayed).toBe(true);
+      expect(resReplay).toEqual({ promptId: prompt.promptId, state: 'DISMISSED', replaced: false,
+        replayed: true, maxNewProfileHint: true });
+      expect(journal.snapshot()).toEqual([]);
+
+      /*
+       * The lawful Г3 of the SAME identity on its TG endpoint: the operation that really
+       * prepares fences. `replaceNumberWithPool` must leave every prepared fence either
+       * COMMITTED or ABORTED — never PREPARED — so the reconciler can settle.
+       */
+      const replaced = await replaceNumberWithPool(fixture.runtime,
+        { ring, keySlots, activityPolicy: () => ({ inactivityDays: 180, absoluteMonths: 24, months: 24,
+          revision: 'p07-05-test' }), revocationGate: gate, revocationJournal: journal,
+          staffCapability: { permits: () => Promise.resolve(false) } },
+        actorOf(tg.context), { expectedBindingVersion: 2,
+          newClaim: { context: tg.context, proof: freshProofAfterReplace(tg.context, phone3) },
+          key: randomUUID() });
+      expect(replaced.bindingVersion).toBe(3);
+      const entries = journal.snapshot();
+      expect(entries.length).toBeGreaterThan(0);
+      expect(entries.filter((entry) => entry.state === 'PREPARED')).toEqual([]);
 
       await new RevocationReconciler().reconcile(fixture.runtime, journal, gate);
       const { rows: [unresolved] } = await fixture.runtime.query<{ cnt: string }>(

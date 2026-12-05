@@ -71,6 +71,14 @@ const expectedP07Steps = [
   // P07-06a: append-only and guard triggers, ownership FKs, channels.* catalogue codes
   // for SYSTEM ADMIN and the per-column runtime ACL.
   '20261206000300_p07_channel_admin_acl',
+  // P07-STORE: the off-site cloud witness tables, the cloud.witness.* catalogue codes
+  // for SYSTEM ADMIN, the generation-1 bootstrap seed and the per-column runtime ACL.
+  '20261207000100_p07_cloud_event_witness',
+  // P07-ADAPTER-CORE: the six channel-adapter runtime tables (inbox with retention/scrub,
+  // permission events and their projection, Living Card, UI tokens, A2 builder state),
+  // the MAX `DECLINED` consent action, the isolated-lineage guard of `request_effect_guard`
+  // and the D114 estimate-fault / express-threshold deltas with their pricing guards.
+  '20261208000100_p07_channel_adapter_runtime',
 ];
 function discoverAllMigrations(): readonly string[] {
   return readdirSync(migrationRoot, { withFileTypes: true })

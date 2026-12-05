@@ -5,7 +5,7 @@ import { Confirm, Form, Text, value } from '../management-ui';
 import { FormError } from '../p0305-client';
 import { type P04IO } from './client';
 import { CloseForm, EstimateCreateForm, EstimateForm, FixedForm, PolicyForm, RuleForm } from './city-forms';
-import { body, closeAt, isClosable, ITEM_KINDS, periodStatus, sameRevision, type TemporalRevision } from './city-wires';
+import { body, closeAt, isClosable, ITEM_KINDS, periodStatus, sameRevision, type CityFault, type TemporalRevision } from './city-wires';
 import { hasP04, P04Pages } from './shared';
 
 type Page<T> = { readonly items: readonly T[]; readonly pageInfo: { readonly nextCursor: string | null } };
@@ -56,6 +56,15 @@ function RulePages({ io, cityId, children }: Pick<Scope, 'io' | 'cityId'> & {
   const rules = useLabels<P04Data<'cityRules'>['items'][number]>((cursor, done) => { io.read('cityRules', { params: { cityId }, query: pageQuery(cursor) }, done); });
   return <><P04Pages title="Загрузить правила города" load={rules.load} loaded={rules.loaded} render={() => null}/>
     {children(rules.items, rules.current)}</>;
+}
+// D114: city-scoped symptoms read under `pricing.read` (`cityFaults`), so the CITY role
+// can bind an estimate range to a symptom without the GLOBAL `catalog.read` capability.
+function FaultPages({ io, cityId, children }: Pick<Scope, 'io' | 'cityId'> & {
+  children: (items: readonly CityFault[]) => ReactNode;
+}) {
+  const faults = useLabels<CityFault>((cursor, done) => { io.read('cityFaults', { params: { cityId }, query: pageQuery(cursor) }, done); });
+  return <><P04Pages title="Загрузить симптомы города" load={faults.load} loaded={faults.loaded} render={() => null}/>
+    {children(faults.items)}</>;
 }
 
 interface StreamActions<D> {
@@ -220,9 +229,11 @@ function Estimates({ io, cityId, manage }: Scope) {
   return <>
     <p>Оценочные диапазоны не являются фиксированными ценами.</p>
     {manage && <CategoryPages {...{ io, cityId }}>{(categories, current) => current && categories.length > 0 &&
-      <EstimateCreateForm draftKey={`estimateCreate:${cityId}`} categories={categories} action={fields => {
-        io.write('estimateCreate', { params, body: body('estimateCreate', fields) }); estimates.setSelected(undefined);
-      }}/>}</CategoryPages>}
+      <FaultPages {...{ io, cityId }}>{faults =>
+        <EstimateCreateForm draftKey={`estimateCreate:${cityId}`} categories={categories} faults={faults} action={fields => {
+          io.write('estimateCreate', { params, body: body('estimateCreate', fields) }); estimates.setSelected(undefined);
+        }}/>
+      }</FaultPages>}</CategoryPages>}
     <P04Pages title="Загрузить оценочные диапазоны" load={estimates.load} loaded={estimates.loaded} render={() => null}/>
     <Picker label="Диапазон" title="Выберите диапазон" items={estimates.current ? estimates.items : []} selected={estimates.current ? estimates.selected : undefined}
       set={estimates.setSelected} text={row => `${row.code}${row.archivedAt ? ' · Архив' : ''}`}/>
@@ -246,11 +257,12 @@ function EstimateStream({ io, cityId, manage, selected }: Scope & { selected: P0
     {mismatch && <p role="alert">Диапазон изменился. Обновите список диапазонов.</p>}
     {identity && <>
       <p>Код: {identity.code} · Версия: {identity.version} {identity.archivedAt && `· Архив: ${identity.archivedAt}`}</p>
+      <p>Симптом: {identity.faultLabel ?? 'Не привязан к симптому'}</p>
       <Stream<P04Data<'estimateVersions'>['items'][number], P04Data<'estimateVersion'>> cityId={cityId} knownSeriesId={identity.id}
         load={(cursor, done) => { io.read('estimateVersions', { params, query: historyQuery(cursor) }, done); }}
         get={(versionId, done) => { io.read('estimateVersion', { params: { ...params, versionId } }, done); }}
         summary={row => `${row.title}: ${row.minMinor}–${row.maxMinor} ${row.currency}`}
-        detail={row => <><p>{row.title}: {row.minMinor}–{row.maxMinor} {row.currency}</p><p>Условия: {none(row.conditions)} · Предупреждение: {row.disclaimer} · Источник: {row.sourceRef}</p></>}
+        detail={row => <><p>{row.title}: {row.minMinor}–{row.maxMinor} {row.currency}</p><p>Симптом: {row.faultLabel ?? 'Не привязан к симптому'} · Условия: {none(row.conditions)} · Предупреждение: {row.disclaimer} · Источник: {row.sourceRef}</p></>}
         actions={({ expectedVersion, closable, effect }) => {
           if (!manage || identity.archivedAt) { return null; }
           if (expectedVersion !== identity.version) { return <p role="alert">Версия диапазона изменилась. Обновите список диапазонов.</p>; }
@@ -328,7 +340,7 @@ function Policy({ io, cityId, manage }: Scope) {
       get={(versionId, done) => { io.read('policyGet', { params: { ...params, versionId } }, done); }}
       summary={row => row.currency}
       detail={row => <>
-        <p>{row.currency} · {row.taxDisplay} · {row.roundingMode} · Максимальная ручная дельта: {row.maxManualDeltaMinor} · Источник: {row.sourceRef}</p>
+        <p>{row.currency} · {row.taxDisplay} · {row.roundingMode} · Максимальная ручная дельта: {row.maxManualDeltaMinor} · Порог ЭКСПРЕСС: {String(row.expressThresholdMinutes ?? 120)} мин · Источник: {row.sourceRef}</p>
         <p>Шкалы: {Object.entries(row.units).map(([unit, scale]) => `${unit}: ${String(scale)}`).join(', ')}</p>
         <p>Приоритеты: {row.priorities.length ? row.priorities.map(rule => `${ruleName(rule.ruleId)}: ${String(rule.priority)}`).join(', ') : 'Нет'}</p>
         <p>Совместимости: {row.compatibilities.length ? row.compatibilities.map(pair => `${ruleName(pair.leftRuleId)} ↔ ${ruleName(pair.rightRuleId)}`).join(', ') : 'Нет'}</p>

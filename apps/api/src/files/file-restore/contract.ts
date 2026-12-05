@@ -147,6 +147,18 @@ export interface RestoreContext {
   /** Exact physical destination from a verified one-to-one mapping. Must be new-key-only PUT and full readback verification. */
   readonly copyToFreshTarget: (destination: StorageTarget, item: RestoreObject, bytes: Uint8Array, signal: AbortSignal) => Promise<void>;
   readonly approve: (binding: RestoreApproval, signal: AbortSignal) => Promise<SignedRestoreRecord>;
+  /**
+   * P07-STORE (§5(3)): the merged cloud history `1..MAX(G_db, G_manifest)`.
+   *
+   * The restored snapshot (`S0..S3`) may have no `043` tables at all, so the authoritative
+   * post-snapshot revocations and client-file removals come from the signed cumulative
+   * manifest. When present it is validated before any target mutation; a failure is a closed
+   * `RESTORE_LEDGER`/`RESTORE_INPUT` refusal, never an empty history.
+   */
+  readonly witness?: {
+    chain(): Promise<unknown>;
+    contour(contour: 'revocation' | 'client-files' | 'file-ledger' | 'file-floor'): Promise<readonly unknown[]>;
+  };
 }
 
 export interface RestoreGateReceipt {

@@ -38,6 +38,8 @@ import {
 import {
   checkPrimaryCommunicationRight,
   clientStatusOf,
+  endpointPermissionBlocks,
+  hasChannelEndpointPermissions,
   hasLiveOriginConsent,
   hasUnresolvedNumberScope,
   hasUnresolvedScope,
@@ -52,48 +54,17 @@ import {
   type AttemptFailureCode,
   type AttemptKind,
   type AttemptState,
+  type EndpointPermissionState,
   type NotificationPurpose,
 } from './routing.js';
 
-const INITIAL_REQUEST_EVENT_TYPES = [
-  'REQUEST_EFFECT_RECORDED',
-  'REQUEST_READY_FOR_ASSIGNMENT',
-  'REQUEST_CALLBACK_INTENT',
-] as const;
-
-/**
- * P07-06 §4.4 п.2: the 8 delivery event types `SetChannelMaintenance(OFF)` may accelerate.
- * `P07_NOTIFICATION_RECONCILE` is deliberately absent: its `next_attempt_at` stores the
- * double-send barrier `reconcileDelayMs >= leaseMs + sendTimeoutMs` (P07-05 §4.4).
- */
-export const MAINTENANCE_RESUMABLE_EVENT_TYPES: readonly string[] = Object.freeze([
-  ...INITIAL_REQUEST_EVENT_TYPES,
-  'P07_NOTIFICATION_RESERVE',
-  'P07_CLIENT_MESSAGE',
-  'P07_INQUIRY_REPLY',
-  'P07_NOTIFICATION_COPY',
-  'P07_MEMBERSHIP_REMOVED_NOTICE',
-]);
-
-/**
- * P07-06 §4.4 п.2: lock-free acceleration of deferred deliveries after `maintenance` OFF.
- * Only rows without a lease are touched (`FOR UPDATE SKIP LOCKED`), so the caller — holding
- * `(2) EXCLUSIVE` — never waits on `withLease` (`outbox_events FOR UPDATE → (2) SHARED`).
- * The worker re-checks freshness, rights and `maintenance = false` on the next attempt.
- */
-export async function accelerateDeferredNotifications(client: PoolClient): Promise<number> {
-  const result = await client.query(
-    `WITH deferred AS (
-       SELECT id FROM foundation.outbox_events
-        WHERE status = 'PENDING' AND lease_owner IS NULL AND next_attempt_at > clock_timestamp()
-          AND event_type = ANY($1::text[])
-        FOR UPDATE SKIP LOCKED)
-     UPDATE foundation.outbox_events e SET next_attempt_at = clock_timestamp()
-       FROM deferred d WHERE e.id = d.id`,
-    [[...MAINTENANCE_RESUMABLE_EVENT_TYPES]],
-  );
-  return result.rowCount ?? 0;
-}
+// P07-ADAPTER-CORE §1.4 (`AC-P0-1`, `CS-3`): the wakeup seam and its event-type vocabulary
+// live in the R-safe `common/` layer; this module re-exports them unchanged for composition T.
+export {
+  accelerateDeferredNotifications,
+  MAINTENANCE_RESUMABLE_EVENT_TYPES,
+} from '../common/deferred-notification-wakeup.js';
+import { INITIAL_REQUEST_EVENT_TYPES } from '../common/deferred-notification-wakeup.js';
 
 const RESERVE_ELIGIBLE_PURPOSES = new Set<NotificationPurpose>([
   'REQUEST_ACCEPTED',
@@ -1639,6 +1610,8 @@ async function handleInquiryReplyPhaseA(
     );
 
     const hasControls = await hasChannelConnectionControls(client);
+    // P07-ADAPTER-CORE §5.2 п.1: pre-`044` databases keep the `ALLOWED` behaviour.
+    const hasPermissions = await hasChannelEndpointPermissions(client);
     const { rows: [reply] } = await client.query<{
       id: string;
       callback_request_id: string;
@@ -1651,6 +1624,7 @@ async function handleInquiryReplyPhaseA(
       endpoint_state: string;
       connection_state: string;
       connection_maintenance: boolean;
+      permission_state: EndpointPermissionState;
       provider: P07Provider;
       binding_state: 'ACTIVE' | 'REVOKED';
       binding_version: number;
@@ -1658,13 +1632,15 @@ async function handleInquiryReplyPhaseA(
       `SELECT ir.id, ir.callback_request_id, ir.correlation_id,
               cr.identity_id, cr.endpoint_id, cr.binding_id,
               ce.connection_id, ce.subject, ce.state AS endpoint_state,
-              cc.state AS connection_state, ${hasControls ? 'coalesce(ctl.maintenance, false)' : 'false'} AS connection_maintenance, cc.provider,
+              cc.state AS connection_state, ${hasControls ? 'coalesce(ctl.maintenance, false)' : 'false'} AS connection_maintenance,
+              ${hasPermissions ? 'cep.permission_state' : `'ALLOWED'::text`} AS permission_state, cc.provider,
               eb.state AS binding_state, eb.binding_version
          FROM foundation.inquiry_replies ir
          JOIN foundation.callback_requests cr ON cr.id = ir.callback_request_id
          JOIN foundation.channel_endpoints ce ON ce.id = cr.endpoint_id
          JOIN foundation.channel_connections cc ON cc.id = ce.connection_id
          ${hasControls ? 'LEFT JOIN foundation.channel_connection_controls ctl ON ctl.connection_id = cc.id' : ''}
+         ${hasPermissions ? 'LEFT JOIN foundation.channel_endpoint_permissions cep ON cep.endpoint_id = ce.id' : ''}
          JOIN foundation.endpoint_bindings eb ON eb.id = cr.binding_id AND eb.endpoint_id = cr.endpoint_id
         WHERE ir.id = $1::uuid`,
       [replyId],
@@ -1729,6 +1705,21 @@ async function handleInquiryReplyPhaseA(
       await client.query(
         `UPDATE foundation.notification_attempts
             SET state = 'FAILED', failure_code = 'REVOKED', settled_by = 'PRECHECK', settled_at = clock_timestamp()
+          WHERE id = $1::uuid`,
+        [attempt.id],
+      );
+      await enqueueReserveOutbox(client, attempt.id);
+      return { finish: 'COMPLETE', value: undefined };
+    }
+
+    // P07-ADAPTER-CORE §5.2 п.3: an endpoint whose permission is DENIED (VK: not explicitly
+    // ALLOWED) is an EXPLICIT terminal PRECHECK failure with reserve failover — never a silent
+    // WHERE filter that would drop the reply without a record. `channel_endpoints.state` is
+    // untouched: bot blocking is reversible.
+    if (endpointPermissionBlocks(reply.provider, reply.permission_state)) {
+      await client.query(
+        `UPDATE foundation.notification_attempts
+            SET state = 'FAILED', failure_code = 'BLOCKED', settled_by = 'PRECHECK', settled_at = clock_timestamp()
           WHERE id = $1::uuid`,
         [attempt.id],
       );
@@ -2193,6 +2184,8 @@ async function handleMembershipNoticePhaseA(
     }
 
     const hasControls = await hasChannelConnectionControls(client);
+    // P07-ADAPTER-CORE §5.2 п.1: pre-`044` databases keep the `ALLOWED` behaviour.
+    const hasPermissions = await hasChannelEndpointPermissions(client);
     const { rows: [ep] } = await client.query<{
       endpoint_id: string;
       connection_id: string;
@@ -2200,17 +2193,20 @@ async function handleMembershipNoticePhaseA(
       endpoint_state: string;
       connection_state: string;
       connection_maintenance: boolean;
+      permission_state: EndpointPermissionState;
       provider: P07Provider;
       binding_id: string | null;
       binding_state: 'ACTIVE' | 'REVOKED' | null;
       binding_version: number | null;
     }>(
       `SELECT ce.id AS endpoint_id, ce.connection_id, ce.subject, ce.state AS endpoint_state,
-              cc.state AS connection_state, ${hasControls ? 'coalesce(ctl.maintenance, false)' : 'false'} AS connection_maintenance, cc.provider,
+              cc.state AS connection_state, ${hasControls ? 'coalesce(ctl.maintenance, false)' : 'false'} AS connection_maintenance,
+              ${hasPermissions ? 'cep.permission_state' : `'ALLOWED'::text`} AS permission_state, cc.provider,
               eb.id AS binding_id, eb.state AS binding_state, eb.binding_version
          FROM foundation.channel_endpoints ce
          JOIN foundation.channel_connections cc ON cc.id = ce.connection_id
          ${hasControls ? 'LEFT JOIN foundation.channel_connection_controls ctl ON ctl.connection_id = cc.id' : ''}
+         ${hasPermissions ? 'LEFT JOIN foundation.channel_endpoint_permissions cep ON cep.endpoint_id = ce.id' : ''}
          LEFT JOIN foundation.endpoint_bindings eb
            ON eb.endpoint_id = ce.id AND eb.identity_id = $2::uuid
         WHERE ce.id = $1::uuid
@@ -2232,8 +2228,13 @@ async function handleMembershipNoticePhaseA(
     });
     const correlationId = attempt?.correlation_id ?? notice.id;
 
+    // P07-ADAPTER-CORE §5.2 п.3: a DENIED endpoint permission (VK: no explicit ALLOWED) is a
+    // terminal BLOCKED precheck, so it must not be turned into a maintenance deferral.
+    const permissionBlocked = ep !== undefined
+      && endpointPermissionBlocks(ep.provider, ep.permission_state);
+
     // P07-06 §4.4 п.7: an ACTIVE connection in maintenance pauses the notice (non-terminal).
-    if (ep?.binding_id && ep.binding_state === 'ACTIVE' && ep.endpoint_state === 'ACTIVE'
+    if (!permissionBlocked && ep?.binding_id && ep.binding_state === 'ACTIVE' && ep.endpoint_state === 'ACTIVE'
       && ep.connection_state === 'ACTIVE' && ep.connection_maintenance) {
       return DEFER_RESULT;
     }
@@ -2243,6 +2244,8 @@ async function handleMembershipNoticePhaseA(
       failureCode = 'NO_ENDPOINT';
     } else if (ep.binding_state !== 'ACTIVE' || (await hasUnresolvedScope(client, 'BINDING', ep.binding_id))) {
       failureCode = 'REVOKED';
+    } else if (permissionBlocked) {
+      failureCode = 'BLOCKED';
     } else if (ep.endpoint_state !== 'ACTIVE' || ep.connection_state !== 'ACTIVE') {
       failureCode = 'CHANNEL_NOT_READY';
     }
@@ -2632,7 +2635,9 @@ async function runPhaseBAndC(
               'UPDATE foundation.notification_attempts SET in_flight = false WHERE id = $1::uuid',
               [attempt.id],
             );
-            return { finish: 'RETRY' as const, value: undefined };
+            // P07-ADAPTER-CORE §5.2 п.3: the adapter `429 retry_after` hint is forwarded to the
+            // outbox; the store clamps it and keeps the default backoff as the floor.
+            return { finish: 'RETRY' as const, value: undefined, retryAfterMs: sendResult.retryAfterMs };
           }
           await client.query(
             `UPDATE foundation.notification_attempts

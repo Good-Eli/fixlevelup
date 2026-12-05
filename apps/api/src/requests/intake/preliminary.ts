@@ -55,6 +55,8 @@ import { checkedReceipt, findEvent, lockStaffCommandKey, replayReceipt, requestR
 import type { CommandIdentity, EffectReceipt } from './effects.js';
 import { readContactMode, requestRow, updateRequestRow } from './store.js';
 import type { RequestRow } from './store.js';
+import { savePendingIntakeState } from './channel-link.js';
+import type { PendingIntakeEnvelope } from './channel-link.js';
 
 /* -------------------------------------------------------------------------- */
 /* Vocabulary                                                                  */
@@ -1409,6 +1411,46 @@ export function invitationTokenMatches(ring: KeyringConfig, stored: { readonly t
       .update(Buffer.from(`p07/phone-link/v1:${token}`, 'utf8')).digest();
   } catch { return false; }
   return expected.length === stored.token_hash.length && timingSafeEqual(expected, stored.token_hash);
+}
+
+/**
+ * `AC-P1-2` (§4.2 of `P07-MAX-CONTRACT`): resolve a SINGLE phone-invitation token.
+ *
+ * The deep link (`phone_<token>`) carries only the opaque token, so the invitation is
+ * found by trying every accepted `IDEMPOTENCY_HMAC` key against
+ * `request_phone_link_challenges.token_hash`; a miss is the same neutral `NOT_FOUND` a
+ * missing invitation gets. `ifMatch` is the CURRENT `C` representation of the target
+ * request — exactly the value `bindPhoneEndpoint` checks — so the adapter can hand the
+ * holder straight to the binding form without a second lookup.
+ */
+export async function resolvePhoneLinkByToken(client: PoolClient, ring: KeyringConfig,
+  token: string): Promise<{ readonly invitationId: string; readonly ifMatch: string }> {
+  if (token.length === 0) { return deny('NOT_FOUND'); }
+  for (const key of ringKeys(ring, 'IDEMPOTENCY_HMAC')) {
+    const digest = createHmac('sha256', key.material)
+      .update(Buffer.from(`p07/phone-link/v1:${token}`, 'utf8')).digest();
+    const { rows: [row] } = await client.query<{ id: string; request_id: string }>(
+      `SELECT id, request_id FROM foundation.request_phone_link_challenges WHERE token_hash=$1`, [digest]);
+    if (!row) { continue; }
+    const request = await requestRow(client, row.request_id, false);
+    if (!request) { continue; }
+    return { invitationId: row.id, ifMatch: requestRepresentation('C', request, true).etag };
+  }
+  return deny('NOT_FOUND');
+}
+
+/**
+ * Stores the `A3_BIND` waiting context (the resolved invitation plus the sealed
+ * `P07ChannelProof`) in `foundation.channel_intake_builder_states`. Returns `false` on a
+ * pre-`044` database where the table does not exist.
+ */
+export async function savePendingPhoneBindingState(client: PoolClient, input: {
+  readonly context: P07ChannelContext;
+  readonly envelope: PendingIntakeEnvelope;
+  readonly expiresAt: string;
+  readonly draftId?: string | null;
+}): Promise<boolean> {
+  return await savePendingIntakeState(client, { ...input, stepCode: 'A3_BIND' });
 }
 
 interface StaffPhoneTarget {

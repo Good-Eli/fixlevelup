@@ -1,0 +1,37 @@
+import { useEffect } from 'react';
+import { App } from './App.js';
+import { FilesSheet } from './files-sheet.js';
+import { RequestSheet } from './request-sheet.js';
+import { resolveSheetRoute, SHEET_TEXT } from './sheet-protocol.js';
+
+/**
+ * D113: оболочка Mini App. Технический стенд P01 (`App`) рендерится **только** на `/`
+ * без изменений; клиентские шторки монтируются исключительно на `/tg/files`,
+ * `/max/files` и `/max/request`. SPA-fallback Vite отдаёт тот же `index.html`, поэтому
+ * путь определяется через `window.location.pathname`.
+ */
+export function MiniAppShell({ pathname }: { readonly pathname?: string }) {
+  const route = resolveSheetRoute(pathname ?? currentPath());
+
+  useEffect(() => {
+    if (route.kind === 'FILES') { document.title = SHEET_TEXT.filesTitle; }
+    if (route.kind === 'REQUEST') { document.title = SHEET_TEXT.requestTitle; }
+  }, [route.kind]);
+
+  switch (route.kind) {
+    case 'FOUNDATION': return <App />;
+    case 'FILES': return <FilesSheet provider={route.provider} />;
+    case 'REQUEST': return <RequestSheet />;
+    case 'UNKNOWN':
+      return (
+        <main>
+          <h1>{SHEET_TEXT.notFoundTitle}</h1>
+          <p>{SHEET_TEXT.notFoundText}</p>
+        </main>
+      );
+  }
+}
+
+function currentPath(): string {
+  return typeof window === 'undefined' ? '/' : window.location.pathname;
+}

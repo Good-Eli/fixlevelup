@@ -26,6 +26,7 @@ import {
 } from '../access/authorize.js';
 import { recordAuditInTx, type HistoryAuditPort } from '../access/audit.js';
 import type { RevocationJournalPort } from '../revocation/port.js';
+import { prepareRevocationFence } from '../revocation/port.js';
 import type { RevocationRuntimeGate } from '../revocation/reconciler.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -47,6 +48,16 @@ export interface GroupServicePorts {
   readonly audit: HistoryAuditPort;
   readonly journal?: RevocationJournalPort;
 }
+
+/**
+ * STORE-18 · the witness refusal vocabulary now lives next to the port interface.
+ *
+ * `prepareRevocationFence` / `revocationPrepareFailure` in `history/revocation/port.ts` are the
+ * ONE translation used by every `RevocationJournalPort.prepare` call site — invitations,
+ * settings, identity continuation, identity api and this service. A private copy here is what
+ * once let the other four sites stay on the bare `prepare()` and keep answering `500` instead
+ * of the contractual `503 NOT_READY` (§2.1:54-55).
+ */
 
 export async function readMaskedIdentityNumber(
   client: PoolClient,
@@ -440,7 +451,9 @@ export async function removeMember(
         | undefined;
 
       if (ports.journal && preparedMembershipId !== null) {
-        await ports.journal.prepare({
+        // §2.1: an off-site refusal before any local mutation is `DEPENDENCY_UNAVAILABLE`
+        // (HTTP `503 NOT_READY`), never the adapter's own error type (HTTP `500`).
+        await prepareRevocationFence(ports.journal, {
           correlationId,
           scopeKind: 'MEMBERSHIP',
           scopeId: preparedMembershipId,

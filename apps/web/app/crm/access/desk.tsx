@@ -6,6 +6,7 @@ import { People } from './people';
 import { Roles } from './roles';
 import { P03Desk, p03Tabs, type P03Section } from './management';
 import { FormError, SessionChanged, guardedRead, isUncertain, prepareCommand, proveSession, sameSession, sendCommand, type CommandSpec, type PreparedCommand } from './p0305-client';
+import { createCloudWitnessIO, type CloudWitnessIO } from './cloud-witness-client';
 import { prepareP04Command, readP04, sendPreparedP04, type P04IO, type PreparedP04 } from './p04/client';
 import { P04DraftContext, type Draft } from './p04/shared';
 import { P04Desk, p04Tabs, type P04Section } from './p04/workspace';
@@ -117,6 +118,34 @@ export default function Desk() {
       signal.throwIfAborted(); show(value);
     });
   }
+  // P07-STORE cloud witness IO: the section owns its ETag/If-Match flow, while this
+  // adapter proves the live session and switches to the login screen on an expired one.
+  async function witness<T>(call: (signal: AbortSignal, actor: Identity) => Promise<T>): Promise<T> {
+    const actor = session.current;
+    if (!actor) { throw new SessionChanged(); }
+    try { return await call(AbortSignal.timeout(20_000), actor); }
+    catch (error) {
+      if (error instanceof SessionChanged || (error instanceof ApiError && error.status === 401)) {
+        forget(); setScreen('login'); setNote('Сессия истекла. Войдите снова.');
+      }
+      throw error instanceof Error ? error : new Error('Операция не подтверждена.');
+    }
+  }
+  const cloudWitness: CloudWitnessIO = {
+    settings: () => witness((signal, actor) => guardedRead(signal, actor, inner => createCloudWitnessIO(inner, actor).settings())),
+    register: body => witness(async (signal, actor) => {
+      await proveSession(signal, actor);
+      return createCloudWitnessIO(signal, actor).register(body);
+    }),
+    probe: id => witness(async (signal, actor) => {
+      await proveSession(signal, actor);
+      return createCloudWitnessIO(signal, actor).probe(id);
+    }),
+    switchProfile: (body, etag) => witness(async (signal, actor) => {
+      await proveSession(signal, actor);
+      return createCloudWitnessIO(signal, actor).switchProfile(body, etag);
+    }),
+  };
   async function proveCatalog(signal: AbortSignal, actor: Identity, expected: string): Promise<Identity> {
     const lifetime = AbortSignal.any([signal, AbortSignal.timeout(14_000)]);
     const view = await api(lifetime).access();
@@ -240,7 +269,7 @@ export default function Desk() {
       </nav>
       {catalogSection ? <P04DraftContext.Provider value={{ retained: draft, stage: next => { submitted.current = next; }, discard: () => { setDraft(null); } }}>
         <P04Desk key={catalogSection.id} access={snapshot.access} section={catalogSection.id} io={p04} openP03={openSection}/>
-      </P04DraftContext.Provider> : settingsSection ? <P03Desk key={settingsSection.id} data={snapshot} section={settingsSection.id} read={readP03} write={writeP03}/>
+      </P04DraftContext.Provider> : settingsSection ? <P03Desk key={settingsSection.id} data={snapshot} section={settingsSection.id} read={readP03} write={writeP03} cloudWitness={cloudWitness}/>
         : visibleSection === 'roles' ? <Roles data={snapshot} selected={role} members={members} write={write} open={id => { readCard(c => c.role(id), r => { setMembers(null); setRole(r); }); }}
           openMembers={id => { readCard(c => c.members(id), setMembers); }}/>
           : <People data={snapshot} selected={person} open={id => { readCard(c => c.person(id), setPerson); }} write={write}/>}</fieldset>}

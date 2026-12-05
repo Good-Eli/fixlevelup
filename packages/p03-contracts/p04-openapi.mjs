@@ -87,12 +87,18 @@ const filteredQuery = (kind) => ({ ...archivedQuery, kind });
 const units = {
   type: 'object', propertyNames: unit, additionalProperties: int(0, 6), minProperties: 1, maxProperties: 32,
 };
+const expressThresholdMinutes = int(15, 1440);
 const policy = {
   currency, taxDisplay: bodyText(200), roundingMode: enumOf('HALF_UP', 'DOWN'), units, maxManualDeltaMinor: minor,
   priorities: array(obj({ ruleId: uuid, priority: int(0, 1_000_000) }), 64),
   compatibilities: array(obj({ leftRuleId: uuid, rightRuleId: uuid }), 128),
+  // D114: minutes until a visit slot is automatically shown as `⚡ ЭКСПРЕСС`; 120 when omitted.
+  expressThresholdMinutes,
 };
 const estimate = { title, currency, minMinor: minor, maxMinor: minor, conditions: nullable(bodyText(1000, 0)), disclaimer: bodyText(500) };
+// D114: an estimate series may be tied to one FAULT of its own category. Both fields stay
+// optional so a pre-`044` server (or an older projection) still decodes as an estimate.
+const estimateDetail = { ...estimate, faultId: nullable(uuid), faultLabel: nullable(title) };
 const rule = {
   title, base: ruleBase, currency, minBase: nullable(minor), maxBase: nullable(minor), minDelta: nullable(minor), maxDelta: nullable(minor), categoryIds,
 };
@@ -253,10 +259,14 @@ add('city', 'List', cities, city, { data: page(obj(cityLabel)), query: pageQuery
 add('city', 'Categories', `${cityPath}/categories`, city, { data: page(obj({ ...label, title })), query: pageQuery });
 add('city', 'Items', `${cityPath}/items`, city, { data: page(obj({ ...label, title, kind: itemKind, categoryId: nullable(uuid), unit, technicianVisible: bool, publicVisible: bool })), query: pageQuery });
 add('city', 'Rules', `${cityPath}/rules`, city, { data: page(obj({ ...label, kind: ruleKind })), query: pageQuery });
+// D114: city-scoped symptom picker for the `CITY` role. The company-wide `faultList`
+// needs `catalog.read` (GLOBAL), so the estimate editor reads the same active,
+// published FAULT rows under the city-scoped `pricing.read` capability instead.
+add('city', 'Faults', `${cityPath}/faults`, city, { data: page(obj({ id: uuid, code, name: title, categoryId: uuid })), query: pageQuery });
 const readiness = enumOf('CONFIGURED', 'MISSING');
 add('pricing', 'Readiness', '/pricing/readiness', city, { data: page(obj({ ...cityLabel, fixed: readiness, policy: readiness })), query: pageQuery });
-function temporal(group, base, actions, summary, detail, body, allowZero = true) {
-  historyRead(group, actions, base, city, obj({ ...temporalVersion, ...summary }), obj({ ...temporalVersion, ...detail, sourceRef }), allowZero ? streamVersion : version);
+function temporal(group, base, actions, summary, detail, body, allowZero = true, detailOptional = []) {
+  historyRead(group, actions, base, city, obj({ ...temporalVersion, ...summary }), obj({ ...temporalVersion, ...detail, sourceRef }, detailOptional), allowZero ? streamVersion : version);
   add(group, 'Publish', base, city, { body: body('validFrom'), revisionReceipt: true, allowZero });
   add(group, 'Close', `${base}/{versionId}/close`, city, { body: ref('CloseBody') });
   add(group, 'Replace', `${base}/{versionId}/replace`, city, { body: body('at'), revisionReceipt: true });
@@ -271,14 +281,17 @@ temporal('ruleVersion', `${cityPath}/rules/{ruleId}/versions`, ['List', 'Get'], 
 const withSchedule = (payload, optional = [], refine = 'schedule') => (start) => ({
   ...obj({ ...schedule, [start]: instant, ...payload }, ['validUntil', ...optional]), 'x-p04-refine': `${refine}-${start}`,
 });
-temporal('policy', `${cityPath}/policy-versions`, ['List', 'Get'], { currency }, policy, withSchedule(policy, [], 'policy'));
+temporal('policy', `${cityPath}/policy-versions`, ['List', 'Get'], { currency }, policy,
+  withSchedule(policy, ['expressThresholdMinutes'], 'policy'), true, ['expressThresholdMinutes']);
 {
   const base = `${cityPath}/public-estimates`;
-  identityRead('estimate', base, city, obj({ ...baseIdentity, cityId: uuid, categoryId: uuid }), archivedQuery, 'estimateId');
-  add('estimate', 'Create', base, city, { body: obj({ code, categoryId: uuid }) });
+  identityRead('estimate', base, city, obj({ ...baseIdentity, cityId: uuid, categoryId: uuid, faultId: nullable(uuid), faultLabel: nullable(title) },
+    ['faultId', 'faultLabel']), archivedQuery, 'estimateId');
+  add('estimate', 'Create', base, city, { body: obj({ code, categoryId: uuid, faultId: nullable(uuid) }, ['faultId']) });
   archive('estimate', `${base}/{estimateId}`, city);
   temporal('estimate', `${base}/{estimateId}/versions`, ['Versions', 'Version'],
-    { title, currency, minMinor: minor, maxMinor: minor }, estimate, withSchedule(estimate, ['conditions'], 'estimate'), false);
+    { title, currency, minMinor: minor, maxMinor: minor }, estimateDetail, withSchedule(estimate, ['conditions'], 'estimate'), false,
+    ['faultId', 'faultLabel']);
 }
 {
   const base = '/content/external-reviews';

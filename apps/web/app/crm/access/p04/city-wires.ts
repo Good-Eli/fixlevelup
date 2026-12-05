@@ -9,6 +9,7 @@ export const ROUNDING_MODES = ['HALF_UP', 'DOWN'] as const;
 export const YES_NO = ['yes', 'no'] as const;
 export const POLICY_LIMITS = { units: 32, priorities: 64, compatibilities: 128 } as const;
 export type RuleKind = P04Data<'cityRules'>['items'][number]['kind'];
+export type CityFault = P04Data<'cityFaults'>['items'][number];
 export type Label = { readonly id: string; readonly code: string; readonly title?: string };
 export type PolicyRows = { readonly units: number; readonly priorities: number; readonly compatibilities: number };
 
@@ -80,6 +81,29 @@ export function estimateFields(form: FormData) {
   return { title: value(form, 'title', 160), currency: currency(form), minMinor, maxMinor,
     conditions, disclaimer: value(form, 'disclaimer', 500) };
 }
+/** `D114`: the optional symptom of the selected category, read from the city route. */
+export function estimateCreateFields(form: FormData, categories: readonly Label[], faults: readonly CityFault[]) {
+  const code = value(form, 'code', 64, false);
+  if (code.length < 2 || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(code)) { throw new FormError('Проверьте код диапазона.'); }
+  const categoryId = selectedLabel(form.get('categoryId'), categories);
+  const rawFault = form.get('faultId');
+  if (rawFault === null || rawFault === '') { return { code, categoryId }; }
+  const fault = faults.find(option => option.id === rawFault);
+  if (fault === undefined) { throw new FormError('Выберите симптом из текущего списка города.'); }
+  if (fault.categoryId !== categoryId) { throw new FormError('Симптом должен относиться к выбранной категории.'); }
+  return { code, categoryId, faultId: fault.id };
+}
+/** `D114`: the optional `⚡ ЭКСПРЕСС` threshold; the contract default (`120`) applies when blank. */
+export function expressThreshold(form: FormData) {
+  const raw = optional(form, 'expressThresholdMinutes');
+  if (raw === null) { return null; }
+  if (!/^(0|[1-9]\d*)$/.test(raw)) { throw new FormError('Порог ЭКСПРЕСС — целое число минут от 15 до 1440.'); }
+  const minutes = Number(raw);
+  if (!Number.isSafeInteger(minutes) || minutes < 15 || minutes > 1440) {
+    throw new FormError('Порог ЭКСПРЕСС — целое число минут от 15 до 1440.');
+  }
+  return minutes;
+}
 
 export function selectedLabel(raw: FormDataEntryValue | null, labels: readonly Label[]) {
   const entry = labels.find(option => option.id === raw);
@@ -137,8 +161,10 @@ export function policyFields(form: FormData, rows: PolicyRows, rules: readonly L
       || new Set(compatibilities.map(row => [row.leftRuleId, row.rightRuleId].sort().join(':'))).size !== compatibilities.length) {
     throw new FormError('Приоритеты не должны повторять правило, а пары — повторяться или ссылаться на одно правило дважды.');
   }
+  const express = expressThreshold(form);
   return { currency: currency(form), taxDisplay: value(form, 'taxDisplay', 200), roundingMode: choice(form, 'roundingMode', ROUNDING_MODES),
-    units: Object.fromEntries(units), maxManualDeltaMinor: minor(form.get('maxManualDeltaMinor'), true), priorities, compatibilities };
+    units: Object.fromEntries(units), maxManualDeltaMinor: minor(form.get('maxManualDeltaMinor'), true), priorities, compatibilities,
+    ...(express === null ? {} : { expressThresholdMinutes: express }) };
 }
 
 export type TemporalRevision = Pick<P04Data<'fixedGet'>, 'id' | 'cityId' | 'cityVersionId' | 'seriesId' | 'version'

@@ -11,7 +11,8 @@ import {
   lockContinuationNumber, lockIdentityKeys, recordCommandResult, recordContinuation, recordRevocationFence,
   reissueRecorded, revokeOpenIntakeDrafts,
 } from './continuation.js';
-import type { ActiveBinding, ChannelClaim, CommandOperation, ContinuationPorts, PreparedRevocationFence } from './continuation.js';
+import type { ActiveBinding, ChannelClaim, CommandOperation, ContinuationPorts, PreparedRevocationFence,
+  StoredCommandResult } from './continuation.js';
 
 export interface ReplaceNumberInput {
   readonly expectedBindingVersion: number;
@@ -31,6 +32,15 @@ export interface ReplaceNumberResult {
   readonly changedAt: string;
 }
 
+/**
+ * The three answers of the MAX `CROSS_CHANNEL_CONSENT` screen (`D19`/`D24`, §4.2).
+ *
+ * `DECLINED` is the "оставить только в MAX" choice: it versions the binding into
+ * `LOCAL_ONLY` WITHOUT any legal document or `consent_records` row, so it is neither a
+ * `GIVEN` nor a `REVOKED` consent event.
+ */
+export type CrossChannelConsentAction = 'GIVEN' | 'REVOKED' | 'DECLINED';
+
 export type ChangeCrossChannelConsentInput = {
   readonly expectedBindingVersion: number;
   readonly evidenceRef: string;
@@ -39,6 +49,7 @@ export type ChangeCrossChannelConsentInput = {
 } & (
   | { readonly action: 'GIVEN'; readonly claim: ChannelClaim; readonly documentVersionId: string }
   | { readonly action: 'REVOKED'; readonly context: P07ChannelContext }
+  | { readonly action: 'DECLINED'; readonly context: P07ChannelContext }
 );
 
 export type NumberChangePorts = Pick<
@@ -64,12 +75,30 @@ interface NumberAnchor {
 // identity's old number can change through a *different* endpoint for that identity.
 async function prospectiveNumber(client: PoolClient, context: P07ChannelContext): Promise<NumberKey | undefined> {
   const { rows: [row] } = await client.query<{ digest: Buffer; key_id: string | null }>(`
+    WITH RECURSIVE binding_lineage(binding_id, depth) AS (
+      SELECT active.id, 0
+        FROM foundation.channel_endpoints endpoint
+        JOIN foundation.endpoint_bindings active ON active.endpoint_id=endpoint.id AND active.state='ACTIVE'
+       WHERE endpoint.connection_id=$1 AND endpoint.subject=$2
+      UNION ALL
+      SELECT change.old_binding_id, lineage.depth + 1
+        FROM foundation.channel_binding_consent_changes change
+        JOIN binding_lineage lineage ON lineage.binding_id=change.new_binding_id
+        JOIN foundation.endpoint_bindings previous
+          ON previous.id=change.old_binding_id
+         AND previous.endpoint_id=change.endpoint_id
+         AND previous.identity_id=change.identity_id
+         AND previous.state='REVOKED'
+         AND previous.revoke_reason='CONSENT_CHANGED'
+       WHERE lineage.depth < 32
+    )
     SELECT coalesce(period.number_digest, isolation.number_digest) AS digest, period.digest_key_id AS key_id
     FROM foundation.channel_endpoints endpoint
     JOIN foundation.endpoint_bindings binding ON binding.endpoint_id=endpoint.id AND binding.state='ACTIVE'
     LEFT JOIN foundation.phone_identity_numbers period ON period.identity_id=binding.identity_id AND period.valid_to IS NULL
-    LEFT JOIN foundation.identity_continuations isolation ON isolation.isolated_binding_id=binding.id
-      AND isolation.endpoint_id=endpoint.id AND isolation.created_identity_id=binding.identity_id AND isolation.outcome='ISOLATED'
+    LEFT JOIN foundation.identity_continuations isolation ON isolation.endpoint_id=endpoint.id
+      AND isolation.created_identity_id=binding.identity_id AND isolation.outcome='ISOLATED'
+      AND isolation.isolated_binding_id IN (SELECT lineage.binding_id FROM binding_lineage lineage)
     WHERE endpoint.connection_id=$1 AND endpoint.subject=$2`, [context.connectionId, context.subject]);
   return row?.digest ? { digest: row.digest, keyId: row.key_id ?? '' } : undefined;
 }
@@ -102,16 +131,46 @@ async function lockBindingScope(client: PoolClient, context: P07ChannelContext, 
   return { endpointId: endpoint.id, binding, numbers, periods };
 }
 
+/**
+ * The ACTIVE anchor of the binding: its open ownership period or, for an isolated
+ * history, the immutable `ISOLATED` decision that created this binding's lineage.
+ *
+ * `started_at` is the strict instant an ordinary proof must be issued after. It is
+ * deliberately NOT the comparison for the FIRST cross-channel consent of a MAX binding
+ * (`binding.version === 1 && binding.mode === 'CONSENT_REQUIRED'`): `continueHistory`
+ * (`NEW_HISTORY`) stamps `period.valid_from = clock_timestamp()` a few milliseconds
+ * AFTER the platform `proof.issuedAt`, so that comparison would refuse the very proof
+ * that established the binding (`AC-P1-1`, see `acceptProof`).
+ *
+ * The isolation branch walks the inline `channel_binding_consent_changes` lineage: a
+ * `CONSENT_CHANGED` successor of the isolated binding is still the same isolated
+ * history, so the decision that created the root binding remains the anchor.
+ */
 async function numberAnchorOf(client: PoolClient, endpointId: string, binding: ActiveBinding,
   lockedNumbers: readonly NumberKey[], lockedPeriods: readonly LockedPeriod[]): Promise<NumberAnchor> {
   const { rows: [row] } = await client.query<NumberAnchor>(`
+    WITH RECURSIVE binding_lineage(binding_id, depth) AS (
+      SELECT $2::uuid, 0
+      UNION ALL
+      SELECT change.old_binding_id, lineage.depth + 1
+        FROM foundation.channel_binding_consent_changes change
+        JOIN binding_lineage lineage ON lineage.binding_id=change.new_binding_id
+        JOIN foundation.endpoint_bindings previous
+          ON previous.id=change.old_binding_id
+         AND previous.endpoint_id=change.endpoint_id
+         AND previous.identity_id=change.identity_id
+         AND previous.state='REVOKED'
+         AND previous.revoke_reason='CONSENT_CHANGED'
+       WHERE lineage.depth < 32
+    )
     SELECT period.id AS period_id, CASE WHEN period.id IS NULL THEN isolation.id END AS isolation_id,
       coalesce(period.number_digest, isolation.number_digest) AS digest, period.digest_key_id AS digest_key_id,
       greatest(binding.bound_at, coalesce(period.valid_from, isolation.decided_at))::text AS started_at
     FROM foundation.endpoint_bindings binding
     LEFT JOIN foundation.phone_identity_numbers period ON period.identity_id=binding.identity_id AND period.valid_to IS NULL
-    LEFT JOIN foundation.identity_continuations isolation ON isolation.isolated_binding_id=binding.id
-      AND isolation.endpoint_id=binding.endpoint_id AND isolation.created_identity_id=binding.identity_id AND isolation.outcome='ISOLATED'
+    LEFT JOIN foundation.identity_continuations isolation ON isolation.endpoint_id=binding.endpoint_id
+      AND isolation.created_identity_id=binding.identity_id AND isolation.outcome='ISOLATED'
+      AND isolation.isolated_binding_id IN (SELECT lineage.binding_id FROM binding_lineage lineage)
     WHERE binding.endpoint_id=$1 AND binding.id=$2`, [endpointId, binding.id]);
   if (!row || !row.started_at || !row.digest || (row.period_id === null && row.isolation_id === null)
     || (row.period_id !== null && !lockedPeriods.some((period) => period.id === row.period_id))
@@ -134,12 +193,59 @@ async function openCommand(client: PoolClient, ports: Pick<NumberChangePorts, 'r
     ...journalFingerprint(ports.ring, operation, actorScope, intent) } };
 }
 
+/**
+ * §4.2 (`D19`/`D24`, `AC-P1-1`): the acceptance facts of the FIRST cross-channel consent
+ * of a MAX binding, which the ordinary `proof.issuedAt >= anchor.started_at` comparison
+ * cannot judge.
+ *
+ * The proof that established the binding (`NEW_HISTORY`, `binding.version === 1`) was
+ * issued BEFORE PostgreSQL stamped `period.valid_from` / `binding.bound_at`, so the
+ * strict instant comparison would answer a false `409 CHANNEL_PROOF_STALE` for the very
+ * proof the customer is now consenting with. What makes it usable instead is that it is
+ * the LIVE, UNSPENT proof of the ACTIVE anchor:
+ *   * its admission window is still open (`validUntil > now`, `fresh = true`);
+ *   * it names THIS connection, endpoint, payload and the anchor's number digest;
+ *   * it is not spent in `number_action_proof_uses` or `channel_proof_consumptions`;
+ *   * no later CLOSED period of this identity superseded the anchor after the proof was
+ *     issued (`valid_to > proof.issuedAt`).
+ */
+const PRIMARY_CONSENT_PROOF_SQL = `
+  SELECT
+    $1::timestamptz > pg_catalog.clock_timestamp() AS admission_live,
+    EXISTS (SELECT 1 FROM foundation.channel_proofs proof
+             WHERE proof.id=$2::uuid AND proof.connection_id=$3::uuid AND proof.endpoint_id=$4::uuid
+               AND proof.payload_sha256=$5 AND proof.number_digest=$6 AND proof.issued_at=$7::timestamptz)
+      AS proof_matches,
+    (($8::uuid IS NOT NULL AND EXISTS (
+        SELECT 1 FROM foundation.phone_identity_numbers period
+         WHERE period.id=$8::uuid AND period.identity_id=$9::uuid AND period.valid_to IS NULL
+           AND period.number_digest=$6))
+     OR ($8::uuid IS NULL AND $10::uuid IS NOT NULL AND EXISTS (
+        SELECT 1 FROM foundation.identity_continuations decision
+         WHERE decision.id=$10::uuid AND decision.outcome='ISOLATED'
+           AND decision.isolated_binding_id=$11::uuid AND decision.endpoint_id=$4::uuid
+           AND decision.number_digest=$6)))
+      AS anchor_matches,
+    NOT EXISTS (SELECT FROM foundation.number_action_proof_uses used WHERE used.proof_id=$2::uuid)
+      AS uses_clear,
+    NOT EXISTS (SELECT FROM foundation.channel_proof_consumptions consumed WHERE consumed.proof_id=$2::uuid)
+      AS consumptions_clear,
+    NOT EXISTS (SELECT FROM foundation.phone_identity_numbers closed
+                 WHERE closed.identity_id=$9::uuid AND closed.valid_to IS NOT NULL
+                   AND closed.valid_to > $7::timestamptz)
+      AS no_later_closed`;
+
 async function acceptProof(client: PoolClient, endpointId: string, claim: ChannelClaim,
-  number: ResolvedNumber, anchor: NumberAnchor): Promise<string> {
+  number: ResolvedNumber, anchor: NumberAnchor, binding: ActiveBinding): Promise<string> {
   const { proof, context } = claim;
-  const { rows: [admission] } = await client.query<{ after_anchor: boolean }>(`
-    SELECT $1::timestamptz >= $2::timestamptz AS after_anchor`, [proof.issuedAt, anchor.started_at]);
-  if (!admission?.after_anchor) { return deny('CHANNEL_PROOF_STALE'); }
+  // `binding.version === 1 && binding.mode === 'CONSENT_REQUIRED'` is exactly the first
+  // cross-channel consent of a MAX binding: its anchor was stamped after this proof.
+  const primaryConsent = binding.version === 1 && binding.mode === 'CONSENT_REQUIRED';
+  if (!primaryConsent) {
+    const { rows: [admission] } = await client.query<{ after_anchor: boolean }>(`
+      SELECT $1::timestamptz >= $2::timestamptz AS after_anchor`, [proof.issuedAt, anchor.started_at]);
+    if (!admission?.after_anchor) { return deny('CHANNEL_PROOF_STALE'); }
+  }
   const proofRow = await recordProof(client, { id: randomUUID(), connectionId: context.connectionId, endpointId,
     method: proof.method, senderLinkKind: proof.senderLink.kind, number, payloadSha256: proof.payloadSha256,
     issuedAt: proof.issuedAt, receivedAt: proof.admission.receivedAt, validUntil: proof.admission.validUntil });
@@ -151,6 +257,18 @@ async function acceptProof(client: PoolClient, endpointId: string, claim: Channe
     FROM foundation.channel_proofs proof WHERE proof.id=$1 FOR UPDATE OF proof`,
   [proofRow.id, number.digest, proof.issuedAt, proof.method, proof.senderLink.kind]);
   if (!proofState?.fresh_for_number || proofState.used) { return deny('CHANNEL_PROOF_REQUIRED'); }
+  if (primaryConsent) {
+    if (!proof.admission.fresh) { return deny('CHANNEL_PROOF_STALE'); }
+    const { rows: [primary] } = await client.query<{ admission_live: boolean; proof_matches: boolean;
+      anchor_matches: boolean; uses_clear: boolean; consumptions_clear: boolean;
+      no_later_closed: boolean }>(PRIMARY_CONSENT_PROOF_SQL, [proof.admission.validUntil, proofRow.id,
+      context.connectionId, endpointId, proof.payloadSha256, number.digest, proof.issuedAt,
+      anchor.period_id, binding.identityId, anchor.isolation_id, binding.id]);
+    if (!primary?.admission_live || !primary.proof_matches || !primary.anchor_matches
+      || !primary.uses_clear || !primary.consumptions_clear || !primary.no_later_closed) {
+      return deny('CHANNEL_PROOF_STALE');
+    }
+  }
   return proofRow.id;
 }
 
@@ -239,6 +357,13 @@ export async function replaceNumber(client: PoolClient, ports: NumberChangePorts
     await ports.revocationGate.assertRuntimeReady(client);
   }
   const connection = await lockContinuationConnection(client, context);
+  /*
+   * §4.3 (`MAX-02`, `MAX-P1-2`): a MAX account physically cannot change the phone of an
+   * existing account, so Г3 is refused here as a domain rule — not only hidden in the UI.
+   * The refusal is the same neutral `409 IDENTITY_CONFLICT` the resolver uses, so the
+   * call cannot be used to probe another number's ownership.
+   */
+  if (connection.provider === 'MAX') { return deny('IDENTITY_CONFLICT'); }
   const number = requireProof(ports.ring, context, proof);
   const { endpointId, binding, numbers, periods } = await lockBindingScope(client, context, number);
   if (ports.revocationGate) {
@@ -270,7 +395,7 @@ export async function replaceNumber(client: PoolClient, ports: NumberChangePorts
   const ownership = await ports.ownership?.resolve(client, { number, endpointId });
   if (occupied || ownership?.kind === 'AMBIGUOUS' || (ownership && ownership.identityId !== binding.identityId)
     || await reissueRecorded(client, number)) { return deny('IDENTITY_CONFLICT'); }
-  const proofId = await acceptProof(client, endpointId, input.newClaim, number, anchor);
+  const proofId = await acceptProof(client, endpointId, input.newClaim, number, anchor, binding);
   const mode = await replacementMode(client, connection.provider, endpointId);
   const t0 = await decisionClock(client);
 
@@ -310,7 +435,60 @@ export async function replaceNumber(client: PoolClient, ports: NumberChangePorts
     bindingId: successor.id, bindingVersion: successor.version, changedAt: t0 };
 }
 
-/** §4.5: append a consent event and version the binding only if it owns a number. */
+/**
+ * Whether migration `044` added `channel_binding_consent_changes.action` to THIS database.
+ *
+ * The column is the only carrier of a `'DECLINED'` edge (whose `consent_id` is `NULL`).
+ * Probing it keeps the pre-`044` database fixtures (`stopBefore: 037 / 040`) green: on
+ * those schemas `'GIVEN'`/`'REVOKED'` write exactly the original three-value shape, and a
+ * `'DECLINED'` command (a MAX-only flow that cannot exist before `044`) is `NOT_READY`
+ * instead of an SQL error.
+ */
+async function consentChangeActionColumn(client: PoolClient): Promise<boolean> {
+  const { rows: [row] } = await client.query<{ present: boolean }>(`
+    SELECT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_attribute attribute
+        JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid
+        JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace
+       WHERE namespace.nspname = 'foundation' AND relation.relname = 'channel_binding_consent_changes'
+         AND attribute.attname = 'action' AND NOT attribute.attisdropped) AS present`);
+  return row?.present === true;
+}
+
+/**
+ * §3.7 replay of a `'DECLINED'` command.
+ *
+ * Its `result_id` is the immutable `channel_binding_consent_changes` row — or the binding
+ * id itself for the idempotent `LOCAL_ONLY` no-op. The answer is re-read against the
+ * CURRENT state, never trusted: the change edge must still be a `'DECLINED'` edge without
+ * a consent, and it must still produce the endpoint's ACTIVE binding.
+ */
+async function declinedConsentReplayValid(client: PoolClient, endpointId: string, binding: ActiveBinding,
+  stored: StoredCommandResult): Promise<boolean> {
+  const { rows: [change] } = await client.query<{ id: string; consent_id: string | null;
+    new_binding_id: string; action: string | null }>(`
+    SELECT change.id, change.consent_id, change.new_binding_id, change.action
+      FROM foundation.channel_binding_consent_changes change
+      LEFT JOIN foundation.consent_records consent ON consent.id = change.consent_id
+     WHERE change.id=$1::uuid AND change.endpoint_id=$2::uuid AND change.identity_id=$3::uuid`,
+  [stored.resultId, endpointId, binding.identityId]);
+  if (!change) {
+    // The idempotent no-op: the command wrote no edge because the binding was already
+    // `LOCAL_ONLY`, so its result names the binding it left untouched.
+    return stored.resultId === binding.id && binding.mode === 'LOCAL_ONLY';
+  }
+  return change.action === 'DECLINED' && change.consent_id === null && change.new_binding_id === binding.id;
+}
+
+/**
+ * §4.5: append a consent event and version the binding only if it owns a number.
+ *
+ * `'GIVEN'`/`'REVOKED'` write a `consent_records` row and name it in the command result.
+ * `'DECLINED'` (`D19`/`D24`, «оставить только в MAX») writes NO consent at all: the
+ * immutable change edge is the evidence, so `identity_command_results.result_id` names
+ * that edge (or the binding id for the idempotent `LOCAL_ONLY` no-op), and the replay
+ * re-reads it instead of a consent.
+ */
 export async function changeCrossChannelConsent(
   client: PoolClient,
   ports: Pick<NumberChangePorts, 'ring' | 'revocationJournal' | 'revocationGate' | 'onRevocationPrepared'>,
@@ -328,13 +506,23 @@ export async function changeCrossChannelConsent(
   if (ports.revocationGate) {
     await ports.revocationGate.assertScopeResolved(client, 'BINDING', binding.id, 'BINDING_REVOKED');
   }
+  const actionColumn = await consentChangeActionColumn(client);
+  if (input.action === 'DECLINED' && !actionColumn) { return deny('NOT_READY'); }
   const { stored, journal } = await openCommand(client, ports, 'CHANGE_CONSENT', context, input.key,
     { action: input.action, expectedBindingVersion: input.expectedBindingVersion,
       documentVersionId: input.action === 'GIVEN' ? input.documentVersionId : null,
       numberDigest: number?.digest.toString('hex') ?? null });
   if (stored) {
-    if (ports.revocationGate && stored.resultId) {
+    // A `'DECLINED'` command has no consent to re-check: its result is the change edge.
+    if (ports.revocationGate && stored.resultId && input.action !== 'DECLINED') {
       await ports.revocationGate.assertScopeResolved(client, 'CONSENT', stored.resultId, 'BINDING_REVOKED');
+    }
+    if (input.action === 'DECLINED') {
+      if (stored.resultBindingId !== binding.id
+        || !await declinedConsentReplayValid(client, endpointId, binding, stored)) {
+        return deny('BINDING_REVOKED');
+      }
+      return { replayed: true };
     }
     const { rows: [result] } = await client.query<{ valid: boolean }>(`
       SELECT consent.action='REVOKED' OR (doc.current_version_id=consent.document_version_id
@@ -348,15 +536,15 @@ export async function changeCrossChannelConsent(
   }
   if (binding.version !== input.expectedBindingVersion) { return deny('PRECONDITION_FAILED'); }
   const anchor = await numberAnchorOf(client, endpointId, binding, numbers, periods);
-  const document = await crossChannelDocument(client, true);
-  if (!document) { return deny('CONSENT_REQUIRED'); }
-  let consentId: string;
+  let consentId: string | null = null;
   let nextMode: BindingMode;
   if (input.action === 'GIVEN') {
+    const document = await crossChannelDocument(client, true);
+    if (!document) { return deny('CONSENT_REQUIRED'); }
     if (!number || !anchor.digest?.equals(number.digest)
       || (anchor.digest_key_id !== null && anchor.digest_key_id !== number.keyId)) { return deny('IDENTITY_CONFLICT'); }
     if (input.documentVersionId !== document.current_version_id) { return deny('CONSENT_REQUIRED'); }
-    await acceptProof(client, endpointId, input.claim, number, anchor);
+    await acceptProof(client, endpointId, input.claim, number, anchor, binding);
     const existing = await liveConsentOf(client, endpointId, document.id, document.current_version_id, true);
     if (existing) {
       consentId = existing;
@@ -371,7 +559,9 @@ export async function changeCrossChannelConsent(
       if (inserted.rowCount !== 1) { return deny('CONSENT_REQUIRED'); }
     }
     nextMode = consentGiven(consentId);
-  } else {
+  } else if (input.action === 'REVOKED') {
+    const document = await crossChannelDocument(client, true);
+    if (!document) { return deny('CONSENT_REQUIRED'); }
     const givenId = await liveConsentOf(client, endpointId, document.id, document.current_version_id, false);
     if (!givenId) { return deny('CONSENT_REQUIRED'); }
     if (ports.revocationGate) {
@@ -390,9 +580,17 @@ export async function changeCrossChannelConsent(
       FROM foundation.consent_records WHERE id=$2 ON CONFLICT DO NOTHING`, [consentId, givenId, input.evidenceRef]);
     if (inserted.rowCount !== 1) { return deny('CONSENT_REQUIRED'); }
     nextMode = consentRequired;
+  } else {
+    /*
+     * §4.2 «Оставить только в MAX»: NO legal document and NO `consent_records` row are
+     * required (`D19`). The mode change itself is the record, and the consent-scope gate
+     * is deliberately not asked — there is no consent to resolve.
+     */
+    nextMode = localOnly;
   }
 
   let bindingId = binding.id;
+  let changeRowId: string | null = null;
   if (anchor.period_id !== null) {
     const { rows: [basis] } = await client.query<{ id: string | null }>(`
       SELECT cross_channel_consent_id AS id FROM foundation.endpoint_bindings WHERE id=$1`, [binding.id]);
@@ -407,11 +605,27 @@ export async function changeCrossChannelConsent(
       }
       const successor = await successorOf(client, endpointId, binding, nextMode, 'CONSENT_CHANGED');
       bindingId = successor.id;
-      await client.query(`INSERT INTO foundation.channel_binding_consent_changes
-        (id,identity_id,endpoint_id,old_binding_id,new_binding_id,consent_id) VALUES ($1,$2,$3,$4,$5,$6)`,
-      [randomUUID(), binding.identityId, endpointId, binding.id, bindingId, consentId]);
+      changeRowId = randomUUID();
+      // `044` adds the `action` column; on a pre-`044` schema the three-value row is
+      // written exactly as before so the older fixtures keep passing.
+      if (actionColumn) {
+        await client.query(`INSERT INTO foundation.channel_binding_consent_changes
+          (id,identity_id,endpoint_id,old_binding_id,new_binding_id,consent_id,action) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [changeRowId, binding.identityId, endpointId, binding.id, bindingId, consentId, input.action]);
+      } else {
+        await client.query(`INSERT INTO foundation.channel_binding_consent_changes
+          (id,identity_id,endpoint_id,old_binding_id,new_binding_id,consent_id) VALUES ($1,$2,$3,$4,$5,$6)`,
+        [changeRowId, binding.identityId, endpointId, binding.id, bindingId, consentId]);
+      }
     }
   }
-  await recordCommandResult(client, { ...journal, outcome: 'CONSENT_CHANGED', resultId: consentId, resultBindingId: bindingId });
+  /*
+   * §3.7: for `'DECLINED'` the result id is the change edge (or the binding id when it was
+   * already `LOCAL_ONLY`, an idempotent no-op); `'GIVEN'`/`'REVOKED'` keep naming the
+   * consent row their replay re-reads.
+   */
+  const resultId = input.action === 'DECLINED' ? (changeRowId ?? binding.id) : consentId;
+  if (resultId === null) { return deny('NOT_READY'); }
+  await recordCommandResult(client, { ...journal, outcome: 'CONSENT_CHANGED', resultId, resultBindingId: bindingId });
   return { replayed: false };
 }

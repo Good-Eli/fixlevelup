@@ -240,6 +240,19 @@ describe('P04 CRM exact generated transport', () => {
     await expect(exact()).resolves.toEqual(version);
   });
 
+  it('reads the city symptom picker as a strictly bounded city-scoped page', async () => {
+    // D114: `cityFaults` is the only symptom read the CITY role can reach (`pricing.read`).
+    const fault = { id: revision, code: 'qa-fault', name: 'Симптом QA', categoryId: category };
+    const page = { items: [fault], pageInfo: { nextCursor: null } };
+    mock(reply({ items: [{ ...fault, cityId: city }], pageInfo: { nextCursor: null } }, 200),
+      reply({ items: [fault, fault], pageInfo: { nextCursor: null } }, 200),
+      reply({ items: [{ ...fault, categoryId: null }], pageInfo: { nextCursor: null } }, 200), reply(page, 200));
+    const read = () => readP04(signal(), 'cityFaults', { params: { cityId: city }, query: { limit: '20' } });
+    // An unprojected field, a duplicated row and a missing category are all refused.
+    for (let attempt = 0; attempt < 3; attempt++) { await expect(read()).rejects.toThrow(); }
+    await expect(read()).resolves.toEqual(page);
+  });
+
   it('decodes only bounded own-city hints with actual scoped pricing read capability', async () => {
     const base = { staffId: actor.staffId, role: { id: actor.staffId, type: 'SYSTEM', code: 'ADMIN' }, permissions: ['pricing.read'] };
     const mixed = { ...base, p04Permissions: [{ code: 'pricing.read', scope: 'GLOBAL' }, { code: 'pricing.manage', scope: 'CITY' }] };

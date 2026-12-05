@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { CatalogClient, CatalogReceipt } from '../../catalog/contracts.js';
 import { categoryRef, nextVersion, wrote } from '../../catalog/records.js';
 import { mutate } from '../../catalog/transaction.js';
-import { amountMinor, choice, currency, expectedVersion, flag, integer, optionalText, record, refuse, slug, text, uuid } from '../../catalog/validation.js';
+import { amountMinor, choice, currency, expectedVersion, flag, integer, optionalText, optionalUuid, record, refuse, slug, text, uuid } from '../../catalog/validation.js';
+import { p044Columns } from './columns.js';
 import {
   BODY_KEYS, CLOCK, CLOSE_KEYS, SCHEDULE_KEYS, closeKey, lockCity, pricingAudit, revision, scheduleBody, scheduleKey, writeSchedule,
 } from './write-support.js';
@@ -45,11 +46,22 @@ export interface PolicyBody {
   readonly maxManualDeltaMinor: string;
   readonly priorities: readonly { readonly ruleId: string; readonly priority: number }[];
   readonly compatibilities: readonly { readonly leftRuleId: string; readonly rightRuleId: string }[];
+  /** `D114` minutes until a visit slot counts as `⚡ ЭКСПРЕСС`; `120` when omitted. */
+  readonly expressThresholdMinutes?: number;
+}
+interface ParsedPolicyBody extends Omit<PolicyBody, 'expressThresholdMinutes'> {
+  readonly expressThresholdMinutes: number;
 }
 export type PublishPolicyInput = ScheduleKey & PolicyBody & ScheduleBody;
 export type ClosePolicyInput = ScheduleKey & CloseTarget;
 export type ReplacePolicyInput = ClosePolicyInput & PolicyBody & Omit<ScheduleBody, 'validFrom'>;
-export interface CreateEstimateInput { readonly cityId: string; readonly categoryId: string; readonly code: string }
+export interface CreateEstimateInput {
+  readonly cityId: string;
+  readonly categoryId: string;
+  readonly code: string;
+  /** `D114` symptom of the same category, or `null` for the whole category. */
+  readonly faultId?: string | null;
+}
 interface EstimateKey extends ScheduleKey { readonly estimateId: string }
 export type ArchiveEstimateInput = EstimateKey;
 export interface EstimateBody {
@@ -66,7 +78,8 @@ export type ReplaceEstimateInput = CloseEstimateInput & EstimateBody & Omit<Sche
 
 const RULE_FIELDS = ['kind','title','method','base','currency','fixedMinor','rateBps','minBase','maxBase','minDelta','maxDelta',
   'startMinute','endMinute','wrapsMidnight','categoryIds'] as const;
-const POLICY_FIELDS = ['currency','taxDisplay','roundingMode','units','maxManualDeltaMinor','priorities','compatibilities'] as const;
+const POLICY_FIELDS = ['currency','taxDisplay','roundingMode','units','maxManualDeltaMinor','priorities','compatibilities',
+  'expressThresholdMinutes'] as const;
 const ESTIMATE_FIELDS = ['title','currency','minMinor','maxMinor','conditions','disclaimer'] as const;
 type ScheduleMode = 'publish' | 'replace' | 'close';
 
@@ -211,7 +224,7 @@ export async function closeRule(client: CatalogClient, actor: string, input: Clo
   return changeRule(client,actor,input,'close');
 }
 
-function policyBody(dto: Record<string, unknown>): PolicyBody {
+function policyBody(dto: Record<string, unknown>): ParsedPolicyBody {
   const rawUnits = dto['units'];
   if (!rawUnits || typeof rawUnits !== 'object') {refuse('INVALID_INPUT','units');}
   const ownKeys = Reflect.ownKeys(rawUnits);
@@ -231,9 +244,11 @@ function policyBody(dto: Record<string, unknown>): PolicyBody {
     return left < right ? {leftRuleId:left,rightRuleId:right} : {leftRuleId:right,rightRuleId:left};
   });
   requireDistinct(compatibilities.map(p=>`${p.leftRuleId}:${p.rightRuleId}`),'compatibilities');
+  const expressThresholdMinutes = dto['expressThresholdMinutes'] === undefined
+    ? 120 : integer(dto['expressThresholdMinutes'],15,1440,'expressThresholdMinutes');
   return {currency:currency(dto['currency']), taxDisplay:text(dto['taxDisplay'],200,'taxDisplay'),
     roundingMode:choice(dto['roundingMode'],ROUNDING_MODES,'roundingMode'), units,
-    maxManualDeltaMinor:amountMinor(dto['maxManualDeltaMinor']), priorities,compatibilities};
+    maxManualDeltaMinor:amountMinor(dto['maxManualDeltaMinor']), priorities,compatibilities, expressThresholdMinutes};
 }
 
 async function changePolicy(client: CatalogClient, reviewedBy: string, input: unknown, mode: ScheduleMode) {
@@ -241,12 +256,22 @@ async function changePolicy(client: CatalogClient, reviewedBy: string, input: un
   const key = scheduleKey(dto,mode==='publish'), end = mode==='publish' ? null : closeKey(dto);
   if (mode === 'close') {return writeSchedule(client,actor,'policy',null,key,end,null,notPublishing);}
   const schedule = scheduleBody(dto,end?.at), body = policyBody(dto);
+  // `express_threshold_minutes` is an additive `044` column (D114); on a pre-`044`
+  // database the policy keeps the documented `120` default from its DTO projection.
+  const columns = await p044Columns(client);
   return writeSchedule(client,actor,'policy',null,key,end,{schedule,insert:async(v) => {
-    wrote((await client.query(`INSERT INTO foundation.pricing_policy_versions(id,series_id,city_id,city_version_id,version,
-      source_ref,reviewed_by,valid_from,valid_until,currency,tax_display,rounding_mode,units,max_manual_delta_minor,priority_count,compatibility_count)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16)`,
-    [...versionParameters(v,key,schedule,actor),body.currency,body.taxDisplay,body.roundingMode,JSON.stringify(body.units),
-      body.maxManualDeltaMinor,body.priorities.length,body.compatibilities.length])).rowCount);
+    const values = [...versionParameters(v,key,schedule,actor),body.currency,body.taxDisplay,body.roundingMode,JSON.stringify(body.units),
+      body.maxManualDeltaMinor,body.priorities.length,body.compatibilities.length];
+    wrote((await client.query(columns.policyExpressThresholdMinutes
+      ? `INSERT INTO foundation.pricing_policy_versions(id,series_id,city_id,city_version_id,version,
+        source_ref,reviewed_by,valid_from,valid_until,currency,tax_display,rounding_mode,units,max_manual_delta_minor,priority_count,
+        compatibility_count,express_threshold_minutes)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17)`
+      : `INSERT INTO foundation.pricing_policy_versions(id,series_id,city_id,city_version_id,version,
+        source_ref,reviewed_by,valid_from,valid_until,currency,tax_display,rounding_mode,units,max_manual_delta_minor,priority_count,
+        compatibility_count)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16)`,
+    columns.policyExpressThresholdMinutes ? [...values, body.expressThresholdMinutes] : values)).rowCount);
     if (body.priorities.length) {
       const {rowCount}=await client.query(`INSERT INTO foundation.price_rule_priorities(policy_version_id,rule_id,priority)
         SELECT $1,rule_id,priority FROM unnest($2::uuid[],$3::int[]) AS u(rule_id,priority)`,
@@ -273,13 +298,28 @@ export async function closePolicy(client: CatalogClient, actor: string, input: C
 }
 
 export async function createEstimate(client: CatalogClient, reviewedBy: string, input: CreateEstimateInput): Promise<CatalogReceipt> {
-  const actor = uuid(reviewedBy,'reviewedBy'), dto = record(input,['cityId','categoryId','code']);
+  const actor = uuid(reviewedBy,'reviewedBy'), dto = record(input,['cityId','categoryId','code','faultId']);
   const cityId = uuid(dto['cityId'],'cityId'), categoryId = uuid(dto['categoryId'],'categoryId'), code = slug(dto['code'],2,64,'code');
+  const faultId = optionalUuid(dto['faultId'],'faultId');
   return mutate(client,async () => {
     await lockCity(client,cityId); await categoryRef(client,categoryId,true);
+    // `fault_id` is an additive `044` column (D114): on a pre-`044` database the series
+    // is created with the documented `NULL` fallback instead of failing.
+    const columns = await p044Columns(client);
+    if (faultId !== null && columns.estimateFaultId) {
+      // The `044` composite FK and identity guard need a live published FAULT of the
+      // same category; refusing here keeps a bad reference a domain error, not a 500.
+      const { rowCount } = await client.query(`SELECT 1 FROM foundation.catalog_directory_entries
+        WHERE id=$1 AND kind='FAULT' AND category_id=$2 AND archived_at IS NULL AND current_version_id IS NOT NULL`,
+      [faultId, categoryId]);
+      if (rowCount !== 1) {refuse('NOT_FOUND','faultId');}
+    }
     const id = randomUUID();
-    const {rows}=await client.query<{row_version:number}>(`INSERT INTO foundation.public_price_estimate_series(id,city_id,category_id,code)
-      VALUES($1,$2,$3,$4) ON CONFLICT(city_id,category_id,code) DO NOTHING RETURNING row_version`,[id,cityId,categoryId,code]);
+    const {rows}= columns.estimateFaultId
+      ? await client.query<{row_version:number}>(`INSERT INTO foundation.public_price_estimate_series(id,city_id,category_id,code,fault_id)
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING row_version`,[id,cityId,categoryId,code,faultId])
+      : await client.query<{row_version:number}>(`INSERT INTO foundation.public_price_estimate_series(id,city_id,category_id,code)
+        VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING row_version`,[id,cityId,categoryId,code]);
     const receipt = {id,version:(rows[0] ?? refuse('CONFLICT','code')).row_version};
     await pricingAudit(client,'estimate.create',actor,receipt,{cityId,estimateId:id});
     return receipt;

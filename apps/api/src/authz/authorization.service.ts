@@ -7,10 +7,12 @@ import { P03_REFERENCE_TYPES } from '@fixlevelup/p03-contracts';
 import type { P03Target } from '@fixlevelup/p03-contracts';
 import type { Principal, StaffWebPrincipal } from './principal.js';
 import type {
-  Capability, ChannelAdminCapability, GeoCapability, GeoGrant, P03Capability, P03Grant, P05Capability, P05Grant, Scope,
+  Capability, ChannelAdminCapability, CloudWitnessCapability, GeoCapability, GeoGrant, P03Capability, P03Grant,
+  P05Capability, P05Grant, Scope,
 } from './capability.js';
 import {
-  CHANNEL_ADMIN_CAPABILITIES, CHANNEL_ADMIN_MODULE, GEO_CAPABILITIES, GEO_SCOPE_CONTRACT, isCapability, isChannelAdminCapability,
+  CHANNEL_ADMIN_CAPABILITIES, CHANNEL_ADMIN_MODULE, CLOUD_WITNESS_CAPABILITIES, CLOUD_WITNESS_MODULE,
+  GEO_CAPABILITIES, GEO_SCOPE_CONTRACT, isCapability, isChannelAdminCapability, isCloudWitnessCapability,
   isGeoCapability, isP03Capability, isP05Capability, PERMISSION_CONTRACT, PROTECTED_CAPABILITIES, scopeMatches,
 } from './capability.js';
 import { activeAdminCityIds, effectiveP03Grants } from './p03-grants.js';
@@ -59,6 +61,10 @@ export interface AccessView {
   /** P07-06a · the caller's effective `channels.*` codes (SYSTEM ADMIN, GLOBAL only). Present
    * only when migration 042 is installed and the set is non-empty; absent means no grant. */
   readonly channelPermissions?: readonly ChannelAdminCapability[];
+  /** P07-STORE · the caller's effective `cloud.witness.*` codes (SYSTEM ADMIN, GLOBAL only).
+   * Present only when migration 043 is installed and the set is non-empty; absent means no
+   * grant, so a pre-043 database can never be read as an implicit permission. */
+  readonly cloudWitnessPermissions?: readonly CloudWitnessCapability[];
 }
 export interface StaffWriteContext extends AccessView { readonly client: PoolClient; readonly principal: Principal }
 type Command<T> = (ctx: StaffWriteContext) => Promise<T>;
@@ -122,6 +128,59 @@ export interface ChannelAdminAuthorizationApi {
    * empty or unknown `requiredCapabilities` is a programming error (400 before any IO). */
   withChannelAdmin<T>(proof: SessionProof, requiredCapabilities: readonly ChannelAdminCapability[],
     fn: (ctx: ChannelAdminContext) => Promise<T>): Promise<T>;
+}
+
+/** P07-STORE · the 403 of the cloud witness administrative surface (§4.4). Every FORBIDDEN
+ * decided by `withCloudWitness` becomes this code; 401 (stale session) is unchanged. */
+export const CLOUD_WITNESS_FORBIDDEN = 'CLOUD_WITNESS_FORBIDDEN' as const;
+export class CloudWitnessForbidden extends HttpException {
+  readonly code = CLOUD_WITNESS_FORBIDDEN;
+  constructor() { super(CLOUD_WITNESS_FORBIDDEN, 403); this.name = 'CloudWitnessForbidden'; }
+}
+/** What a P07-STORE command sees after `withCloudWitness`: the locked transaction, the live
+ * CRM principal of the exact SYSTEM ADMIN and its effective `cloud.witness.*` codes. */
+export interface CloudWitnessContext {
+  readonly client: PoolClient;
+  readonly principal: StaffWebPrincipal;
+  readonly staffId: string;
+  readonly role: EffectiveRole;
+  readonly cloudWitnessPermissions: readonly CloudWitnessCapability[];
+}
+export interface CloudWitnessAuthorizationApi {
+  /** Each required code is checked independently (`manage` never implies `read`). An empty
+   * or unknown `requiredCapabilities` is a programming error (400 before any IO).
+   *
+   * `mode` is `'read'` by default. A MUTATION passes `'write'`, so the callback's SQL runs on
+   * the SAME authorization transaction that `assertProofCurrent` re-verifies immediately
+   * before COMMIT: a session that expires during an out-of-transaction S3 round trip then
+   * rolls the mutation back instead of returning `401` over an already-committed effect
+   * (§4.3: `4xx` is never journaled, and the PG mutation, its receipt and its audit row are
+   * one authorized transaction). */
+  withCloudWitness<T>(proof: SessionProof, requiredCapabilities: readonly CloudWitnessCapability[],
+    fn: (ctx: CloudWitnessContext) => Promise<T>, mode?: 'read' | 'write'): Promise<T>;
+}
+
+/**
+ * P07-STORE · the dedicated loader of `cloud.witness.*` authority (§4.3).
+ *
+ * `policy()` reads only `PERMISSION_CONTRACT` codes, so a `cloud.witness.*` row never
+ * becomes authority there. This loader is the only source: a CRM principal, the exact
+ * SYSTEM ADMIN role, an active ordinary (never protected) catalog row in the
+ * `cloud_witness` module and an enabled GLOBAL grant on the CURRENT role. Anything else is
+ * no grant, and a non-admin role or a Telegram principal does not even reach the query.
+ */
+export async function effectiveCloudWitnessGrants(client: PoolClient, principal: Principal,
+  role: EffectiveRole): Promise<readonly CloudWitnessCapability[]> {
+  if (principal.kind !== 'staff-web' || !isSystemAdmin(role)) { return Object.freeze([]); }
+  const { rows } = await client.query<{ code: string }>(
+    `SELECT p.code FROM foundation.role_permissions rp
+     JOIN foundation.permissions p ON p.code=rp.permission_code
+     WHERE rp.role_id=$1 AND rp.permission_code=ANY($2::text[]) AND p.module=$3
+       AND NOT p.protected AND p.active AND rp.enabled AND rp.scope_type='GLOBAL'
+     ORDER BY p.code`, [role.id, CLOUD_WITNESS_CAPABILITIES, CLOUD_WITNESS_MODULE]);
+  const codes = new Set<CloudWitnessCapability>();
+  for (const row of rows) { if (isCloudWitnessCapability(row.code)) { codes.add(row.code); } }
+  return Object.freeze([...codes]);
 }
 
 /**
@@ -442,6 +501,7 @@ interface LockedProof {
 interface PolicyRow {
   id: string; code: string; role_type: string; permission_code: string | null;
   scope_type: string | null; protected: boolean | null; p04_present?: boolean; p07_admin_present?: boolean;
+  p07_store_present?: boolean;
 }
 interface GeoGrantRow { code: string; scope: string; source: string }
 export function isSystemAdmin(role: EffectiveRole): boolean { return role.type === 'SYSTEM' && role.code === 'ADMIN'; }
@@ -471,7 +531,7 @@ function effectiveGeoGrant(code: unknown, scope: unknown, role: EffectiveRole, s
  * is not authority for a later read/write: every protected projection and command takes
  * the policy lock, verifies the specific session and reads the role on its own transaction. */
 export class AuthorizationService implements AuthorizationServiceApi, GeographyAuthorizationApi, P03AuthorizationApi, P04AuthorizationApi, P05AuthorizationApi,
-  ChannelAdminAuthorizationApi {
+  ChannelAdminAuthorizationApi, CloudWitnessAuthorizationApi {
   constructor(private readonly pool: Pick<Pool, 'connect'>) {}
 
   private async transaction<T>(mode: 'read' | 'write', fn: (client: PoolClient) => Promise<T>, receiptCommitMode: ReceiptCommitMode = false): Promise<T> {
@@ -521,7 +581,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
   }
 
   private async policy(client: PoolClient, principal: Principal, includeP04 = false,
-    includeChannels = false): Promise<AccessView & { geoPermissions: readonly GeoGrant[] }> {
+    includeChannels = false, includeCloudWitness = false): Promise<AccessView & { geoPermissions: readonly GeoGrant[] }> {
     // Legacy projections keep their statement sequence: detect 021 via pg_catalog in
     // the existing lookup, and never reference the new source relation on 018–020.
     const p04Marker = includeP04 && principal.kind === 'staff-web'
@@ -530,8 +590,12 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     // SQL doubles never see the extra `channels.*` statement.
     const p07Marker = includeChannels && principal.kind === 'staff-web'
       ? ", to_regclass('foundation.channel_admin_command_results') IS NOT NULL AS p07_admin_present" : '';
+    // P07-STORE: the same pg_catalog probe for migration 043, so an S0–S3 schema and a
+    // strict SQL double never see the extra `cloud_witness.*` statement.
+    const p07StoreMarker = includeCloudWitness && principal.kind === 'staff-web'
+      ? ", to_regclass('foundation.cloud_witness_command_results') IS NOT NULL AS p07_store_present" : '';
     const result = await client.query<PolicyRow>(
-      `SELECT r.id, r.code, r.role_type, p.code AS permission_code, rp.scope_type, p.protected${p04Marker}${p07Marker}
+      `SELECT r.id, r.code, r.role_type, p.code AS permission_code, rp.scope_type, p.protected${p04Marker}${p07Marker}${p07StoreMarker}
        FROM foundation.staff s
        JOIN foundation.staff_role_assignments a ON a.staff_id=s.id AND a.revoked_at IS NULL
        JOIN foundation.roles r ON r.id=a.role_id AND r.status='ACTIVE'
@@ -564,9 +628,12 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     const p04Permissions = includeP04 && first.p04_present === true ? await effectiveP04Grants(client, principal, role) : [];
     const channelPermissions = includeChannels && first.p07_admin_present === true && isSystemAdmin(role)
       ? await effectiveChannelAdminGrants(client, principal, role) : [];
+    const cloudWitnessPermissions = includeCloudWitness && first.p07_store_present === true && isSystemAdmin(role)
+      ? await effectiveCloudWitnessGrants(client, principal, role) : [];
     return { staffId: principal.staffId, role, permissions, geoPermissions,
       ...(p04Permissions.length ? { p04Permissions } : {}),
-      ...(channelPermissions.length ? { channelPermissions } : {}) };
+      ...(channelPermissions.length ? { channelPermissions } : {}),
+      ...(cloudWitnessPermissions.length ? { cloudWitnessPermissions } : {}) };
   }
 
   /** Geography grants on the same locked snapshot. Role grants come from the live role;
@@ -682,7 +749,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
   }
   async inspectAccess(proof: SessionProof): Promise<AccessView> {
     return this.withProof('read', proof, async (client, principal) => {
-      const view = await this.policy(client, principal, true, true);
+      const view = await this.policy(client, principal, true, true, true);
       const p03Permissions = await effectiveP03Grants(client, principal, view.role);
       const pricingRead = view.p04Permissions?.find(grant => grant.code === 'pricing.read');
       const pricingManage = view.p04Permissions?.find(grant => grant.code === 'pricing.manage');
@@ -701,10 +768,12 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
   }
   private async execute<T>(mode: 'read' | 'write', proof: SessionProof, capability: Capability, scope: Scope, operation: Command<T>): Promise<T> {
     return this.withProof(mode, proof, async (client, principal) => {
-      // P07-06a: the role editor and the role assignment must see the actor's own
-      // `channels.*` codes (RolesService.replacePermissions, StaffService.assign).
+      // P07-06a/P07-STORE: the role editor and the role assignment must see the actor's own
+      // `channels.*` and `cloud.witness.*` codes (RolesService.replacePermissions,
+      // StaffService.assign).
       const roleWrite = mode === 'write' && (capability === 'roles.permissions.manage' || capability === 'staff.role.assign');
-      const view = await this.policy(client, principal, roleWrite || (mode === 'write' && capability === 'staff.create'), roleWrite);
+      const view = await this.policy(client, principal, roleWrite || (mode === 'write' && capability === 'staff.create'),
+        roleWrite, roleWrite);
       requirePermission(view, capability, scope);
       const p03Permissions = await effectiveP03Grants(client, principal, view.role);
       return operation({ ...view, p03Permissions, client, principal });
@@ -741,6 +810,36 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
       });
     } catch (error) {
       if (error instanceof AuthorizationError && error.code === 'FORBIDDEN') { throw new ChannelEvidenceForbidden(); }
+      throw error;
+    }
+  }
+
+  /**
+   * P07-STORE · the single authorization port of the cloud witness administrative
+   * surface (§4.3, D89/D109). The live CRM session is verified on this transaction under
+   * the SHARED policy lock (`withProof('read')`), the role is read from the locked
+   * snapshot, and `cloud.witness.*` authority comes only from
+   * `effectiveCloudWitnessGrants`. Every required code must be held independently. Any
+   * FORBIDDEN — no assignment, a non-admin role, a Telegram principal, a missing code, or
+   * one raised by the callback — becomes `CLOUD_WITNESS_FORBIDDEN` (403); a stale session
+   * stays 401.
+   */
+  async withCloudWitness<T>(proof: SessionProof, requiredCapabilities: readonly CloudWitnessCapability[],
+    fn: (ctx: CloudWitnessContext) => Promise<T>, mode: 'read' | 'write' = 'read'): Promise<T> {
+    const required = [...requiredCapabilities];
+    if (!required.length || required.some((code) => !isCloudWitnessCapability(code))) { throw new BadRequestException(); }
+    try {
+      return await this.withProof(mode, proof, async (client, principal) => {
+        if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+        const view = await this.policy(client, principal);
+        if (!isSystemAdmin(view.role)) { throw new AuthorizationError('FORBIDDEN'); }
+        const cloudWitnessPermissions = await effectiveCloudWitnessGrants(client, principal, view.role);
+        if (required.some((code) => !cloudWitnessPermissions.includes(code))) { throw new AuthorizationError('FORBIDDEN'); }
+        return fn(Object.freeze({ client, principal, staffId: principal.staffId, role: view.role,
+          cloudWitnessPermissions }));
+      });
+    } catch (error) {
+      if (error instanceof AuthorizationError && error.code === 'FORBIDDEN') { throw new CloudWitnessForbidden(); }
       throw error;
     }
   }

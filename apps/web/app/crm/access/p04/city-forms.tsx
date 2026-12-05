@@ -1,11 +1,10 @@
 import { useState, type ReactNode } from 'react';
 import { type P04Body } from '@fixlevelup/p03-contracts/p04';
-import { Text, value } from '../management-ui';
-import { FormError } from '../p0305-client';
+import { Text } from '../management-ui';
 import { P04Form } from './shared';
 import {
-  estimateFields, fixedFields, POLICY_LIMITS, policyFields, RULE_BASES, RULE_METHODS, ROUNDING_MODES,
-  ruleFields, schedule, selectedLabel, utc, type Label, type PolicyRows, type RuleKind,
+  estimateCreateFields, estimateFields, fixedFields, POLICY_LIMITS, policyFields, RULE_BASES, RULE_METHODS, ROUNDING_MODES,
+  ruleFields, schedule, utc, type CityFault, type Label, type PolicyRows, type RuleKind,
 } from './city-wires';
 
 export function Option({ name, label, options }: { name: string; label: string; options: readonly string[] }) {
@@ -69,17 +68,22 @@ export function EstimateForm(props: FormBindings<ReturnType<typeof estimateField
     <Text name="disclaimer" label="Предупреждение об оценке" max={500} area/>
   </TemporalForm>;
 }
-export function EstimateCreateForm({ categories, draftKey, action }: {
-  categories: readonly Label[]; draftKey: string; action: (input: P04Body<'estimateCreate'>) => void;
+export function EstimateCreateForm({ categories, faults, draftKey, action }: {
+  categories: readonly Label[]; faults: readonly CityFault[]; draftKey: string; action: (input: P04Body<'estimateCreate'>) => void;
 }) {
+  const categoryName = (categoryId: string) => {
+    const category = categories.find(option => option.id === categoryId);
+    return category?.title ?? category?.code ?? 'Категория недоступна';
+  };
   return <P04Form draftKey={draftKey} title="Новый оценочный диапазон" submit="Создать диапазон"
-    action={form => {
-      const code = value(form, 'code', 64, false);
-      if (code.length < 2 || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(code)) { throw new FormError('Проверьте код диапазона.'); }
-      action({ code, categoryId: selectedLabel(form.get('categoryId'), categories) });
-    }}>
+    action={form => { action(estimateCreateFields(form, categories, faults)); }}>
     <Text name="code" label="Код диапазона" max={64} pattern="[a-z][a-z0-9]*(?:-[a-z0-9]+)*"/>
     <LabelField name="categoryId" label="Категория диапазона" options={categories}/>
+    <label>Симптом (необязательно)<select aria-label="Симптом (необязательно)" name="faultId" defaultValue="">
+      <option value="">Без привязки к симптому</option>
+      {faults.map(fault => <option key={fault.id} value={fault.id}>{`${categoryName(fault.categoryId)} · ${fault.name} · ${fault.code}`}</option>)}
+    </select></label>
+    <small>Симптом должен относиться к выбранной категории; без него диапазон относится к категории целиком.</small>
   </P04Form>;
 }
 export function RuleForm({ kind, categories, ...props }: FormBindings<ReturnType<typeof ruleFields>> & { kind: RuleKind; categories: readonly Label[] }) {
@@ -131,6 +135,8 @@ export function PolicyForm({ rules, ...props }: FormBindings<ReturnType<typeof p
     <Currency/><Text name="taxDisplay" label="Отображение налога" max={200}/>
     <Option name="roundingMode" label="Округление" options={ROUNDING_MODES}/>
     <Minor name="maxManualDeltaMinor" label="Максимальная ручная дельта (минорные единицы)"/>
+    <Text name="expressThresholdMinutes" label="Порог ЭКСПРЕСС (минуты)" max={4} pattern="[0-9]+" required={false}/>
+    <small>Порог ЭКСПРЕСС: 15–1440 минут; по умолчанию 120. Пустое поле сохраняет значение по умолчанию.</small>
     <Rows label="Точность единиц" section="units" count={rows.units} min={1} change={change('units')} render={i => <>
       <Text name={`unit-${String(i)}`} label="Код единицы" max={24} pattern="[a-z][a-z0-9]*(?:-[a-z0-9]+)*"/>
       <Text name={`scale-${String(i)}`} label="Шкала (0–6)" max={1} pattern="[0-6]"/>

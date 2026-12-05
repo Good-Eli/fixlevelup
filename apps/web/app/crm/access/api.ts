@@ -90,6 +90,21 @@ function channelPermissions(value: unknown): readonly ChannelAdminCapability[] |
   if (new Set(codes).size !== codes.length) { throw new Error('Duplicate channel grant'); }
   return codes;
 }
+// P07-STORE cloud witness role-editor policy (D109), kept local to the web app: the two
+// `cloud.witness.*` codes are stored only on the SYSTEM ADMIN role at GLOBAL. Not an
+// authorization decision — the server remains authoritative.
+export const CLOUD_WITNESS_CAPABILITIES = Object.freeze(['cloud.witness.read', 'cloud.witness.manage'] as const);
+export type CloudWitnessCapability = (typeof CLOUD_WITNESS_CAPABILITIES)[number];
+export function isCloudWitnessCapability(value: unknown): value is CloudWitnessCapability {
+  return typeof value === 'string' && (CLOUD_WITNESS_CAPABILITIES as readonly string[]).includes(value);
+}
+function cloudWitnessPermissions(value: unknown): readonly CloudWitnessCapability[] | undefined {
+  if (value === undefined) { return undefined; }
+  if (!Array.isArray(value) || value.length > CLOUD_WITNESS_CAPABILITIES.length) { throw new Error('Invalid cloud witness grant list'); }
+  const codes = value.map(v => { if (!isCloudWitnessCapability(v)) { throw new Error('Invalid cloud witness grant'); } return v; });
+  if (new Set(codes).size !== codes.length) { throw new Error('Duplicate cloud witness grant'); }
+  return codes;
+}
 function permission(value: unknown) {
   const r = object(value);
   // `scopes` is the authoritative list for a target role; legacy `scope` stays supported.
@@ -106,6 +121,10 @@ function permission(value: unknown) {
   if (isChannelAdminCapability(item.code) && (item.protected || item.module !== 'channels' || item.scope !== 'GLOBAL'
     || scopes.length !== 1 || scopes[0] !== 'GLOBAL')) {
     throw new Error('Invalid channel catalog permission');
+  }
+  if ((isCloudWitnessCapability(item.code) || item.code.startsWith('cloud.witness.')) && (!isCloudWitnessCapability(item.code)
+    || item.protected || item.module !== 'cloud_witness' || item.scope !== 'GLOBAL' || scopes.length !== 1 || scopes[0] !== 'GLOBAL')) {
+    throw new Error('Invalid cloud witness catalog permission');
   }
   return item;
 }
@@ -131,11 +150,13 @@ export type Identity = ReturnType<typeof identity>;
 export interface GeoGrantView { code: string; scope: 'GLOBAL' | 'CITY' }
 function access(value: unknown): { staffId: string; role: { id: string; code: string; type: 'SYSTEM' | 'CUSTOM' }; permissions: string[];
   geoPermissions?: GeoGrantView[]; p03Permissions?: readonly P03Grant[]; p04Permissions?: readonly P04Grant[];
-  p04PricingWriteCityIds?: readonly string[]; channelPermissions?: readonly ChannelAdminCapability[] } {
+  p04PricingWriteCityIds?: readonly string[]; channelPermissions?: readonly ChannelAdminCapability[];
+  cloudWitnessPermissions?: readonly CloudWitnessCapability[] } {
   const r = object(value); const rawRole = object(r['role']);
   const role = { id: id(rawRole['id']), code: text(rawRole['code']), type: roleType(rawRole['type']) };
   const p04 = p04Grants(role, r['p04Permissions']);
   const channels = channelPermissions(r['channelPermissions']);
+  const cloudWitness = cloudWitnessPermissions(r['cloudWitnessPermissions']);
   const rawCities = r['p04PricingWriteCityIds'];
   let p04PricingWriteCityIds: string[] | undefined;
   if (rawCities !== undefined) {
@@ -160,7 +181,8 @@ function access(value: unknown): { staffId: string; role: { id: string; code: st
     ...(geo === undefined ? {} : { geoPermissions: geo }), ...(p03 === undefined ? {} : { p03Permissions: p03 }),
     ...(p04 === undefined ? {} : { p04Permissions: p04 }),
     ...(p04PricingWriteCityIds === undefined ? {} : { p04PricingWriteCityIds }),
-    ...(channels === undefined ? {} : { channelPermissions: channels }) };
+    ...(channels === undefined ? {} : { channelPermissions: channels }),
+    ...(cloudWitness === undefined ? {} : { cloudWitnessPermissions: cloudWitness }) };
 }
 function list<T>(read: Decoder<T>) { return (v: unknown) => array(read, object(v)['items']); }
 function permissionCatalog(value: unknown) {

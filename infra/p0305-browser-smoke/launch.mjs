@@ -87,6 +87,12 @@ export const EXCLUDED_P07_MIGRATIONS = Object.freeze([
   '20261206000200_p07_channel_evidence',
   // P07-06a: append-only/guard triggers, ownership FKs, channels.* codes, per-column ACL.
   '20261206000300_p07_channel_admin_acl',
+  // P07-STORE: cloud witness tables, cloud.witness.* codes, generation-1 seed, column ACL.
+  '20261207000100_p07_cloud_event_witness',
+  // P07-ADAPTER-CORE: the six adapter-runtime tables, their guards and SECURITY DEFINER
+  // procedures, the per-column ACL, the MAX `DECLINED` consent action, the isolated-lineage
+  // guard of `request_effect_guard` and the D114 estimate-fault/express-threshold deltas.
+  '20261208000100_p07_channel_adapter_runtime',
 ]);
 const P05_CHAIN_LENGTH = PINNED_COUNT + EXCLUDED_P05_MIGRATIONS.length;
 const P07_01_CHAIN_LENGTH = 31;

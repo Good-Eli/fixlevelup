@@ -14,6 +14,8 @@ import { admin, has, hasGeo, hasP03, protects, type Snapshot } from './workspace
 import { Confirm, Form, Pages, Plain, Select, Text, choice, detail, instant, integer, path, value, type IO, type Read, type WriteCommand } from './management-ui';
 import { FormError, query, type Decoder } from './p0305-client';
 import { Geography } from './geography';
+import { CloudWitness } from './cloud-witness';
+import { hasCloudWitness, type CloudWitnessIO } from './cloud-witness-client';
 
 const R = P03_ROUTES;
 const lengths = P03_TEXT_LENGTHS;
@@ -37,7 +39,7 @@ export function managementCommand<O extends P03Operation>(write: WriteCommand, o
 export function p03Tabs(a: Access) {
   return [
     ...(hasGeo(a, 'geography.read') ? [{ id: 'geography', label: 'Города и зоны' } as const] : []),
-    ...(hasP03(a,'settings.fullread') || P03_REFERENCE_URL_TYPES.some(type => hasP03(a, P03_REFERENCE_TYPES[type].read)) ? [{ id: 'settings', label: 'Настройки и справочники' } as const] : []),
+    ...(hasP03(a,'settings.fullread') || P03_REFERENCE_URL_TYPES.some(type => hasP03(a, P03_REFERENCE_TYPES[type].read)) || hasCloudWitness(a, 'cloud.witness.read') ? [{ id: 'settings', label: 'Настройки и справочники' } as const] : []),
     ...(hasP03(a,'content.read') ? [{ id: 'content', label: 'Контент' } as const] : []),
     ...(hasP03(a,'legal.read') ? [{ id: 'legal', label: 'Документы' } as const] : []),
     ...(hasP03(a,'settings.readiness.read','GLOBAL') ? [{ id: 'readiness', label: 'Готовность' } as const] : []),
@@ -45,25 +47,31 @@ export function p03Tabs(a: Access) {
   ];
 }
 export type P03Section = ReturnType<typeof p03Tabs>[number]['id'];
-export function P03Desk({ data, section, read, write }: IO & { data: Snapshot; section: P03Section }) {
+export function P03Desk({ data, section, read, write, cloudWitness }: IO & { data: Snapshot; section: P03Section; cloudWitness?: CloudWitnessIO | undefined }) {
   const a = data.access;
   switch (section) {
     case 'geography': return <Geography data={data} read={read} write={write}/>;
-    case 'settings': return <Settings access={a} read={read} write={write}/>;
+    case 'settings': return <Settings access={a} read={read} write={write} cloudWitness={cloudWitness}/>;
     case 'content': return <Content access={a} read={read} write={write}/>;
     case 'legal': return <Legal access={a} read={read} write={write}/>;
     case 'readiness': return <Readiness read={read}/>;
     case 'bootstrap': return <Bootstrap access={a} read={read} write={write}/>;
   }
 }
-function Settings({ access, read, write }: IO & { access: Access }) {
+type SettingsTab = 'company' | 'cloud-witness' | P03ReferenceType;
+function Settings({ access, read, write, cloudWitness }: IO & { access: Access; cloudWitness?: CloudWitnessIO | undefined }) {
   const available = P03_REFERENCE_URL_TYPES.filter(type => hasP03(access, P03_REFERENCE_TYPES[type].read));
   const company = hasP03(access,'settings.fullread','GLOBAL');
-  const [active, setActive] = useState<'company' | P03ReferenceType | undefined>(company ? 'company' : available[0]);
+  const cloud = hasCloudWitness(access, 'cloud.witness.read');
+  const [active, setActive] = useState<SettingsTab | undefined>(company ? 'company' : available[0] ?? (cloud ? 'cloud-witness' : undefined));
   return <section><h2>Настройки и справочники</h2><nav aria-label="Настройки и типы справочников">
     {company && <button aria-pressed={active === 'company'} onClick={() => { setActive('company'); }}>Настройки компании</button>}
     {available.map(type => <button key={type} aria-pressed={active === type} onClick={() => { setActive(type); }}>{refNames[type]}</button>)}
+    {cloud && <button aria-pressed={active === 'cloud-witness'} onClick={() => { setActive('cloud-witness'); }}>Облачный журнал безопасности</button>}
   </nav>{active === 'company' ? <Company manage={hasP03(access,'settings.manage','GLOBAL')} read={read} write={write}/>
+    : active === 'cloud-witness' ? (cloudWitness === undefined
+      ? <p>Раздел «Облачный журнал безопасности» недоступен: загрузка состояния не подключена.</p>
+      : <CloudWitness access={access} io={cloudWitness}/>)
     : active && <References key={active} type={active} access={access} read={read} write={write}/>}</section>;
 }
 function Company({ read, write, manage }: IO & { manage: boolean }) {

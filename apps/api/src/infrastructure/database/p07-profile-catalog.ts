@@ -25,7 +25,7 @@ import { P05_CHAIN_FUNCTIONS, P05_CHAIN_TABLES, S3_CODES } from './p05-profile-c
 type CatalogClient = Pick<Client, 'query'>;
 
 export const P07_04_HEAD = '20261204000200_p07_client_files';
-export const P07_HEAD = '20261206000300_p07_channel_admin_acl';
+export const P07_HEAD = '20261208000100_p07_channel_adapter_runtime';
 
 /** Tables created by migrations 025–037 (up through `P07_04_HEAD`). */
 export const P07_04_TABLES = Object.freeze([
@@ -61,8 +61,8 @@ export const P07_04_TABLES = Object.freeze([
   'client_file_delete_items', 'client_file_access_grants', 'client_file_command_results',
 ]);
 
-/** Tables created by post-04 slices (038–041). */
-const P07_POST_04_TABLES = Object.freeze([
+/** Tables created by post-04 slices (038–044). */
+export const P07_POST_04_TABLES = Object.freeze([
   // P07-05a (038): notifications, reserve settings, number prompts, outbox skips.
   'identity_notification_settings', 'endpoint_number_prompts',
   'notification_attempts', 'notification_outbox_skips',
@@ -79,6 +79,16 @@ const P07_POST_04_TABLES = Object.freeze([
   // P07-06a (041): D evidence, C-tech runs/results, C-live runs/results.
   'channel_capability_evidence', 'channel_check_runs', 'channel_readiness_checks',
   'channel_live_acceptance_runs', 'channel_live_acceptances',
+  // P07-STORE (043): the off-site cloud witness — immutable S3 profile revisions, the
+  // append-only generation journal, availability probes, the active singleton and the
+  // administrative idempotency journal.
+  'cloud_witness_profile_revisions', 'cloud_witness_generations', 'cloud_witness_probes',
+  'cloud_witness_state', 'cloud_witness_command_results',
+  // P07-ADAPTER-CORE (044): the shared runtime of the client messengers — the durable
+  // webhook inbox (with retention/scrub), the reversible permission events and their
+  // current projection, the single Living Card, the opaque UI tokens and the A2 state.
+  'channel_inbox', 'channel_permission_events', 'channel_endpoint_permissions',
+  'channel_living_cards', 'channel_ui_actions', 'channel_intake_builder_states',
 ]);
 
 /** Tables created by migrations 025–030 and extended by the P07-02…P07-06 slices. */
@@ -132,8 +142,8 @@ export const P07_04_FUNCTIONS = Object.freeze([
   'p07_037_immutable_row_guard', 'p07_append_only_guard',
 ]);
 
-/** Guard and helper functions owned by post-04 slices (038–042). */
-const P07_POST_04_FUNCTIONS = Object.freeze([
+/** Guard and helper functions owned by post-04 slices (038–044). */
+export const P07_POST_04_FUNCTIONS = Object.freeze([
   // P07-05a (038).
   'notification_attempts_guard', 'identity_notification_settings_guard',
   'endpoint_number_prompts_guard', 'notification_outbox_skips_guard',
@@ -153,6 +163,62 @@ const P07_POST_04_FUNCTIONS = Object.freeze([
   'channel_check_runs_guard', 'channel_readiness_checks_guard',
   'channel_capability_evidence_guard', 'channel_live_acceptance_runs_guard',
   'channel_live_acceptances_guard', 'channel_role_permissions_admin_only_guard',
+  // P07-STORE (043): the shared append-only pair, the gapless sequence guards of the
+  // profile revisions and the generations, the singleton state guard and the
+  // admin-only guard of `cloud.witness.*` grants.
+  'cloud_witness_immutable', 'cloud_witness_no_truncate',
+  'cloud_witness_profile_revisions_seq_guard', 'cloud_witness_generations_seq_guard',
+  'cloud_witness_state_guard', 'cloud_witness_role_permissions_admin_only_guard',
+  // P07-ADAPTER-CORE (044): the six row guards, the two SECURITY DEFINER procedures
+  // (retention purge of the inbox and the A2 scrub-or-delete) and the two shared keys
+  // (the Living Card lock and the isolated-lineage predicate of `request_effect_guard`).
+  'channel_inbox_guard', 'channel_permission_events_guard',
+  'channel_endpoint_permissions_guard', 'channel_living_cards_guard',
+  'channel_ui_actions_guard', 'channel_intake_builder_states_guard',
+  'channel_inbox_purge_retention', 'channel_intake_builder_scrub_or_delete',
+  'p07_living_card_lock_key', 'p07_is_isolated_binding_lineage',
+]);
+
+/**
+ * The artifacts migration `043` OWNS (§7.1).
+ *
+ * Exported so the legacy-readiness fallbacks can prove "`043` is genuinely absent" against the
+ * COMPLETE registry rather than a couple of sentinel names: a partially applied `043` that
+ * created, say, `cloud_witness_probes` but not `cloud_witness_state` would slip through a
+ * sentinel-only predicate.
+ */
+export const P07_043_TABLES = Object.freeze([
+  'cloud_witness_profile_revisions', 'cloud_witness_generations', 'cloud_witness_probes',
+  'cloud_witness_state', 'cloud_witness_command_results',
+]);
+
+/** The six functions migration `043` owns. */
+export const P07_043_FUNCTIONS = Object.freeze([
+  'cloud_witness_immutable', 'cloud_witness_no_truncate',
+  'cloud_witness_profile_revisions_seq_guard', 'cloud_witness_generations_seq_guard',
+  'cloud_witness_state_guard', 'cloud_witness_role_permissions_admin_only_guard',
+]);
+
+/**
+ * The artifacts migration `044` OWNS (`P07-ADAPTER-CORE` §5.1).
+ *
+ * Same purpose as the `043` registry: a historical catalog pin (`042`, `043`) may only be
+ * admitted on a schema that genuinely predates `044`, and a sentinel-only probe would accept
+ * a PARTIALLY applied `044` (six tables, ten functions). The lists are the ones the profile
+ * probe measures, so a later migration cannot silently escape the predicate.
+ */
+export const P07_044_TABLES = Object.freeze([
+  'channel_inbox', 'channel_permission_events', 'channel_endpoint_permissions',
+  'channel_living_cards', 'channel_ui_actions', 'channel_intake_builder_states',
+]);
+
+/** The ten functions migration `044` owns (the `032` lock key is reused, not recreated). */
+export const P07_044_FUNCTIONS = Object.freeze([
+  'channel_inbox_guard', 'channel_permission_events_guard',
+  'channel_endpoint_permissions_guard', 'channel_living_cards_guard',
+  'channel_ui_actions_guard', 'channel_intake_builder_states_guard',
+  'channel_inbox_purge_retention', 'channel_intake_builder_scrub_or_delete',
+  'p07_living_card_lock_key', 'p07_is_isolated_binding_lineage',
 ]);
 
 /** Guard and lock-key functions the P07 slice owns. */
@@ -177,8 +243,17 @@ export const P07_CHANNEL_CATALOG_CODES = Object.freeze([
   'channels.live.acceptance.run', 'channels.settings.manage',
 ]);
 export const P07_04_CATALOG_CODES = Object.freeze([...S3_CODES, 'requests.preliminary.read']);
+/**
+ * P07-STORE (043, D89/D109): the two `cloud.witness.*` codes of the CRM screen
+ * «Настройки → Облачный журнал безопасности». Like `channels.*` they are ordinary,
+ * never-protected rows of the exact `cloud_witness` module, stored only on the SYSTEM
+ * ADMIN role at GLOBAL and guarded by a trigger on `foundation.role_permissions`.
+ */
+export const P07_CLOUD_WITNESS_CATALOG_CODES = Object.freeze([
+  'cloud.witness.read', 'cloud.witness.manage',
+]);
 export const P07_CATALOG_CODES = Object.freeze([...P07_04_CATALOG_CODES,
-  ...P07_CHANNEL_CATALOG_CODES]);
+  ...P07_CHANNEL_CATALOG_CODES, ...P07_CLOUD_WITNESS_CATALOG_CODES]);
 
 /** The one sequence the intake write path depends on. */
 export const P07_SEQUENCES = Object.freeze(['request_public_numbers']);
@@ -246,6 +321,8 @@ export const P07_MIGRATIONS = Object.freeze([
   '20261205000200_p07_messages_callback',
   '20261206000100_p07_channel_admin_catalog',
   '20261206000200_p07_channel_evidence',
+  '20261206000300_p07_channel_admin_acl',
+  '20261207000100_p07_cloud_event_witness',
   P07_HEAD,
 ]);
 /**
@@ -259,7 +336,7 @@ export const P07_EXPECTED_MIGRATION_COUNT = 24 + P07_MIGRATIONS.length;
 export const P07_04_HISTORY_MANIFEST_DIGEST = 'f087feabb50125ffa39c093aac0090689c775b89cf70fbeddd540ae87b4923f7';
 
 /** SHA-256 of the reviewed migration name:checksum entries, sorted by name and joined by LF. */
-export const P07_HISTORY_MANIFEST_DIGEST = '5f49099a1ae50d8d98817a4dbfe3847e6365c893fdc172047114aac5afa173c4';
+export const P07_HISTORY_MANIFEST_DIGEST = '144188f92968887dc04f00972c4685b46535a38901796c3ae3924457d329b015';
 
 const P07_SQL = `WITH tables AS (
     SELECT * FROM pg_class WHERE relnamespace='foundation'::regnamespace AND relname=ANY($1::text[])
@@ -668,8 +745,8 @@ export const P07_04_PINS = Object.freeze({
  * granted to the two roles). An empty pin is a refusal, not a pass.
  */
 const P07_PINS = Object.freeze({
-  metadata: '3c16cb0d3844c676c49cb230571778301da72a74984257a8fa6d4b9235e69d54',
-  enforcement: 'ae8121a06603bb303e4cf7e9f16fa0c2c8e40b95202c695eb5d27ca16300ab6b',
+  metadata: 'f1b6a213872f955c45ef40ba623a80305e3b425a39fe8e0f4980f1f4ebfd46ae',
+  enforcement: 'a9fab6bf3f243775126156d883f9b5319fbaf5fb3c9e883f976b1789871c71f3',
 });
 
 export const P07_PHYSICAL_CONTRACT_DIGEST = createHash('sha256')
@@ -727,7 +804,8 @@ export async function probeP07Catalog(client: CatalogClient): Promise<boolean> {
         OR EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace='foundation'::regnamespace AND proname=ANY($2::text[]))
         OR EXISTS (SELECT 1 FROM foundation.permissions WHERE code=ANY($3::text[]))
       ) AS has_post_04`,
-    [P07_POST_04_TABLES, P07_POST_04_FUNCTIONS, P07_CHANNEL_CATALOG_CODES]);
+    [P07_POST_04_TABLES, P07_POST_04_FUNCTIONS,
+      [...P07_CHANNEL_CATALOG_CODES, ...P07_CLOUD_WITNESS_CATALOG_CODES]]);
     const hasPost04 = postCheck?.has_post_04 === true;
     const measured = hasPost04 ? await readP07Metadata(client) : await readP07_04Metadata(client);
     const pins = hasPost04 ? P07_PINS : P07_04_PINS;

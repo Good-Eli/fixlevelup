@@ -15,10 +15,10 @@ const TIMEOUT = 30_000;
 integration('P04-03 staff HTTP on isolated PostgreSQL', () => {
   const fixture = p04PerTest();
 
-  it('registers all 80 generated operations, without default grants or public aliases', async () => {
+  it('registers all 81 generated operations, without default grants or public aliases', async () => {
     const f = fixture();
     const ops = Object.keys(P04_ROUTES) as P04Operation[];
-    expect(ops).toHaveLength(80);
+    expect(ops).toHaveLength(81);
     for (const op of ops) {
       const route = P04_ROUTES[op];
       const path = p04Path(op, Object.fromEntries(route.params.map(key => [key, randomUUID()])));
@@ -318,6 +318,70 @@ integration('P04-03 staff HTTP on isolated PostgreSQL', () => {
     receipt(await f.post(`${AVITO}/${id(profile)}/archive`, {}, { etag: published.etag }), 200);
     expect(check(await f.read(`${reviewPath}/${revision(reviewed)}`), 200).data).toEqual(view);
     problem(await f.post(reviewPath, { ...source, sourceDate: '2026-11-22', excerpt: 'Rejected because parent archived' }, { etag: reviewed.etag }), 409);
+  }, TIMEOUT);
+
+  it('exposes the city symptom picker under pricing.read and projects the D114 estimate/policy fields', async () => {
+    const f = fixture();
+    await f.asCatalog();
+    const { primary, other } = await f.cities();
+    const category = await f.category();
+    const sibling = await f.category();
+    // A live symptom of the city's category, one archived symptom and one of another category.
+    const liveCode = fixtureCode('fault');
+    const live = receipt(await f.post('/catalog/faults', { code: liveCode, categoryId: category.id }), 201);
+    receipt(await f.post(`/catalog/faults/${id(live)}/versions`, { title: 'Reviewed symptom' }, { etag: live.etag }), 201, true);
+    const archived = receipt(await f.post('/catalog/faults', { code: fixtureCode('fault-archived'), categoryId: category.id }), 201);
+    const archivedVersion = receipt(await f.post(`/catalog/faults/${id(archived)}/versions`, { title: 'Archived symptom' }, { etag: archived.etag }), 201, true);
+    receipt(await f.post(`/catalog/faults/${id(archived)}/archive`, {}, { etag: archivedVersion.etag }), 200);
+    const foreign = receipt(await f.post('/catalog/faults', { code: fixtureCode('fault-other'), categoryId: sibling.id }), 201);
+    receipt(await f.post(`/catalog/faults/${id(foreign)}/versions`, { title: 'Other category symptom' }, { etag: foreign.etag }), 201, true);
+    const staff = await f.base.webStaff();
+    const managerRole = await f.base.systemRole('MANAGER');
+    check(await f.addRoleGrants(managerRole, [city('pricing.read'), city('pricing.manage')]), 200);
+    check(await f.assignCity(staff.id, primary.id), 201);
+    const faults = p04Path('cityFaults', { cityId: primary.id });
+    const web = { web: staff };
+    problem(await f.read(faults), 403); // no pricing.read
+    problem(await f.read(faults, { web: await f.base.webStaff() }), 403); // granted role, no city assignment
+    // Only active, published FAULT rows are projected, with exactly the contract fields.
+    // The route is city-scoped, not category-scoped: `categoryId` in the DTO is what lets
+    // the CITY estimate form filter the picker to the selected category.
+    expect(page(check(await f.read(faults, web), 200)).map(row => row['id']).sort())
+      .toEqual([id(live), id(foreign)].sort());
+    expect(page(check(await f.read(faults, web), 200)).find(row => row['id'] === id(live)))
+      .toEqual({ id: id(live), code: liveCode, name: 'Reviewed symptom', categoryId: category.id });
+    problem(await f.read(p04Path('cityFaults', { cityId: other.id }), web), 404);
+    // The estimate series binds to a symptom of its own category; another category is a domain refusal.
+    const estimates = p04Path('estimateCreate', { cityId: primary.id });
+    problem(await f.post(estimates, { code: fixtureCode('range'), categoryId: category.id, faultId: id(foreign) }, web), 404);
+    problem(await f.post(estimates, { code: fixtureCode('range'), categoryId: category.id, faultId: id(archived) }, web), 404);
+    const estimate = receipt(await f.post(estimates, { code: fixtureCode('range'), categoryId: category.id, faultId: id(live) }, web), 201);
+    const identity = check(await f.read(`${estimates}/${id(estimate)}`, web), 200).data;
+    expect(identity).toMatchObject({ id: id(estimate), categoryId: category.id, faultId: id(live), faultLabel: 'Reviewed symptom' });
+    expect(Object.keys(identity).sort()).toEqual(['archivedAt', 'categoryId', 'cityId', 'code', 'faultId', 'faultLabel', 'id', 'version']);
+    const rangePath = `${estimates}/${id(estimate)}/versions`;
+    const range = receipt(await f.post(rangePath, { currency: 'RUB', validFrom: await f.dbInstant(), sourceRef: 'synthetic-range',
+      title: 'Reviewed range', minMinor: '0', maxMinor: '100', disclaimer: 'Synthetic only' }, { ...web, etag: estimate.etag }), 201, true);
+    expect(check(await f.read(`${rangePath}/${revision(range)}`, web), 200).data)
+      .toMatchObject({ faultId: id(live), faultLabel: 'Reviewed symptom' });
+    // `expressThresholdMinutes` is optional on the DTO, bounded by 15..1440 and defaults to 120.
+    const policy = p04Path('policyPublish', { cityId: primary.id });
+    const policyBody = { currency: 'RUB', validFrom: await f.dbInstant(), sourceRef: 'synthetic-policy', taxDisplay: 'Synthetic',
+      roundingMode: 'HALF_UP', units: { piece: 0 }, maxManualDeltaMinor: '0', priorities: [], compatibilities: [] };
+    problem(await f.post(policy, { ...policyBody, expressThresholdMinutes: 14 }, { ...web, etag: p04Tag(0) }), 400);
+    problem(await f.post(policy, { ...policyBody, expressThresholdMinutes: 1441 }, { ...web, etag: p04Tag(0) }), 400);
+    const saved = receipt(await f.post(policy, policyBody, { ...web, etag: p04Tag(0) }), 201, true);
+    expect(check(await f.read(`${policy}/${revision(saved)}`, web), 200).data).toMatchObject({ expressThresholdMinutes: 120 });
+    // An explicit threshold is stored and projected; the replacement closes the open period.
+    const replace = p04Path('policyReplace', { cityId: primary.id, versionId: revision(saved) });
+    const replaced = receipt(await f.post(replace, { sourceRef: policyBody.sourceRef, taxDisplay: policyBody.taxDisplay,
+      roundingMode: policyBody.roundingMode, units: policyBody.units, maxManualDeltaMinor: policyBody.maxManualDeltaMinor,
+      priorities: policyBody.priorities, compatibilities: policyBody.compatibilities, currency: policyBody.currency,
+      at: await f.dbInstant(), expressThresholdMinutes: 90 }, { ...web, etag: saved.etag }), 201, true);
+    expect(check(await f.read(`${policy}/${revision(replaced)}`, web), 200).data).toMatchObject({ expressThresholdMinutes: 90 });
+    // The pre-`044` fallbacks (`fault_id = NULL`, `express_threshold_minutes = 120`) are
+    // exercised on the `S0`/`S3` snapshots and by the `044` migration suite, because the
+    // presence probe is cached per pool connection and cannot follow a mid-run `DROP COLUMN`.
   }, TIMEOUT);
 
   it('validates the persisted Avito type before stale CAS and before any receipt conflict', async () => {

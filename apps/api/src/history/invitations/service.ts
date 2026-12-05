@@ -44,6 +44,7 @@ import {
   sweepInvitationsInScope,
 } from '../groups/service.js';
 import type { RevocationJournalPort } from '../revocation/port.js';
+import { prepareRevocationFence } from '../revocation/port.js';
 import type { RevocationRuntimeGate } from '../revocation/reconciler.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -451,7 +452,7 @@ export async function reissueInvitation(
       [input.invitationId]);
 
       if (ports.journal && parentHint) {
-        await ports.journal.prepare({
+        await prepareRevocationFence(ports.journal, {
           correlationId,
           scopeKind: 'INVITATION',
           scopeId: parentHint.id,
@@ -839,7 +840,7 @@ export async function revokeInvitation(
       [input.invitationId]);
 
       if (ports.journal && invHint) {
-        await ports.journal.prepare({
+        await prepareRevocationFence(ports.journal, {
           correlationId,
           scopeKind: 'INVITATION',
           scopeId: invHint.id,

@@ -131,9 +131,37 @@ describe('P07 proof binding', () => {
     expect(honest.senderLink.kind).toBe('TG_USER_ID_MATCH');
   });
 
-  it('refuses an impossible admission window and a non-E.164 number', () => {
+  it('decodes a stale proof so the DOMAIN answers CHANNEL_PROOF_STALE (§2.4)', () => {
+    // `receivedAt > validUntil` is a well-formed proof with `fresh: false`; the
+    // decoder must hand it to `requireProof`, which returns `409 CHANNEL_PROOF_STALE`.
+    // Refusing it here would surface a `422 BAD_VALUE` instead and hide the domain
+    // verdict behind a decoder error.
+    const expired = decodeP07ChannelProof(proof({
+      admission: { receivedAt: '2026-12-01T09:30:00.000Z', validUntil: '2026-12-01T09:15:00.000Z', fresh: false },
+    }));
+    expect(expired.admission.fresh).toBe(false);
+    expect(expired.admission.receivedAt).toBe('2026-12-01T09:30:00.000Z');
+    // A small negative clock skew (`received < issued`) is stale too, not malformed.
+    const skewed = decodeP07ChannelProof(proof({
+      admission: { receivedAt: '2026-12-01T08:55:00.000Z', validUntil: '2026-12-01T09:15:00.000Z', fresh: false },
+    }));
+    expect(skewed.admission.fresh).toBe(false);
+  });
+
+  it('refuses an impossible admission window, a lying fresh flag and a non-E.164 number', () => {
+    // `fresh` must agree with the window it describes (`040:239`): here it claims
+    // freshness while `receivedAt` precedes `issuedAt`.
     expect(decodeError(() => decodeP07ChannelProof(proof({
       admission: { receivedAt: '2026-12-01T08:00:00.000Z', validUntil: '2026-12-01T09:15:00.000Z', fresh: true },
+    }))).code).toBe('BAD_VALUE');
+    // ...and a proof inside its window that calls itself stale is just as contradictory.
+    expect(decodeError(() => decodeP07ChannelProof(proof({
+      admission: { receivedAt: '2026-12-01T09:05:00.000Z', validUntil: '2026-12-01T09:15:00.000Z', fresh: false },
+    }))).code).toBe('BAD_VALUE');
+    // A window that cannot exist: `issuedAt` is not strictly before `validUntil`.
+    expect(decodeError(() => decodeP07ChannelProof(proof({
+      issuedAt: '2026-12-01T09:15:00.000Z',
+      admission: { receivedAt: '2026-12-01T09:15:00.000Z', validUntil: '2026-12-01T09:15:00.000Z', fresh: false },
     }))).code).toBe('BAD_VALUE');
     for (const number of ['15550100001', '+1555010', '+0', 'tel:+15550100001']) {
       expect(decodeError(() => decodeP07ChannelProof(proof({ number }))).code, number).toBe('BAD_FORMAT');

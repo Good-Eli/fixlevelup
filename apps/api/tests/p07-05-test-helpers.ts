@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type {
   AdapterCapabilities,
+  ChannelProofMethod,
   DeliveryQuery,
   DeliveryStatus,
   OutboundMessage,
@@ -15,6 +16,7 @@ import type {
   SendResult,
   SendRoute,
 } from '@fixlevelup/p03-contracts/p07';
+import { expectedProofMethods } from '../src/channels/shared/ports.js';
 import { createHistoryAudit } from '../src/history/access/audit.js';
 import { LocalDurableRevocationJournal } from '../src/history/revocation/port.js';
 import { RevocationReconciler, RevocationRuntimeGate } from '../src/history/revocation/reconciler.js';
@@ -152,6 +154,13 @@ export interface ControllableAdapterOptions {
   readonly onQueryDelivery?: (route: SendRoute, query: DeliveryQuery) => Promise<DeliveryStatus>;
 }
 
+/** Canonical `contactProof.methods` per provider (`P07-ADAPTER-CONTRACT` §2.1). */
+const CONTACT_PROOF_METHODS: Readonly<Record<P07Provider, readonly ChannelProofMethod[]>> = {
+  TG: expectedProofMethods('TG'),
+  VK: expectedProofMethods('VK'),
+  MAX: expectedProofMethods('MAX'),
+};
+
 export function createControllableAdapter(options?: ControllableAdapterOptions): Adapter & {
   readonly sendCalls: SendCallRecord[];
   readonly queryCalls: QueryCallRecord[];
@@ -172,7 +181,7 @@ export function createControllableAdapter(options?: ControllableAdapterOptions):
     provider: options?.provider ?? 'TG',
     contactProof: {
       available: true,
-      method: 'SYNTHETIC_TEST',
+      methods: CONTACT_PROOF_METHODS[options?.provider ?? 'TG'],
       requiresPrivateChat: true,
       requiresUserAction: true,
       requiresSignedLaunchParams: false,

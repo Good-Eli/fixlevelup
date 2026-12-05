@@ -1,7 +1,10 @@
 import type { PoolClient } from 'pg';
 import type { P05ChannelSelection } from '@fixlevelup/p03-contracts/p05';
-import type { OfferBasis, RequestOffers } from '../../requests/intake/basis.js';
-import { deny } from '../../requests/intake/errors.js';
+// P07-ADAPTER-CORE §1.4 (`AC-P0-1`, `CS-3`): the offer port contract and the shared
+// `RequestFailure` live in the R-safe `common/` layer — this module never imports
+// `src/requests/*`, so the administrative contour stays release-composable.
+import type { OfferBasis, RequestOffers } from '../../common/request-offers.js';
+import { deny } from '../../common/request-failure.js';
 import { evaluateReadiness } from './readiness.js';
 import type { ChannelEnvironment, ChannelProvider } from './types.js';
 

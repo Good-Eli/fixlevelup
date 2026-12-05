@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { accelerateDeferredNotifications } from '../../notifications/handler.js';
+// P07-ADAPTER-CORE §1.4 (`AC-P0-1`, `CS-3`): the maintenance-OFF acceleration is an
+// optional R-safe port, so this module never imports `src/notifications/handler.ts`.
+import {
+  DEFAULT_DEFERRED_NOTIFICATION_WAKEUP,
+  type DeferredNotificationWakeupPort,
+} from '../../common/deferred-notification-wakeup.js';
 import { refuse } from './errors.js';
 import {
   commit, currentPolicy, expectVersion, lockCatalogPointer, replayed, resourceLock, tryLockConnectionAggregate,
@@ -263,7 +268,8 @@ export async function revokeLiveAcceptance(client: PoolClient, actor: AdminActor
 }
 
 export async function setChannelMaintenance(client: PoolClient, actor: AdminActor, connectionId: string,
-  request: CommandRequest<SetChannelMaintenanceBody>): Promise<AppliedOutcome> {
+  request: CommandRequest<SetChannelMaintenanceBody>,
+  wakeup: DeferredNotificationWakeupPort = DEFAULT_DEFERRED_NOTIFICATION_WAKEUP): Promise<AppliedOutcome> {
   // (1) FOR UPDATE → (2) EXCLUSIVE → (5) KEY SHARE → (6) FOR UPDATE.
   const pointer = await lockCatalogPointer(client, 'UPDATE');
   const locked = await tryLockConnectionAggregate(client, connectionId, { key: 'exclusive', row: 'KEY SHARE', controls: 'UPDATE' });
@@ -289,7 +295,7 @@ export async function setChannelMaintenance(client: PoolClient, actor: AdminActo
     SET maintenance = false, maintenance_reason = NULL, row_version = $2, updated_by = $3, updated_at = clock_timestamp()
     WHERE connection_id = $1`, [connectionId, rowVersion, actor.staffId]);
   // Lease-free deferred send rows only; never the reconcile barrier (§4.4 п.2).
-  const acceleratedOutboxRows = await accelerateDeferredNotifications(client);
+  const acceleratedOutboxRows = await wakeup.accelerateDeferredNotifications(client);
   return commit(client, actor, request, { entityId: connectionId, rowVersion }, {
     reason: body.reason, connectionId, mode: 'OFF', oldMaintenance: controls.maintenance,
     acceleratedOutboxRows });

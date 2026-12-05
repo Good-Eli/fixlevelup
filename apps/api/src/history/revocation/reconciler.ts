@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { deny, type RequestFailureCode } from '../../requests/intake/errors.js';
 import { fenceClientFileGrantsForConsent } from '../../files/client-files/access.js';
-import type { RevocationJournalEntry, RevocationJournalPort, RevocationScopeKind } from './port.js';
+import type { RevocationJournalEntry, RevocationJournalPort, RevocationScopeKind,
+  RevocationWatermark } from './port.js';
 
 export class RevocationRuntimeGate {
   private inMemoryBootToken: string | null = null;
@@ -277,28 +278,125 @@ export interface ReconcileReport {
   readonly finalizeReady: () => Promise<void>;
 }
 
+/** How far a journal entry has progressed; a terminal decision outranks a prepared one. */
+const STATE_RANK: Readonly<Record<RevocationJournalEntry['state'], number>> = Object.freeze({
+  PREPARED: 0, ABORTED: 1, COMMITTED: 2,
+});
+
+/**
+ * Merges the local journal with the VERIFIED merged cloud journal (§5(3)).
+ *
+ * The cloud history is the authority for the fences committed while the database was rolled
+ * back; the local journal is the durable source of truth of this process. Neither alone is the
+ * full history, so the replay applies their UNION — and any disagreement is a closed refusal,
+ * because an ambiguous replay order can silently drop a revocation:
+ *  - two different `correlationId`s claiming one `prepareLsn` (a forked chain);
+ *  - one `correlationId` on two `prepareLsn`s (a moved entry);
+ *  - `COMMITTED` on one side and `ABORTED` on the other (two terminal decisions for one fence);
+ *  - a gap in `1..max` (a missing entry the replay would skip).
+ */
+function mergeJournals(local: readonly RevocationJournalEntry[],
+  cloud: readonly RevocationJournalEntry[]): readonly RevocationJournalEntry[] {
+  const byLsn = new Map<number, RevocationJournalEntry>();
+  const byCorrelation = new Map<string, number>();
+  const take = (entry: RevocationJournalEntry): void => {
+    if (!Number.isSafeInteger(entry.prepareLsn) || entry.prepareLsn < 1) {
+      return deny('DEPENDENCY_UNAVAILABLE');
+    }
+    const knownLsn = byCorrelation.get(entry.correlationId);
+    if (knownLsn !== undefined && knownLsn !== entry.prepareLsn) {
+      return deny('DEPENDENCY_UNAVAILABLE');
+    }
+    const existing = byLsn.get(entry.prepareLsn);
+    if (existing === undefined) {
+      byLsn.set(entry.prepareLsn, entry);
+      byCorrelation.set(entry.correlationId, entry.prepareLsn);
+      return;
+    }
+    if (existing.correlationId !== entry.correlationId) { return deny('DEPENDENCY_UNAVAILABLE'); }
+    // The FENCE ITSELF must be identical on both sides: a journal that names the same slot but
+    // a different scope or fence is a rewrite, and replaying either one would hide the other.
+    if (existing.scopeKind !== entry.scopeKind || existing.scopeId !== entry.scopeId
+      || existing.auxRequestId !== entry.auxRequestId || existing.fenceKind !== entry.fenceKind
+      || existing.fenceValue !== entry.fenceValue) {
+      return deny('DEPENDENCY_UNAVAILABLE');
+    }
+    if (existing.state !== entry.state && existing.state !== 'PREPARED' && entry.state !== 'PREPARED') {
+      return deny('DEPENDENCY_UNAVAILABLE');
+    }
+    const state = STATE_RANK[existing.state] >= STATE_RANK[entry.state] ? existing.state : entry.state;
+    byLsn.set(entry.prepareLsn, {
+      ...existing, state, localTxid: existing.localTxid ?? entry.localTxid,
+    });
+  };
+  for (const entry of local) { take(entry); }
+  for (const entry of cloud) { take(entry); }
+  const merged = [...byLsn.values()].sort((left, right) => left.prepareLsn - right.prepareLsn);
+  for (let index = 0; index < merged.length; index += 1) {
+    if (merged[index]?.prepareLsn !== index + 1) { return deny('DEPENDENCY_UNAVAILABLE'); }
+  }
+  return Object.freeze(merged);
+}
+
 export class RevocationReconciler {
   async reconcile(
     pool: Pick<Pool, 'connect'>,
     journal: RevocationJournalPort,
     gate: RevocationRuntimeGate,
-    options?: { readonly deferReady?: boolean },
+    options?: {
+      readonly deferReady?: boolean;
+      /**
+       * P07-STORE (§5(3)): the merged cloud history `1..MAX(G_db, G_manifest)`.
+       *
+       * `chain()` is validated BEFORE the local journal is consulted, so an unreachable or
+       * unverifiable manifest aborts the reconcile instead of silently applying zero
+       * post-snapshot revocations. `journal()` supplies the VERIFIED merged cloud journal,
+       * whose events are replayed together with the local ones — validating the chain alone
+       * would prove only that the history is readable, not that it was applied.
+       */
+      readonly witness?: {
+        chain(): Promise<unknown>;
+        journal?(): Promise<RevocationJournalPort>;
+      };
+    },
   ): Promise<ReconcileReport> {
     gate.resetInMemory();
+    const witness = options?.witness;
+    if (witness !== undefined) {
+      // A chain failure is a closed refusal: the manifest is the authority for the
+      // post-snapshot revocations, so an unreadable history is never an empty one.
+      await witness.chain();
+    }
     const wm = await journal.confirmedHighWatermark();
     if (!wm.attestedAfterRestore) {
       return deny('DEPENDENCY_UNAVAILABLE');
     }
-    const entries = await journal.readAll(wm.highWatermark);
+    const localEntries = await journal.readAll(wm.highWatermark);
     // Verify contiguous prepare_lsn 1..highWatermark with no gaps.
-    if (entries.length !== wm.highWatermark) {
+    if (localEntries.length !== wm.highWatermark) {
       return deny('DEPENDENCY_UNAVAILABLE');
     }
-    for (let index = 0; index < entries.length; index += 1) {
-      if (entries[index]?.prepareLsn !== index + 1) {
+    for (let index = 0; index < localEntries.length; index += 1) {
+      if (localEntries[index]?.prepareLsn !== index + 1) {
         return deny('DEPENDENCY_UNAVAILABLE');
       }
     }
+    // The verified cloud journal is READ (not merely validated): its post-snapshot fences are
+    // part of the history this replay must apply.
+    let cloudEntries: readonly RevocationJournalEntry[] = [];
+    if (witness?.journal !== undefined) {
+      let cloudJournal: RevocationJournalPort;
+      try { cloudJournal = await witness.journal(); } catch { return deny('DEPENDENCY_UNAVAILABLE'); }
+      let cloudWm: RevocationWatermark;
+      try { cloudWm = await cloudJournal.confirmedHighWatermark(); } catch { return deny('DEPENDENCY_UNAVAILABLE'); }
+      if (!cloudWm.attestedAfterRestore) { return deny('DEPENDENCY_UNAVAILABLE'); }
+      try { cloudEntries = await cloudJournal.readAll(cloudWm.highWatermark); } catch { return deny('DEPENDENCY_UNAVAILABLE'); }
+      if (cloudEntries.length !== cloudWm.highWatermark) { return deny('DEPENDENCY_UNAVAILABLE'); }
+    }
+    const entries = mergeJournals(localEntries, cloudEntries);
+    // The replayed watermark is the MAXIMUM confirmed floor of both sources: the merged chain
+    // is gapless `1..entries.length`, so its length IS that floor.
+    const watermark = entries.length;
 
     const client = await pool.connect();
     let appliedCount = 0;
@@ -332,7 +430,7 @@ export class RevocationReconciler {
                boot_token = $2::uuid,
                runtime_ready = $3
          WHERE singleton = true`,
-      [wm.highWatermark, bootToken, !(options?.deferReady ?? false)]);
+      [watermark, bootToken, !(options?.deferReady ?? false)]);
       await client.query('COMMIT');
       if (!(options?.deferReady ?? false)) {
         gate.markReady(bootToken);
@@ -357,7 +455,7 @@ export class RevocationReconciler {
           c.release();
         }
       };
-      return { watermark: wm.highWatermark, bootToken, appliedCount, unresolvedCount, finalizeReady };
+      return { watermark, bootToken, appliedCount, unresolvedCount, finalizeReady };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw error;

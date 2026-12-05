@@ -264,6 +264,13 @@ p07DatabaseIntegration('P07-02b number replacement and cross-channel consent', (
       expectedBindingVersion, documentVersionId, evidenceRef: randomUUID(), key: randomUUID() };
   }
 
+  /** A `GIVEN` that names an EXPLICIT document version, so a stale text can be presented. */
+  async function changeConsentOf(account: Account, expectedBindingVersion: number, versionId: string) {
+    const input = { action: 'GIVEN' as const, claim: claim(account.context, account.raw, await dbIssuedAt()),
+      expectedBindingVersion, documentVersionId: versionId, evidenceRef: randomUUID(), key: randomUUID() };
+    return await fixture.asRuntime((client) => changeCrossChannelConsent(client, ports, input));
+  }
+
   it('replaces the number atomically, preserves the request origin, and replays the same result', async () => {
     const account = await owner();
     const before = await writeRequest(account);
@@ -440,7 +447,40 @@ p07DatabaseIntegration('P07-02b number replacement and cross-channel consent', (
     ]);
   });
 
-  it('follows Г3 and consent successors of a D25 edge and restores visibility only after a new GIVEN', async () => {
+  /**
+   * The rows a refused Г3 must leave untouched: the identity's periods, the endpoint's
+   * bindings and number changes, and the command journal of this actor. A refusal that
+   * wrote any of them would be a partial replacement, not a refusal.
+   */
+  async function replacementFootprint(account: Account): Promise<{
+    readonly periods: string; readonly bindings: string; readonly changes: string; readonly commands: string;
+  }> {
+    const { rows: [row] } = await fixture.migrator.query<{ periods: string; bindings: string;
+      changes: string; commands: string }>(`
+      SELECT (SELECT count(*)::text FROM foundation.phone_identity_numbers WHERE identity_id=$1) AS periods,
+             (SELECT count(*)::text FROM foundation.endpoint_bindings WHERE endpoint_id=$2) AS bindings,
+             (SELECT count(*)::text FROM foundation.identity_number_changes WHERE endpoint_id=$2) AS changes,
+             (SELECT count(*)::text FROM foundation.identity_command_results WHERE actor_scope=$3) AS commands`,
+      [account.identityId, account.endpointId,
+        channelActorScope(account.context.connectionId, account.context.subject)]);
+    if (!row) { throw new Error('Missing replacement footprint'); }
+    return row;
+  }
+
+  it('refuses Г3 on a MAX endpoint without writing anything (MAX-02)', async () => {
+    const account = await owner(max);
+    const before = await replacementFootprint(account);
+    // `MAX` cannot change the phone of an existing account (§4.3 MAX-02): the command is
+    // refused as a DOMAIN rule, with the neutral conflict code the resolver uses.
+    await expect(replace(await replacement(account, rawNumber())))
+      .rejects.toMatchObject({ code: 'IDENTITY_CONFLICT' });
+    // ...and the refusal is total: no period closed/opened, no successor binding, no
+    // number-change row and no journal entry.
+    expect(await replacementFootprint(account)).toEqual(before);
+    expect((await read(account)).items.map((item) => item.publicNumber)).toEqual([]);
+  });
+
+  it('follows consent successors of a D25 edge and restores visibility only after a new GIVEN', async () => {
     const prior = await owner();
     const context = contextOf(max);
     const start = claim(context, prior.raw, await dbIssuedAt());
@@ -466,17 +506,22 @@ p07DatabaseIntegration('P07-02b number replacement and cross-channel consent', (
     expect(linked.bindingVersion).toBe(2);
     expect((await read(newcomer)).items.map((item) => item.publicNumber)).toEqual([local.publicNumber]);
     expect((await read(prior)).items.map((item) => item.publicNumber)).toEqual([root.publicNumber]);
+    /*
+     * MAX-02 (§4.3): Г3 is forbidden on a MAX endpoint, and the refusal is asserted HERE —
+     * in the middle of the live D25 chain — so it is proven not to disturb a linked
+     * history: the same footprint (periods, bindings, changes, journal) must survive.
+     */
+    const footprint = await replacementFootprint(newcomer);
+    await expect(replace(await replacement(newcomer, rawNumber(), 2)))
+      .rejects.toMatchObject({ code: 'IDENTITY_CONFLICT' });
+    expect(await replacementFootprint(newcomer)).toEqual(footprint);
     const given = await give(newcomer, 2);
     await fixture.asRuntime((client) => changeCrossChannelConsent(client, ports, given));
     expect((await read(prior)).items.map((item) => item.publicNumber)).toEqual([root.publicNumber, local.publicNumber]);
-    const newRaw = rawNumber();
-    const change = await replacement(newcomer, newRaw, 3);
-    await replace(change);
     const cursor = (await read(prior, 1)).nextCursor;
     expect(cursor).not.toBeNull();
-    expect((await read(newcomer)).items.map((item) => item.publicNumber)).toEqual([root.publicNumber, local.publicNumber]);
     await fixture.asRuntime((client) => changeCrossChannelConsent(client, ports, { action: 'REVOKED',
-      context, expectedBindingVersion: 4, evidenceRef: randomUUID(), key: randomUUID() }));
+      context, expectedBindingVersion: 3, evidenceRef: randomUUID(), key: randomUUID() }));
     expect((await read(newcomer)).items.map((item) => item.publicNumber)).toEqual([local.publicNumber]);
     expect((await read(prior)).items.map((item) => item.publicNumber)).toEqual([root.publicNumber]);
     // The prior endpoint's own binding has not changed; only the effective D25 edge has.
@@ -486,7 +531,7 @@ p07DatabaseIntegration('P07-02b number replacement and cross-channel consent', (
     await expect(changeConsent(given)).rejects.toMatchObject({ code: 'BINDING_REVOKED' });
     expect((await read(prior)).items.map((item) => item.publicNumber)).toEqual([root.publicNumber]);
 
-    const newGiven = await give({ ...newcomer, raw: newRaw }, 5);
+    const newGiven = await give(newcomer, 4);
     expect(await changeConsent(newGiven)).toEqual({ replayed: false });
     expect(await changeConsent(newGiven)).toEqual({ replayed: true });
     expect((await read(newcomer)).items.map((item) => item.publicNumber)).toEqual([root.publicNumber, local.publicNumber]);
@@ -499,26 +544,60 @@ p07DatabaseIntegration('P07-02b number replacement and cross-channel consent', (
       WHERE change.endpoint_id=$1 ORDER BY next.binding_version`, [newcomer.endpointId]);
     expect(rows).toEqual([
       { action: 'GIVEN', binding_version: 3 },
-      { action: 'REVOKED', binding_version: 5 },
-      { action: 'GIVEN', binding_version: 6 },
+      { action: 'REVOKED', binding_version: 4 },
+      { action: 'GIVEN', binding_version: 5 },
     ]);
   });
 
-  it('disables stale consent without a binding rewrite and does not carry it through Г3', async () => {
+  it('disables stale consent without a binding rewrite and never carries it through Г3', async () => {
     const account = await owner(max);
     const foreign = await bind(tg, account.identityId, account.raw);
     const own = await writeRequest(account);
     await writeRequest(foreign);
+    const staleVersionId = documentVersionId;
     const given = await give(account);
     await fixture.asRuntime((client) => changeCrossChannelConsent(client, ports, given));
     const cursor = (await read(account, 1)).nextCursor;
     expect(cursor).not.toBeNull();
     documentVersionId = await publishVersion(2);
+    // The stale text stops authorising the cross-channel read immediately, while the
+    // binding row itself is NOT rewritten: the consent is merely no longer live.
     expect((await read(account)).items.map((item) => item.publicNumber)).toEqual([own.publicNumber]);
     await expect(read(account, 1, cursor)).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
-    const changed = await replace(await replacement(account, rawNumber(), 2));
-    const { rows } = await fixture.migrator.query(`SELECT cross_channel_mode,cross_channel_basis,cross_channel_consent_id
-      FROM foundation.endpoint_bindings WHERE id=$1`, [changed.bindingId]);
-    expect(rows).toEqual([{ cross_channel_mode: 'LOCAL_ONLY', cross_channel_basis: null, cross_channel_consent_id: null }]);
+    // MAX-02: Г3 is refused on the MAX endpoint and leaves the binding as it was.
+    const { rows: [maxBinding] } = await fixture.migrator.query<{ id: string; binding_version: number;
+      cross_channel_mode: string; cross_channel_basis: string | null;
+      cross_channel_consent_id: string | null }>(`
+      SELECT id,binding_version,cross_channel_mode,cross_channel_basis,cross_channel_consent_id
+        FROM foundation.endpoint_bindings WHERE endpoint_id=$1 AND state='ACTIVE'`, [account.endpointId]);
+    const maxFootprint = await replacementFootprint(account);
+    await expect(replace(await replacement(account, rawNumber(), 2)))
+      .rejects.toMatchObject({ code: 'IDENTITY_CONFLICT' });
+    expect(await replacementFootprint(account)).toEqual(maxFootprint);
+    // The stale text cannot be re-affirmed either: a `GIVEN` naming the OLD document
+    // version is `CONSENT_REQUIRED`, so no path turns it back into a live grant.
+    await expect(changeConsentOf(account, 2, staleVersionId))
+      .rejects.toMatchObject({ code: 'CONSENT_REQUIRED' });
+    expect((await read(account)).items.map((item) => item.publicNumber)).toEqual([own.publicNumber]);
+    // Г3 of the SAME identity on its TG endpoint is lawful, and it proves that the MAX
+    // consent is not inherited by another endpoint's replacement: the TG successor is
+    // platform-unrestricted and the MAX row keeps exactly its own (stale) consent.
+    const changed = await replace(await replacement(foreign, rawNumber(), 1));
+    expect(changed.bindingVersion).toBe(2);
+    const { rows: [tgBinding] } = await fixture.migrator.query<{ cross_channel_mode: string;
+      cross_channel_basis: string | null; cross_channel_consent_id: string | null }>(`
+      SELECT cross_channel_mode,cross_channel_basis,cross_channel_consent_id
+        FROM foundation.endpoint_bindings WHERE id=$1`, [changed.bindingId]);
+    expect(tgBinding).toEqual({ cross_channel_mode: 'ALLOWED',
+      cross_channel_basis: 'PLATFORM_UNRESTRICTED', cross_channel_consent_id: null });
+    const { rows: [maxAfter] } = await fixture.migrator.query<{ id: string; binding_version: number;
+      cross_channel_mode: string; cross_channel_basis: string | null;
+      cross_channel_consent_id: string | null }>(`
+      SELECT id,binding_version,cross_channel_mode,cross_channel_basis,cross_channel_consent_id
+        FROM foundation.endpoint_bindings WHERE endpoint_id=$1 AND state='ACTIVE'`, [account.endpointId]);
+    expect(maxAfter).toEqual(maxBinding);
+    expect(maxAfter?.cross_channel_mode).toBe('ALLOWED');
+    expect(maxAfter?.cross_channel_consent_id).not.toBeNull();
+    expect((await read(account)).items.map((item) => item.publicNumber)).toEqual([own.publicNumber]);
   });
 });

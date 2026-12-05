@@ -60,6 +60,14 @@ export interface ReceiptStatusTransition {
   readonly previousStatus: string | null;
 }
 
+/**
+ * P07-ADAPTER-CORE §5.2 п.3: `foundation.channel_endpoint_permissions.permission_state`.
+ * `null` means "no row": for TG/MAX that is the client-initiated dialogue (allowed), for VK
+ * it is the absence of an explicit `ALLOWED` (blocked). Before migration `044` the table does
+ * not exist and every read applies the pre-`044` behaviour (`ALLOWED`).
+ */
+export type EndpointPermissionState = 'ALLOWED' | 'DENIED' | null;
+
 export interface SelectedEndpoint {
   readonly endpointId: string;
   readonly connectionId: string;
@@ -71,6 +79,8 @@ export interface SelectedEndpoint {
   readonly connectionState: string;
   /** P07-06 §4.4 п.7: `coalesce(ctl.maintenance, false)` of the connection (not filtered in SQL). */
   readonly connectionMaintenance: boolean;
+  /** P07-ADAPTER-CORE §5.2 п.3: reversible bot-blocking right of the endpoint. */
+  readonly permissionState: EndpointPermissionState;
   readonly provider: P07Provider;
 }
 
@@ -82,6 +92,7 @@ export type PrimaryCommunicationRightResult =
   | 'OK'
   | 'CONSENT_REVOKED'
   | 'REVOKED'
+  | 'BLOCKED'
   | 'CHANNEL_NOT_READY'
   | 'CHANNEL_MAINTENANCE';
 
@@ -335,7 +346,48 @@ interface EndpointRow {
   readonly endpoint_state: string;
   readonly connection_state: string;
   readonly connection_maintenance: boolean;
+  readonly permission_state: EndpointPermissionState;
   readonly provider: P07Provider;
+}
+
+const permissionsPresentCache = new WeakMap<object, true>();
+
+/**
+ * P07-ADAPTER-CORE §5.2 п.1: whether `foundation.channel_endpoint_permissions` (migration `044`)
+ * exists in the database backing `client`. Only `true` is cached per client, so a client created
+ * before `044` is applied re-checks until the table appears — pre-`044` tests
+ * (`stopBefore: 037 / 040`) keep the old behaviour (right `'ALLOWED'`).
+ */
+export async function hasChannelEndpointPermissions(client: Pick<PoolClient, 'query'>): Promise<boolean> {
+  if (permissionsPresentCache.has(client)) { return true; }
+  const { rows: [row] } = await client.query<{ present: boolean }>(
+    `SELECT pg_catalog.to_regclass('foundation.channel_endpoint_permissions') IS NOT NULL AS present`,
+  );
+  if (row?.present === true) {
+    permissionsPresentCache.set(client, true);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * P07-ADAPTER-CORE §5.2 п.3: `true` when the endpoint permission forbids the delivery.
+ * TG/MAX block only on an explicit `DENIED` (a missing row means the client started the
+ * dialogue); VK allows only an explicit `ALLOWED`. A missing table yields `'ALLOWED'`.
+ */
+export function endpointPermissionBlocks(provider: P07Provider,
+  permissionState: EndpointPermissionState): boolean {
+  return provider === 'VK' ? permissionState !== 'ALLOWED' : permissionState === 'DENIED';
+}
+
+/** SQL predicate of §5.2 п.3 for one endpoint id, per the row's own channel (`cc`). */
+export function permissionFilterSql(endpointIdSql: string): string {
+  return `((cc.provider = 'VK' AND EXISTS (
+             SELECT 1 FROM foundation.channel_endpoint_permissions cep
+              WHERE cep.endpoint_id = ${endpointIdSql} AND cep.permission_state = 'ALLOWED'))
+          OR (cc.provider <> 'VK' AND NOT EXISTS (
+             SELECT 1 FROM foundation.channel_endpoint_permissions cep
+              WHERE cep.endpoint_id = ${endpointIdSql} AND cep.permission_state = 'DENIED')))`;
 }
 
 function mapEndpointRow(row: EndpointRow): SelectedEndpoint {
@@ -349,6 +401,7 @@ function mapEndpointRow(row: EndpointRow): SelectedEndpoint {
     endpointState: row.endpoint_state,
     connectionState: row.connection_state,
     connectionMaintenance: row.connection_maintenance,
+    permissionState: row.permission_state,
     provider: row.provider,
   };
 }
@@ -365,6 +418,8 @@ export async function selectPrimaryEndpoint(
   origin: { readonly connectionId: string; readonly endpointId: string; readonly identityId: string },
 ): Promise<SelectedEndpoint | null> {
   const hasControls = await hasChannelConnectionControls(client);
+  // P07-ADAPTER-CORE §5.2 п.1: pre-`044` databases have no permission table.
+  const hasPermissions = await hasChannelEndpointPermissions(client);
   const { rows: [direct] } = await client.query<EndpointRow>(`
     SELECT ce.id AS endpoint_id,
            ce.connection_id,
@@ -375,11 +430,13 @@ export async function selectPrimaryEndpoint(
            ce.state AS endpoint_state,
            cc.state AS connection_state,
            ${hasControls ? 'coalesce(ctl.maintenance, false)' : 'false'} AS connection_maintenance,
+           ${hasPermissions ? 'cep.permission_state' : `'ALLOWED'::text`} AS permission_state,
            cc.provider
       FROM foundation.endpoint_bindings eb
       JOIN foundation.channel_endpoints ce ON ce.id = eb.endpoint_id
       JOIN foundation.channel_connections cc ON cc.id = ce.connection_id
       ${hasControls ? 'LEFT JOIN foundation.channel_connection_controls ctl ON ctl.connection_id = cc.id' : ''}
+      ${hasPermissions ? 'LEFT JOIN foundation.channel_endpoint_permissions cep ON cep.endpoint_id = ce.id' : ''}
      WHERE eb.endpoint_id = $1::uuid
        AND eb.identity_id = $2::uuid
        AND eb.state = 'ACTIVE'
@@ -406,6 +463,7 @@ export async function selectPrimaryEndpoint(
            ce.state AS endpoint_state,
            cc.state AS connection_state,
            ${hasControls ? 'coalesce(ctl.maintenance, false)' : 'false'} AS connection_maintenance,
+           'ALLOWED'::text AS permission_state,
            cc.provider
       FROM foundation.channel_endpoints ce
       JOIN foundation.channel_connections cc ON cc.id = ce.connection_id
@@ -416,6 +474,7 @@ export async function selectPrimaryEndpoint(
        AND eb.identity_id = $2::uuid
        AND eb.state = 'ACTIVE'
        AND eb.cross_channel_mode = 'ALLOWED'
+       ${hasPermissions ? `AND ${permissionFilterSql('ce.id')}` : ''}
        AND NOT EXISTS (
          SELECT 1
            FROM foundation.restore_unresolved_scopes u
@@ -458,7 +517,7 @@ export async function selectPrimaryEndpoint(
  */
 export async function checkPrimaryCommunicationRight(
   client: PoolClient,
-  selected: Pick<SelectedEndpoint, 'bindingState' | 'endpointState' | 'connectionState'>
+  selected: Pick<SelectedEndpoint, 'bindingState' | 'endpointState' | 'connectionState' | 'provider' | 'permissionState'>
     & Partial<Pick<SelectedEndpoint, 'connectionMaintenance'>>,
   originConsentId: string | null,
 ): Promise<PrimaryCommunicationRightResult> {
@@ -467,6 +526,13 @@ export async function checkPrimaryCommunicationRight(
   }
   if (selected.bindingState !== 'ACTIVE') {
     return 'REVOKED';
+  }
+  // P07-ADAPTER-CORE §5.2 п.3: a DENIED endpoint permission (VK: no explicit `ALLOWED`) blocks
+  // the delivery without touching `channel_endpoints.state`; it is terminal and wins over the
+  // non-terminal maintenance pause. Pre-`044` databases keep the `ALLOWED` behaviour.
+  if (await hasChannelEndpointPermissions(client)
+    && endpointPermissionBlocks(selected.provider, selected.permissionState)) {
+    return 'BLOCKED';
   }
   // P07-06 §4.4 п.7: an ACTIVE connection in maintenance is a NON-terminal pause (DEFER);
   // a SUSPENDED connection stays terminal (P07-05).
@@ -489,6 +555,8 @@ export async function listMessengersWithCommunicationRight(
   identityId: string,
 ): Promise<MessengerEndpoint[]> {
   const hasControls = await hasChannelConnectionControls(client);
+  // P07-ADAPTER-CORE §5.2 п.3: TG/MAX need no `DENIED`; VK needs an explicit `ALLOWED`.
+  const hasPermissions = await hasChannelEndpointPermissions(client);
   const { rows } = await client.query<EndpointRow & { readonly last_seen_at_utc: string }>(`
     SELECT ce.id AS endpoint_id,
            ce.connection_id,
@@ -499,17 +567,20 @@ export async function listMessengersWithCommunicationRight(
            ce.state AS endpoint_state,
            cc.state AS connection_state,
            ${hasControls ? 'coalesce(ctl.maintenance, false)' : 'false'} AS connection_maintenance,
+           ${hasPermissions ? 'cep.permission_state' : `'ALLOWED'::text`} AS permission_state,
            cc.provider,
            to_char(ce.last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_seen_at_utc
       FROM foundation.endpoint_bindings eb
       JOIN foundation.channel_endpoints ce ON ce.id = eb.endpoint_id
       JOIN foundation.channel_connections cc ON cc.id = ce.connection_id
       ${hasControls ? 'LEFT JOIN foundation.channel_connection_controls ctl ON ctl.connection_id = cc.id' : ''}
+      ${hasPermissions ? 'LEFT JOIN foundation.channel_endpoint_permissions cep ON cep.endpoint_id = ce.id' : ''}
      WHERE eb.identity_id = $1::uuid
        AND eb.state = 'ACTIVE'
        AND eb.cross_channel_mode = 'ALLOWED'
        AND ce.state = 'ACTIVE'
        AND cc.state = 'ACTIVE'
+       ${hasPermissions ? `AND ${permissionFilterSql('ce.id')}` : ''}
        AND foundation.p07_endpoint_number_current(ce.id, $1::uuid) = true
        AND NOT EXISTS (
          SELECT 1
@@ -597,6 +668,9 @@ export async function selectReserveCandidate(
     return { ok: false, reason: 'NO_RESERVE_CANDIDATE' };
   }
 
+  // P07-ADAPTER-CORE §5.2 п.3: `listMessengersWithCommunicationRight` already drops endpoints
+  // whose `channel_endpoint_permissions` denies the channel (TG/MAX `DENIED`, VK non-`ALLOWED`),
+  // so a reserve candidate can never be a blocked endpoint.
   const messengers = await listMessengersWithCommunicationRight(client, input.recipientIdentityId);
   const eligible = messengers.filter((ep) => ep.provider !== input.excludedProvider);
   // P07-06 §4.4 п.7: skip reserves in maintenance; if every eligible reserve is paused the
@@ -800,6 +874,8 @@ export async function selectGroupCopyRecipients(
 
   const recipients: GroupCopyRecipient[] = [];
   for (const coMember of coMembers) {
+    // P07-ADAPTER-CORE §5.2 п.3: the per-channel `channel_endpoint_permissions` filter is
+    // applied inside `listMessengersWithCommunicationRight`.
     const messengers = await listMessengersWithCommunicationRight(client, coMember.identity_id);
     const best = messengers.find((ep) => !ep.connectionMaintenance) ?? messengers[0];
     if (best) {

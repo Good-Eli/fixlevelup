@@ -5,7 +5,8 @@ import { AUTHORIZATION_SERVICE } from '../authz/authorization.resources.js';
 import { AuthorizationError, isSystemAdmin } from '../authz/authorization.service.js';
 import type { AuthorizationServiceApi, EffectiveRole, SessionProof, StaffWriteContext } from '../authz/authorization.service.js';
 import {
-  CHANNEL_ADMIN_CAPABILITIES, CHANNEL_ADMIN_MODULE, GLOBAL_SCOPE, isCapability, isChannelAdminCapability, isGeoCapability,
+  CHANNEL_ADMIN_CAPABILITIES, CHANNEL_ADMIN_MODULE, CLOUD_WITNESS_CAPABILITIES, CLOUD_WITNESS_MODULE,
+  GLOBAL_SCOPE, isCapability, isChannelAdminCapability, isCloudWitnessCapability, isGeoCapability,
   isP03Capability, isP04Capability, isP05Capability, P03_CAPABILITIES,
   P03_CAPABILITY_METADATA, P04_CAPABILITIES, P05_CAPABILITIES, p04Module, PROTECTED_CAPABILITIES,
 } from '../authz/capability.js';
@@ -70,7 +71,7 @@ async function requireDelegable(ctx: StaffWriteContext, roleId: string): Promise
      WHERE rp.role_id=$1 AND rp.enabled
        AND (rp.permission_code=ANY($2::text[]) OR (p.active
          AND NOT (p.code IN ('staff.self.read','staff.self.update','staff.self.deactivate')
-           AND rp.scope_type='SELF' AND NOT p.protected)))`, [roleId, [...P03_CAPABILITIES, ...P04_CAPABILITIES, ...P05_CAPABILITIES, ...CHANNEL_ADMIN_CAPABILITIES]])).rows;
+           AND rp.scope_type='SELF' AND NOT p.protected)))`, [roleId, [...P03_CAPABILITIES, ...P04_CAPABILITIES, ...P05_CAPABILITIES, ...CHANNEL_ADMIN_CAPABILITIES, ...CLOUD_WITNESS_CAPABILITIES]])).rows;
   const globalGeo = new Set((ctx.geoPermissions ?? []).filter((g) => g.scope === 'GLOBAL').map((g) => g.code));
   for (const row of rows) {
     // Creating a staff member in, or replacing a role with, a role that carries P05
@@ -102,6 +103,14 @@ async function requireDelegable(ctx: StaffWriteContext, roleId: string): Promise
       if (row.active !== true || row.protected !== false || row.module !== CHANNEL_ADMIN_MODULE || row.scope !== 'GLOBAL'
         || row.role_type !== 'SYSTEM' || row.role_code !== 'ADMIN'
         || !(ctx.channelPermissions ?? []).includes(row.code)) { throw new ForbiddenException(); }
+      continue;
+    }
+    if (isCloudWitnessCapability(row.code)) {
+      // P07-STORE (D89/D109): the same rule for `cloud.witness.*`; the actor must hold the
+      // exact code, so an inactive or drifted catalog row cannot bypass the 403.
+      if (row.active !== true || row.protected !== false || row.module !== CLOUD_WITNESS_MODULE
+        || row.scope !== 'GLOBAL' || row.role_type !== 'SYSTEM' || row.role_code !== 'ADMIN'
+        || !(ctx.cloudWitnessPermissions ?? []).includes(row.code)) { throw new ForbiddenException(); }
       continue;
     }
     if (!isGeoCapability(row.code) || !globalGeo.has(row.code)) { throw new ForbiddenException(); }

@@ -64,6 +64,7 @@ import type {
   RevocationJournalPort,
   RevocationScopeKind,
 } from '../../history/revocation/port.js';
+import { prepareRevocationFence } from '../../history/revocation/port.js';
 import type { RevocationRuntimeGate } from '../../history/revocation/reconciler.js';
 import { recordAuditInTx } from '../../history/access/audit.js';
 
@@ -772,7 +773,7 @@ export async function recordRevocationFence(
     fenceValue = match.fenceValue;
   } else {
     correlationId = randomUUID();
-    await ports.revocationJournal.prepare({
+    await prepareRevocationFence(ports.revocationJournal, {
       correlationId,
       scopeKind: input.scopeKind,
       scopeId: input.scopeId,
@@ -933,9 +934,31 @@ export async function bindingNumberDigest(client: PoolClient, binding: {
   const { rows: [period] } = await client.query<{ number_digest: Buffer }>(`SELECT number_digest
       FROM foundation.phone_identity_numbers WHERE identity_id=$1 AND valid_to IS NULL`, [binding.identityId]);
   if (period) { return period.number_digest; }
-  const { rows: [decision] } = await client.query<{ number_digest: Buffer }>(`SELECT number_digest
-      FROM foundation.identity_continuations
-      WHERE isolated_binding_id=$1 AND outcome='ISOLATED'
+  /*
+   * The isolated anchor of THIS binding is the root of its `CONSENT_CHANGED` lineage: a
+   * `'GIVEN'`/`'DECLINED'` consent versions the binding, and the successor still stands
+   * for the immutable `ISOLATED` decision that created the root. Walking the edge inline
+   * keeps the pre-`044` databases (`stopBefore: 037 / 040`) working — the `044` helper
+   * `foundation.p07_is_isolated_binding_lineage` does not exist there.
+   */
+  const { rows: [decision] } = await client.query<{ number_digest: Buffer }>(`
+      WITH RECURSIVE binding_lineage(binding_id, depth) AS (
+        SELECT $1::uuid, 0
+        UNION ALL
+        SELECT change.old_binding_id, lineage.depth + 1
+          FROM foundation.channel_binding_consent_changes change
+          JOIN binding_lineage lineage ON lineage.binding_id=change.new_binding_id
+          JOIN foundation.endpoint_bindings previous
+            ON previous.id=change.old_binding_id
+           AND previous.endpoint_id=change.endpoint_id
+           AND previous.identity_id=change.identity_id
+           AND previous.state='REVOKED'
+           AND previous.revoke_reason='CONSENT_CHANGED'
+         WHERE lineage.depth < 32
+      )
+      SELECT number_digest FROM foundation.identity_continuations
+      WHERE isolated_binding_id IN (SELECT lineage.binding_id FROM binding_lineage lineage)
+        AND outcome='ISOLATED'
       ORDER BY decided_at DESC LIMIT 1`, [binding.id]);
   return decision?.number_digest;
 }
@@ -1812,14 +1835,35 @@ interface ReissueParticipant {
 
 async function reissueParticipants(client: PoolClient, context: P07ChannelContext,
   number: ResolvedNumber): Promise<readonly ReissueParticipant[]> {
+  /*
+   * A `CONSENT_CHANGED` successor of an isolated binding is still that isolated history,
+   * so the participant test walks the consent lineage inline (no `044` SQL function: the
+   * pre-`044` fixtures must stay green).
+   */
   const { rows } = await client.query<ReissueParticipant>(`SELECT e.id,e.connection_id,e.subject,b.id AS binding_id,b.identity_id
     FROM foundation.channel_endpoints e
     LEFT JOIN foundation.endpoint_bindings b ON b.endpoint_id=e.id AND b.state='ACTIVE'
     WHERE (e.connection_id=$1 AND e.subject=$2)
       OR EXISTS (SELECT FROM foundation.phone_identity_numbers p WHERE p.identity_id=b.identity_id
         AND p.valid_to IS NULL AND p.number_digest=$3 AND p.digest_key_id=$4)
-      OR EXISTS (SELECT FROM foundation.identity_continuations d WHERE d.isolated_binding_id=b.id
-        AND d.outcome='ISOLATED' AND d.number_digest=$3)
+      OR EXISTS (
+        WITH RECURSIVE binding_lineage(binding_id, depth) AS (
+          SELECT b.id, 0
+          UNION ALL
+          SELECT change.old_binding_id, lineage.depth + 1
+            FROM foundation.channel_binding_consent_changes change
+            JOIN binding_lineage lineage ON lineage.binding_id=change.new_binding_id
+            JOIN foundation.endpoint_bindings previous
+              ON previous.id=change.old_binding_id
+             AND previous.endpoint_id=change.endpoint_id
+             AND previous.identity_id=change.identity_id
+             AND previous.state='REVOKED'
+             AND previous.revoke_reason='CONSENT_CHANGED'
+           WHERE lineage.depth < 32
+        )
+        SELECT FROM foundation.identity_continuations decision
+         WHERE decision.outcome='ISOLATED' AND decision.number_digest=$3
+           AND decision.isolated_binding_id IN (SELECT lineage.binding_id FROM binding_lineage lineage))
     ORDER BY e.id`, [context.connectionId, context.subject, number.digest, number.keyId]);
   return rows;
 }
@@ -1890,15 +1934,37 @@ async function replayReissue(client: PoolClient, ports: ContinuationPorts & {
 export async function isolatedHistoryOf(client: PoolClient, endpointId: string,
   numberDigest: Buffer): Promise<{
   readonly identityId: string; readonly bindingId: string; readonly version: number } | undefined> {
+  /*
+   * The binding must stand for an `ISOLATED` decision of THIS number, either directly or
+   * through the `CONSENT_CHANGED` lineage its root created (a `'GIVEN'`/`'DECLINED'` edge
+   * still preserves the isolated history). The recursive walk is inline so it also works
+   * on a database that has not applied migration `044`.
+   */
   const { rows: [row] } = await client.query<{ identity_id: string; id: string; binding_version: number }>(
     `SELECT b.identity_id,b.id,b.binding_version
       FROM foundation.endpoint_bindings b
-      JOIN foundation.identity_continuations d
-        ON d.isolated_binding_id=b.id AND d.outcome='ISOLATED' AND d.number_digest=$2
-        AND d.created_identity_id=b.identity_id
-    WHERE b.endpoint_id=$1 AND b.state='ACTIVE'
-      AND NOT EXISTS (SELECT FROM foundation.phone_identity_numbers n
-                      WHERE n.identity_id=b.identity_id AND n.valid_to IS NULL)
-    FOR UPDATE OF b`, [endpointId, numberDigest]);
+      WHERE b.endpoint_id=$1 AND b.state='ACTIVE'
+        AND NOT EXISTS (SELECT FROM foundation.phone_identity_numbers n
+                        WHERE n.identity_id=b.identity_id AND n.valid_to IS NULL)
+        AND EXISTS (
+          WITH RECURSIVE binding_lineage(binding_id, depth) AS (
+            SELECT b.id, 0
+            UNION ALL
+            SELECT change.old_binding_id, lineage.depth + 1
+              FROM foundation.channel_binding_consent_changes change
+              JOIN binding_lineage lineage ON lineage.binding_id=change.new_binding_id
+              JOIN foundation.endpoint_bindings previous
+                ON previous.id=change.old_binding_id
+               AND previous.endpoint_id=change.endpoint_id
+               AND previous.identity_id=change.identity_id
+               AND previous.state='REVOKED'
+               AND previous.revoke_reason='CONSENT_CHANGED'
+             WHERE lineage.depth < 32
+          )
+          SELECT FROM foundation.identity_continuations decision
+           WHERE decision.outcome='ISOLATED' AND decision.number_digest=$2
+             AND decision.created_identity_id=b.identity_id
+             AND decision.isolated_binding_id IN (SELECT lineage.binding_id FROM binding_lineage lineage))
+      FOR UPDATE OF b`, [endpointId, numberDigest]);
   return row && { identityId: row.identity_id, bindingId: row.id, version: row.binding_version };
 }

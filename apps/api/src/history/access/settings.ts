@@ -13,6 +13,7 @@ import { hasChannelConnectionControls } from '../../requests/intake/channel-avai
 import { loadVisibilitySettings, lockReaderContext } from './authorize.js';
 import type { HistoryAuditPort } from './audit.js';
 import type { RevocationJournalPort } from '../revocation/port.js';
+import { prepareRevocationFence } from '../revocation/port.js';
 import type { RevocationRuntimeGate } from '../revocation/reconciler.js';
 
 export interface VisibilitySettingsResult {
@@ -157,7 +158,7 @@ export async function updateVisibilitySettings(
       }
 
       if (preIdentityId !== null && hidesAnySetting(preCurrent, input.patch)) {
-        await journal.prepare({
+        await prepareRevocationFence(journal, {
           correlationId,
           scopeKind: 'SETTINGS',
           scopeId: preIdentityId,

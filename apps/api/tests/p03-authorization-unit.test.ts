@@ -123,6 +123,21 @@ describe('P03 authorization on one locked transaction', () => {
     expect(statements.some((item) => item.includes('p.module=$3'))).toBe(false);
   });
 
+  it('probes migration 043 in the same policy lookup and never loads cloud.witness.* without it (P07-STORE)', async () => {
+    const { auth, statements } = fixture({ mayEditRoles: true });
+    await expect(auth.inspectAccess(crm)).resolves.not.toHaveProperty('cloudWitnessPermissions');
+    // The probe is a `to_regclass` marker in the ONE policy statement, never a second lookup
+    // that would reference `foundation.cloud_witness_*` on an S0–S3 schema.
+    expect(statements.find((item) => item.startsWith('SELECT r.id, r.code, r.role_type')))
+      .toContain("to_regclass('foundation.cloud_witness_command_results') IS NOT NULL AS p07_store_present");
+    expect(statements.some((item) => item.includes('cloud_witness_role_permissions'))).toBe(false);
+    // An empty or unknown required capability is a 400 before any IO, never a silent allow.
+    await expect(auth.withCloudWitness(crm, [], async () => Promise.resolve('no')))
+      .rejects.toMatchObject({ status: 400 });
+    await expect(auth.withCloudWitness(crm, ['cloud.witness.unknown' as 'cloud.witness.read'],
+      async () => Promise.resolve('no'))).rejects.toMatchObject({ status: 400 });
+  });
+
   it.each(['read', 'write'] as const)('checks the session clock after the last %s result and rolls back expired proof', async (mode) => {
     const { auth, statements } = fixture({ grants: [grant('content.read', 'GLOBAL')], expiresAfterCallback: true });
     await expect(auth.withP03(crm, mode, ['content.read'], company, async ({ client }) => {

@@ -31,15 +31,22 @@ interface ClaimedRow {
 
 export const OUTBOX_MAX_ATTEMPTS = 3;
 
+/** P07-ADAPTER-CORE §5.2 п.3: the upper bound of an adapter `429 retry_after` hint. */
+export const OUTBOX_MAX_RETRY_AFTER_MS = 300_000;
+
 const COMPLETE_SQL = `UPDATE foundation.outbox_events
   SET status='EXPANDED',lease_owner=NULL,lease_expires_at=NULL,last_error_code=NULL
   WHERE id=$1 AND status='PENDING' AND lease_owner=$2 AND lease_generation=$3
     AND lease_expires_at>clock_timestamp()`;
 
+// P07-ADAPTER-CORE §5.2 п.3: `$5` is the adapter `429 retry_after` hint in milliseconds,
+// already clamped to `[0, OUTBOX_MAX_RETRY_AFTER_MS]` by `retryAfterOf`. `GREATEST` keeps the
+// exponential default backoff as the floor, so a missing hint reproduces the old behaviour:
+// delay = max(defaultBackoffMs, min(retryAfterMs ?? 0, 300_000)).
 const RETRY_SQL = `UPDATE foundation.outbox_events SET
   status=CASE WHEN attempt_count >= $4 THEN 'FAILED' ELSE 'PENDING' END,
   last_error_code=CASE WHEN attempt_count >= $4 THEN 'ATTEMPTS_EXHAUSTED' ELSE 'HANDLER_FAILED' END,
-  next_attempt_at=clock_timestamp()+LEAST(30000,power(2,LEAST(attempt_count-1,5))*1000)::int*interval '1 millisecond',
+  next_attempt_at=clock_timestamp()+GREATEST(LEAST(30000,power(2,LEAST(attempt_count-1,5))*1000)::int,$5::int)*interval '1 millisecond',
   lease_owner=NULL,lease_expires_at=NULL
   WHERE id=$1 AND status='PENDING' AND lease_owner=$2 AND lease_generation=$3
     AND lease_expires_at>clock_timestamp()`;
@@ -60,6 +67,13 @@ function deferDelayOf(value: number | undefined): number {
     throw new Error('Invalid outbox defer delay');
   }
   return delay;
+}
+
+/** Clamps the adapter `429 retry_after` hint to `[0, OUTBOX_MAX_RETRY_AFTER_MS]`; a missing or
+ * unusable hint becomes `0`, which leaves the exponential default backoff untouched in SQL. */
+function retryAfterOf(value: number | null | undefined): number {
+  if (value === null || value === undefined || !Number.isFinite(value) || value < 0) { return 0; }
+  return Math.min(Math.floor(value), OUTBOX_MAX_RETRY_AFTER_MS);
 }
 
 /** Technical queue persistence. No transport calls or arbitrary error strings. */
@@ -109,13 +123,15 @@ export class OutboxStore {
     return this.fencedUpdate(lease, COMPLETE_SQL);
   }
 
-  async retry(lease: OutboxLease): Promise<boolean> {
-    return this.fencedUpdate(lease, RETRY_SQL, [OUTBOX_MAX_ATTEMPTS]);
+  async retry(lease: OutboxLease, retryAfterMs?: number | null): Promise<boolean> {
+    return this.fencedUpdate(lease, RETRY_SQL, [OUTBOX_MAX_ATTEMPTS, retryAfterOf(retryAfterMs)]);
   }
 
   async withLease<T>(
     lease: OutboxLease,
-    work: (client: PoolClient) => Promise<{ finish: LeaseFinish; value: T; deferDelayMs?: number }>,
+    work: (client: PoolClient) => Promise<{
+      finish: LeaseFinish; value: T; deferDelayMs?: number; retryAfterMs?: number | null;
+    }>,
     options?: { readonly minRemainingMs?: number },
   ): Promise<{ owned: boolean; value?: T; leaseRemainingMs?: number; measuredAtMs?: number; deferred?: boolean }> {
     if (this.closing) { return { owned: false }; }
@@ -136,7 +152,7 @@ export class OutboxStore {
         await client.query('ROLLBACK');
         return { owned: false };
       }
-      const { finish, value, deferDelayMs } = await work(client);
+      const { finish, value, deferDelayMs, retryAfterMs } = await work(client);
       if (finish === 'DEFER') {
         const res = await client.query(DEFER_SQL, [...keys, deferDelayOf(deferDelayMs)]);
         if (res.rowCount !== 1) {
@@ -149,7 +165,7 @@ export class OutboxStore {
       if (finish === 'COMPLETE' || finish === 'RETRY') {
         const res = finish === 'COMPLETE'
           ? await client.query(COMPLETE_SQL, keys)
-          : await client.query(RETRY_SQL, [...keys, OUTBOX_MAX_ATTEMPTS]);
+          : await client.query(RETRY_SQL, [...keys, OUTBOX_MAX_ATTEMPTS, retryAfterOf(retryAfterMs)]);
         if (res.rowCount !== 1) {
           await client.query('ROLLBACK');
           return { owned: false };

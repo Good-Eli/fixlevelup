@@ -5,6 +5,7 @@ import { P03_BODY_DEADLINE_MS, p03BodyLimit } from '@fixlevelup/p03-contracts';
 import { matchP04Route, P04_ROUTES } from '@fixlevelup/p03-contracts/p04';
 import { parseStrictPricingJson } from '../../pricing/codec/index.js';
 import { header } from '../../auth/http.js';
+import { routeFamilyPolicyFor } from '../../runtime/route-family.js';
 import type { StaffRequest } from '../../auth/http.js';
 
 export function closeAfterProblem(req: StaffRequest, res: ServerResponse): void {
@@ -97,6 +98,19 @@ export function readBoundedJson(req: StaffRequest, res: ServerResponse, next: Ne
 export function boundedJson(req: StaffRequest, res: ServerResponse, next: Next): void {
   const method = req.method ?? '';
   const path = (req.url ?? '').split('?', 1)[0] ?? '';
+  // §4.3–4.4: a family with its own response contract owns parser failures too, otherwise a
+  // malformed wire body would answer with the generic problem shape and no `no-store`.
+  const family = routeFamilyPolicyFor(path);
+  if (family !== undefined) {
+    family.decorate?.(res);
+    readBoundedJson(req, res, (error) => {
+      if (error === undefined) { next(); return; }
+      const status = error.getStatus();
+      family.problem(status, res);
+    }, { limit: p03BodyLimit(method, path),
+      decode: (value): unknown => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(value)) });
+    return;
+  }
   const p04 = method === 'POST' ? matchP04Route(method, path) : null;
   readBoundedJson(req, res, next, { limit: p04 ? P04_ROUTES[p04.operation].bodyLimit : p03BodyLimit(method, path),
     decode: p04 ? parseStrictPricingJson : (value): unknown => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(value)) });

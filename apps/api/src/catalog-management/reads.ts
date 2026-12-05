@@ -1,6 +1,8 @@
 import { ITEM_KINDS } from '../catalog/contracts.js';
 import type { CatalogClient, DirectoryKind } from '../catalog/contracts.js';
 import { CatalogInternalError, MAX_VERSION, optionalUuid, refuse, uuid } from '../catalog/validation.js';
+import { p044Columns } from '../pricing/repository/columns.js';
+import type { P044Columns } from '../pricing/repository/columns.js';
 import { assertAvitoPublishForm } from './avito.js';
 import type { AvitoPublishForm } from './avito.js';
 import { managementPage, managementPageQuery, pageSQL, SqlValues } from './page.js';
@@ -28,19 +30,27 @@ interface Temporal {
   readonly periods: string;
   readonly periodId: 'version_id' | 'price_version_id';
   readonly summary: string;
-  readonly detail: string;
+  /** A plain string, or SQL that depends on the additive `044` columns of the database. */
+  readonly detail: SqlFragment;
   readonly join?: string;
+}
+
+/** SQL text, or a function of the `044` column availability of the current pool. */
+type SqlFragment = string | ((columns: P044Columns) => string);
+
+function resolveSql(fragment: SqlFragment, columns: P044Columns): string {
+  return typeof fragment === 'function' ? fragment(columns) : fragment;
 }
 
 interface Resource {
   readonly table: string;
-  readonly identity?: string;
+  readonly identity?: SqlFragment;
   readonly kind?: DirectoryKind;
   readonly filterKinds?: readonly string[];
   readonly city?: boolean;
   readonly subject?: 'id' | 'cityId' | 'itemId' | 'ruleId' | 'estimateId';
   readonly subjectColumn?: 'item_id' | 'rule_id';
-  readonly identityJoin?: string;
+  readonly identityJoin?: SqlFragment;
   readonly revision?: { readonly table: string; readonly parent: string; readonly summary: string; readonly detail: string; readonly typed?: boolean };
   readonly temporal?: Temporal;
 }
@@ -66,8 +76,20 @@ const RULE_VERSION_DETAIL = `'method',v.method,'base',v.base,'currency',v.curren
   'maxDelta',v.max_delta::text,'startMinute',v.start_minute,'endMinute',v.end_minute,'wrapsMidnight',v.wraps_midnight,
   'categoryIds',coalesce((SELECT jsonb_agg(s.category_id ORDER BY s.category_id)
     FROM foundation.price_rule_scopes s WHERE s.rule_version_id=v.id),'[]'::jsonb),'sourceRef',v.source_ref`;
-const POLICY_DETAIL = `'taxDisplay',v.tax_display,'roundingMode',v.rounding_mode,'units',v.units,
+// `fault_id` (and its label) only exist after migration `044`; before it the projection
+// reports the documented `NULL` fallback instead of failing on an unknown column.
+const FAULT_LABEL = (alias: string): string => `(SELECT fv.title FROM foundation.catalog_directory_entries f
+  JOIN foundation.catalog_directory_versions fv ON (fv.entry_id,fv.id)=(f.id,f.current_version_id)
+  WHERE f.id=${alias}.fault_id AND f.kind='FAULT')`;
+const ESTIMATE_IDENTITY = (columns: P044Columns): string => `${CODED_ID},'cityId',e.city_id,'categoryId',e.category_id,
+  'faultId',${columns.estimateFaultId ? 'e.fault_id' : 'NULL::uuid'},
+  'faultLabel',${columns.estimateFaultId ? FAULT_LABEL('e') : 'NULL::text'}`;
+const ESTIMATE_DETAIL = (columns: P044Columns): string => `'conditions',v.conditions,'disclaimer',v.disclaimer,'sourceRef',v.source_ref,
+  'faultId',${columns.estimateFaultId ? 'e.fault_id' : 'NULL::uuid'},
+  'faultLabel',${columns.estimateFaultId ? FAULT_LABEL('e') : 'NULL::text'}`;
+const POLICY_DETAIL = (columns: P044Columns): string => `'taxDisplay',v.tax_display,'roundingMode',v.rounding_mode,'units',v.units,
   'maxManualDeltaMinor',v.max_manual_delta_minor::text,'sourceRef',v.source_ref,
+  'expressThresholdMinutes',${columns.policyExpressThresholdMinutes ? 'coalesce(v.express_threshold_minutes,120)' : '120'},
   'priorities',coalesce((SELECT jsonb_agg(${obj(`'ruleId',r.rule_id,'priority',r.priority`)} ORDER BY r.rule_id)
     FROM foundation.price_rule_priorities r WHERE r.policy_version_id=v.id),'[]'::jsonb),
   'compatibilities',coalesce((SELECT jsonb_agg(${obj(`'leftRuleId',r.left_rule_id,'rightRuleId',r.right_rule_id`)}
@@ -119,10 +141,10 @@ const RESOURCES = {
   },
   estimate: {
     table: 'public_price_estimate_series', city: true, subject: 'estimateId',
-    identity: `${CODED_ID},'cityId',e.city_id,'categoryId',e.category_id`,
+    identity: ESTIMATE_IDENTITY,
     temporal: { versions: 'public_price_estimates', periods: 'public_price_estimate_periods', periodId: 'version_id',
       summary: `'title',v.title,'currency',v.currency,'minMinor',v.min_minor::text,'maxMinor',v.max_minor::text`,
-      detail: `'conditions',v.conditions,'disclaimer',v.disclaimer,'sourceRef',v.source_ref` },
+      detail: ESTIMATE_DETAIL },
   },
 } as const satisfies Readonly<Record<string, Resource>>;
 
@@ -197,16 +219,18 @@ async function selectExact(client: CatalogClient, values: SqlValues, fields: str
   return rows[0]?.dto ?? refuse('NOT_FOUND', field);
 }
 
-function readIdentity(client: CatalogClient, operation: string, params: Params, raw: unknown, name: ResourceName,
+async function readIdentity(client: CatalogClient, operation: string, params: Params, raw: unknown, name: ResourceName,
   resource: Resource, cityId: string | undefined, list: boolean) {
   if (resource.identity === undefined) {throw new CatalogInternalError();}
-  const from = `foundation.${resource.table} e ${resource.identityJoin ?? ''}`;
+  const columns = await p044Columns(client);
+  const identity = resolveSql(resource.identity, columns);
+  const from = `foundation.${resource.table} e ${resource.identityJoin === undefined ? '' : resolveSql(resource.identityJoin, columns)}`;
   const values = new SqlValues();
   if (!list) {
     managementPageQuery(raw, {}, []);
     const field = resource.subject ?? 'id';
     const match = identityWhere(resource, values, cityId, uuid(params[field], field));
-    return selectExact(client, values, resource.identity, from, match, field);
+    return selectExact(client, values, identity, from, match, field);
   }
   const order = name === 'mapping' ? 'id' : 'code';
   const page = managementPageQuery(raw, { order, includeArchived: true, ...(resource.filterKinds === undefined ? {} : { kinds: resource.filterKinds }) },
@@ -214,7 +238,7 @@ function readIdentity(client: CatalogClient, operation: string, params: Params, 
   let match = identityWhere(resource, values, cityId);
   if (!page.includeArchived) {match += ' AND e.archived_at IS NULL';}
   if (page.kind !== null) {match += ` AND e.kind::text=${values.add(page.kind)}::text`;}
-  return selectPage(client, values, page, order, resource.identity, from, match, 'e.id');
+  return selectPage(client, values, page, order, identity, from, match, 'e.id');
 }
 
 async function currentToken(client: CatalogClient, values: SqlValues, from: string, match: string): Promise<number | null> {
@@ -255,6 +279,8 @@ async function readTemporal(client: CatalogClient, operation: string, params: Pa
   name: ResourceName, resource: Resource, cityId: string, list: boolean) {
   const temporal = resource.temporal;
   if (temporal === undefined) {throw new CatalogInternalError();}
+  const columns = await p044Columns(client);
+  const detail = resolveSql(temporal.detail, columns);
   const values = new SqlValues();
   const field = resource.subject ?? 'id';
   const subject = field === 'cityId' ? undefined : uuid(params[field], field);
@@ -265,7 +291,7 @@ async function readTemporal(client: CatalogClient, operation: string, params: Pa
     'publishedAt',${utc('v.published_at')},${temporal.summary}`;
   if (!list) {
     managementPageQuery(raw, {}, []);
-    return selectExact(client, values, `${summary}${temporal.detail === '' ? '' : `,${temporal.detail}`}`, from,
+    return selectExact(client, values, `${summary}${detail === '' ? '' : `,${detail}`}`, from,
       `${match} AND v.id=${values.add(uuid(params['versionId'], 'versionId'))}::uuid`, 'versionId');
   }
   const page = managementPageQuery(raw, { order: 'version', includeArchived: true }, scopeKey(operation, params, [cityId]));
@@ -293,6 +319,12 @@ const LABELS = {
     where: `e.archived_at IS NULL AND (${ITEM_CATEGORY})`,
   },
   cityRules: { fields: `'id',e.id,'code',e.code,'kind',e.kind`, from: 'foundation.price_rules e', where: 'e.archived_at IS NULL' },
+  cityFaults: {
+    fields: `'id',e.id,'code',e.code,'name',v.title,'categoryId',e.category_id`,
+    from: `foundation.catalog_directory_entries e JOIN foundation.catalog_directory_versions v ON (v.entry_id,v.id)=(e.id,e.current_version_id)`,
+    where: `e.kind='FAULT' AND e.archived_at IS NULL AND e.current_version_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM foundation.catalog_directory_entries cat WHERE cat.id=e.category_id AND ${ACTIVE_CATEGORY})`,
+  },
 } as const;
 
 function effectiveNow(alias: string): string {

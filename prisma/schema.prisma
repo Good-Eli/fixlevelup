@@ -99,6 +99,13 @@ model Staff {
   requestedChannelCheckRuns       ChannelCheckRun[]           @relation("ChannelCheckRunRequester")
   requestedLiveAcceptanceRuns     ChannelLiveAcceptanceRun[]  @relation("ChannelLiveAcceptanceRunRequester")
   reviewedLiveAcceptances         ChannelLiveAcceptance[]     @relation("ChannelLiveAcceptanceReviewer")
+  // P07-STORE (043): the off-site cloud witness. Five back-relations, one per FK of the
+  // cloud_witness_* tables that points at a staff actor.
+  createdCloudWitnessProfileRevisions CloudWitnessProfileRevision[] @relation("CloudWitnessProfileRevisionAuthor")
+  activatedCloudWitnessGenerations    CloudWitnessGeneration[]      @relation("CloudWitnessGenerationActor")
+  probedCloudWitnessProfiles          CloudWitnessProbe[]           @relation("CloudWitnessProbeActor")
+  updatedCloudWitnessStates           CloudWitnessState[]           @relation("CloudWitnessStateActor")
+  cloudWitnessCommandResults          CloudWitnessCommandResult[]   @relation("CloudWitnessCommandActor")
 
   @@map("staff")
   @@schema("foundation")
@@ -1173,6 +1180,7 @@ model CatalogDirectoryEntry {
   faultMappings    CatalogFaultServiceMapping[] @relation("CatalogMappingFault")
   priceRuleScopes  PriceRuleScope[] @relation("PriceRuleScopeCategory")
   publicPriceEstimateSeries PublicPriceEstimateSeries[] @relation("PublicPriceEstimateCategory")
+  publicPriceEstimateFaults PublicPriceEstimateSeries[] @relation("PublicPriceEstimateFault")
   applianceCategories RequestApplianceRevision[] @relation("RequestApplianceCategory")
   applianceModels    RequestApplianceRevision[] @relation("RequestApplianceModel")
   requestFaults      RequestFault[] @relation("RequestFaultEntry")
@@ -1454,6 +1462,8 @@ model PricingPolicyVersion {
   maxManualDeltaMinor BigInt    @map("max_manual_delta_minor")
   priorityCount       Int       @map("priority_count")
   compatibilityCount  Int       @map("compatibility_count")
+  // P07-ADAPTER-CORE (044, D114): the express badge threshold of the published policy.
+  expressThresholdMinutes Int   @default(120) @map("express_threshold_minutes")
   series              PricingPolicySeries @relation(fields: [seriesId, cityId], references: [id, cityId], onDelete: Restrict, onUpdate: Restrict, map: "pricing_policy_versions_series_fkey")
   cityVersion         ServiceCityVersion @relation("PricingPolicyCityVersion", fields: [cityId, cityVersionId], references: [cityId, id], onDelete: Restrict, onUpdate: Restrict, map: "pricing_policy_versions_city_version_fkey")
   reviewer            Staff @relation("PricingPolicyReviewer", fields: [reviewedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "pricing_policy_versions_reviewer_fkey")
@@ -1501,8 +1511,13 @@ model PublicPriceEstimateSeries {
   code         String    @db.VarChar(64)
   rowVersion   Int       @default(1) @map("row_version")
   archivedAt   DateTime? @map("archived_at") @db.Timestamptz(6)
+  // P07-ADAPTER-CORE (044, D114): the optional fault of the estimate series. The active
+  // series of a (city, fault) pair is unique through a partial index in the migration.
+  faultId      String?   @map("fault_id") @db.Uuid
+  faultKind    String    @default("FAULT") @map("fault_kind") @db.VarChar(16)
   city         ServiceCity @relation(fields: [cityId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "public_price_estimate_series_city_fkey")
   category     CatalogDirectoryEntry @relation("PublicPriceEstimateCategory", fields: [categoryId, categoryKind], references: [id, kind], onDelete: Restrict, onUpdate: Restrict, map: "public_price_estimate_series_category_fkey")
+  fault        CatalogDirectoryEntry? @relation("PublicPriceEstimateFault", fields: [faultId, faultKind, categoryId], references: [id, kind, categoryId], onDelete: Restrict, onUpdate: Restrict, map: "public_price_estimate_series_fault_fkey")
   versions     PublicPriceEstimate[]
 
   @@unique([cityId, categoryId, code], map: "public_price_estimate_series_city_category_code_key")
@@ -2294,6 +2309,13 @@ model ChannelConnection {
   proofAdmissions      ChannelProofAdmissionRecord[]
   capabilityEvidence   ChannelCapabilityEvidence[]
   checkRuns            ChannelCheckRun[]
+  // P07-ADAPTER-CORE (044): the runtime of the client messengers.
+  inboxes              ChannelInbox[]
+  permissionEvents     ChannelPermissionEvent[]
+  endpointPermissions  ChannelEndpointPermission[]
+  livingCards          ChannelLivingCard[]
+  uiActions            ChannelUiAction[]
+  intakeBuilderStates  ChannelIntakeBuilderState[]
 
   @@unique([provider, externalConnectionId, environment], map: "channel_connections_identity_key")
   @@map("channel_connections")
@@ -2332,6 +2354,10 @@ model ChannelEndpoint {
   attachedClientFiles         RequestClientFile[]
   detachedClientFiles         RequestFileClientDetachment[]
   clientFileAccessGrants      ClientFileAccessGrant[]
+  // P07-ADAPTER-CORE (044).
+  permissionEvents            ChannelPermissionEvent[]
+  endpointPermission          ChannelEndpointPermission?
+  livingCards                 ChannelLivingCard[]
 
   @@unique([connectionId, subject], map: "channel_endpoints_subject_key")
   @@map("channel_endpoints")
@@ -2768,6 +2794,8 @@ model ClientIntakeDraft {
   proof                ChannelProof    @relation(fields: [proofId], references: [id], onDelete: Restrict, onUpdate: NoAction)
   consumedByRequest    Request?        @relation(fields: [consumedByRequestId], references: [id], onDelete: Restrict, onUpdate: NoAction)
   fileIntents          ClientFileIntent[]
+  // P07-ADAPTER-CORE (044): the A2 intake-builder state bound to this draft.
+  builderStates        ChannelIntakeBuilderState[]
 
   @@unique([endpointId, idempotencyKeyDigest], map: "client_intake_draft_idempotency_key")
   @@index([bindingId, state], map: "client_intake_draft_binding_idx")
@@ -3464,6 +3492,7 @@ model ChannelProofAdmissionRecord {
   createdAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
   connection      ChannelConnection    @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_proof_admission_connection_fkey")
   policyVersion   ChannelPolicyVersion @relation(fields: [policyVersionId, policyRevision], references: [id, revision], onDelete: Restrict, onUpdate: Restrict, map: "channel_proof_admission_policy_fkey")
+  inboxes         ChannelInbox[]
 
   @@unique([connectionId, externalEventId], map: "channel_proof_admission_event_key")
   @@map("channel_proof_admission_records")
@@ -3601,5 +3630,269 @@ model ChannelLiveAcceptance {
   @@unique([id, runId], map: "channel_live_acceptances_run_key")
   @@index([connectionId, environment, configurationRevision, credentialKeyVersion, protocolRef, status], map: "channel_live_acceptances_version_idx")
   @@map("channel_live_acceptances")
+  @@schema("foundation")
+}
+
+// ---------------------------------------------------------------------------
+// P07-STORE (043 · 20261207000100_p07_cloud_event_witness)
+//
+// The off-site cloud witness of the three critical contours. All five tables are
+// append-only at the database level (immutability/guard/sequence triggers), the
+// runtime holds column grants only, and NO S3 access key is ever stored here: a
+// profile revision keeps the external `secret_ref` plus a `configuration_digest`.
+// ---------------------------------------------------------------------------
+
+model CloudWitnessProfileRevision {
+  id                  String   @id @db.Uuid
+  profileCode         String   @map("profile_code") @db.VarChar(32)
+  revision            BigInt
+  endpoint            String   @db.VarChar(256)
+  region              String   @db.VarChar(64)
+  bucket              String   @db.VarChar(63)
+  keyPrefix           String   @map("key_prefix") @db.VarChar(128)
+  secretRef           String   @map("secret_ref") @db.VarChar(160)
+  configurationDigest String   @map("configuration_digest") @db.VarChar(64)
+  reason              String
+  createdBy           String?  @map("created_by") @db.Uuid
+  createdAt           DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  author              Staff?   @relation("CloudWitnessProfileRevisionAuthor", fields: [createdBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "cloud_witness_profile_revisions_author_fkey")
+  generations         CloudWitnessGeneration[]
+  probes              CloudWitnessProbe[]
+  states              CloudWitnessState[]  @relation("CloudWitnessStateRevision")
+
+  @@unique([profileCode, revision], map: "cloud_witness_profile_revisions_profile_rev_key")
+  @@unique([id, configurationDigest], map: "cloud_witness_profile_revisions_id_digest_key")
+  @@map("cloud_witness_profile_revisions")
+  @@schema("foundation")
+}
+
+model CloudWitnessGeneration {
+  generation        BigInt   @id
+  profileRevisionId String   @map("profile_revision_id") @db.Uuid
+  activatedBy       String?  @map("activated_by") @db.Uuid
+  activatedAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("activated_at") @db.Timestamptz(6)
+  reason            String
+  revision          CloudWitnessProfileRevision @relation(fields: [profileRevisionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "cloud_witness_generations_revision_fkey")
+  actor             Staff?                      @relation("CloudWitnessGenerationActor", fields: [activatedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "cloud_witness_generations_actor_fkey")
+  activeState       CloudWitnessState[]         @relation("CloudWitnessStateGeneration")
+  activeGenerationState CloudWitnessState[]     @relation("CloudWitnessStateActiveGeneration")
+
+  @@unique([generation, profileRevisionId], map: "cloud_witness_generations_gen_rev_key")
+  @@map("cloud_witness_generations")
+  @@schema("foundation")
+}
+
+model CloudWitnessProbe {
+  id                  String    @id @db.Uuid
+  profileRevisionId   String    @map("profile_revision_id") @db.Uuid
+  configurationDigest String    @map("configuration_digest") @db.VarChar(64)
+  status              String    @db.VarChar(16)
+  reasonCode          String?   @map("reason_code") @db.VarChar(64)
+  probedBy            String    @map("probed_by") @db.Uuid
+  probedAt            DateTime  @default(dbgenerated("clock_timestamp()")) @map("probed_at") @db.Timestamptz(6)
+  validUntil          DateTime? @map("valid_until") @db.Timestamptz(6)
+  revision            CloudWitnessProfileRevision @relation(fields: [profileRevisionId, configurationDigest], references: [id, configurationDigest], onDelete: Restrict, onUpdate: Restrict, map: "cloud_witness_probes_revision_fkey")
+  actor               Staff                       @relation("CloudWitnessProbeActor", fields: [probedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "cloud_witness_probes_actor_fkey")
+
+  @@index([profileRevisionId, configurationDigest, probedAt(sort: Desc), id(sort: Desc)], map: "cloud_witness_probes_latest_idx")
+  @@map("cloud_witness_probes")
+  @@schema("foundation")
+}
+
+model CloudWitnessState {
+  singleton               Boolean  @id @default(true)
+  activeProfileRevisionId String   @map("active_profile_revision_id") @db.Uuid
+  activeGeneration        BigInt   @map("active_generation")
+  rowVersion              BigInt   @default(1) @map("row_version")
+  updatedBy               String?  @map("updated_by") @db.Uuid
+  updatedAt               DateTime @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
+  revision                CloudWitnessProfileRevision @relation("CloudWitnessStateRevision", fields: [activeProfileRevisionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "cloud_witness_state_revision_fkey")
+  generation              CloudWitnessGeneration      @relation("CloudWitnessStateGeneration", fields: [activeGeneration, activeProfileRevisionId], references: [generation, profileRevisionId], onDelete: Restrict, onUpdate: Restrict, map: "cloud_witness_state_gen_rev_fkey")
+  activeGenerationRef     CloudWitnessGeneration      @relation("CloudWitnessStateActiveGeneration", fields: [activeGeneration], references: [generation], onDelete: Restrict, onUpdate: Restrict, map: "cloud_witness_state_generation_fkey")
+  actor                   Staff?                      @relation("CloudWitnessStateActor", fields: [updatedBy], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "cloud_witness_state_actor_fkey")
+
+  @@map("cloud_witness_state")
+  @@schema("foundation")
+}
+
+model CloudWitnessCommandResult {
+  actorStaffId   String   @map("actor_staff_id") @db.Uuid
+  command        String   @db.VarChar(64)
+  idempotencyKey String   @map("idempotency_key") @db.Uuid
+  targetRef      String   @map("target_ref") @db.VarChar(128)
+  requestDigest  String   @map("request_digest") @db.VarChar(64)
+  outcome        Json
+  createdAt      DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  actor          Staff    @relation("CloudWitnessCommandActor", fields: [actorStaffId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "cloud_witness_cmd_actor_fkey")
+
+  @@id([actorStaffId, command, idempotencyKey])
+  @@map("cloud_witness_command_results")
+  @@schema("foundation")
+}
+
+// ---------------------------------------------------------------------------
+// P07-ADAPTER-CORE (044 · 20261208000100_p07_channel_adapter_runtime)
+//
+// The shared runtime of the client messengers (docs/P07-ADAPTER-CONTRACT.md §5.1):
+// the durable webhook inbox with its retention/scrub, the reversible permission
+// events and their current projection, the single Living Card, the opaque button
+// tokens and the A2 intake-builder state. Every table is guarded by a row trigger,
+// a TRUNCATE trigger and a strictly per-column runtime ACL — the runtime holds no
+// table-level privilege, which is why the partial and predicate indexes live in the
+// migration SQL only and are not expressible as Prisma indexes.
+// ---------------------------------------------------------------------------
+
+model ChannelInbox {
+  id                      String    @id @db.Uuid
+  connectionId            String    @map("connection_id") @db.Uuid
+  environment             String    @db.VarChar(16)
+  subject                 String    @db.VarChar(160)
+  chatAddress             String    @map("chat_address") @db.VarChar(160)
+  externalEventId         String    @map("external_event_id") @db.VarChar(160)
+  eventKind               String    @map("event_kind") @db.VarChar(16)
+  dedupeKey               String    @map("dedupe_key") @db.VarChar(200)
+  payloadSha256           String    @map("payload_sha256") @db.VarChar(64)
+  receivedAt              DateTime  @default(dbgenerated("clock_timestamp()")) @map("received_at") @db.Timestamptz(6)
+  state                   String    @default("RECEIVED") @db.VarChar(16)
+  processedAt             DateTime? @map("processed_at") @db.Timestamptz(6)
+  piiScrubbedAt           DateTime? @map("pii_scrubbed_at") @db.Timestamptz(6)
+  proofMethod             String?   @map("proof_method") @db.VarChar(32)
+  proofKeyId              String?   @map("proof_key_id") @db.VarChar(64)
+  proofWrappedDek         Bytes?    @map("proof_wrapped_dek")
+  proofNumberNonce        Bytes?    @map("proof_number_nonce")
+  proofNumberCipher       Bytes?    @map("proof_number_cipher")
+  proofNumberTag          Bytes?    @map("proof_number_tag")
+  proofAadContext         String?   @map("proof_aad_context") @db.VarChar(128)
+  proofIssuedAt           DateTime? @map("proof_issued_at") @db.Timestamptz(6)
+  proofExpiresAt          DateTime? @map("proof_expires_at") @db.Timestamptz(6)
+  proofFresh              Boolean?  @map("proof_fresh")
+  proofAdmissionId        String?   @map("proof_admission_id") @db.Uuid
+  senderLinkKind          String?   @map("sender_link_kind") @db.VarChar(32)
+  senderLinkContactUserId String?   @map("sender_link_contact_user_id") @db.VarChar(64)
+  senderLinkFromId        String?   @map("sender_link_from_id") @db.VarChar(64)
+  senderLinkUserId        String?   @map("sender_link_user_id") @db.VarChar(64)
+  textKeyId               String?   @map("text_key_id") @db.VarChar(64)
+  textWrappedDek          Bytes?    @map("text_wrapped_dek")
+  textNonce               Bytes?    @map("text_nonce")
+  textCipher              Bytes?    @map("text_cipher")
+  textTag                 Bytes?    @map("text_tag")
+  textAadContext          String?   @map("text_aad_context") @db.VarChar(128)
+  connection              ChannelConnection             @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_inbox_connection_fkey")
+  proofAdmission          ChannelProofAdmissionRecord?  @relation(fields: [proofAdmissionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_inbox_proof_admission_fkey")
+
+  @@unique([connectionId, dedupeKey], map: "channel_inbox_dedupe_key")
+  @@map("channel_inbox")
+  @@schema("foundation")
+}
+
+model ChannelPermissionEvent {
+  id                 String    @id @db.Uuid
+  connectionId       String    @map("connection_id") @db.Uuid
+  endpointId         String    @map("endpoint_id") @db.Uuid
+  permissionState    String    @map("permission_state") @db.VarChar(16)
+  sourceKind         String    @map("source_kind") @db.VarChar(24)
+  sourceEpoch        BigInt    @map("source_epoch")
+  occurredAt         DateTime  @map("occurred_at") @db.Timestamptz(6)
+  inboxId            String?   @map("inbox_id") @db.Uuid
+  recordedAt         DateTime  @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz(6)
+  connection         ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_perm_events_connection_fkey")
+  endpoint           ChannelEndpoint   @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_perm_events_endpoint_fkey")
+
+  @@unique([id, endpointId, connectionId, permissionState, sourceEpoch, occurredAt], map: "channel_perm_events_composite_key")
+  @@index([endpointId, sourceEpoch(sort: Desc), occurredAt(sort: Desc)], map: "channel_perm_events_endpoint_idx")
+  @@map("channel_permission_events")
+  @@schema("foundation")
+}
+
+model ChannelEndpointPermission {
+  endpointId      String   @id @map("endpoint_id") @db.Uuid
+  connectionId    String   @map("connection_id") @db.Uuid
+  permissionState String   @map("permission_state") @db.VarChar(16)
+  sourceEpoch     BigInt   @map("source_epoch")
+  occurredAt      DateTime @map("occurred_at") @db.Timestamptz(6)
+  rowVersion      BigInt   @default(1) @map("row_version")
+  lastEventId     String   @map("last_event_id") @db.Uuid
+  updatedAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
+  endpoint        ChannelEndpoint   @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_ep_perm_endpoint_fkey")
+  connection      ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_ep_perm_connection_fkey")
+
+  @@map("channel_endpoint_permissions")
+  @@schema("foundation")
+}
+
+model ChannelLivingCard {
+  id             String    @id @db.Uuid
+  connectionId   String    @map("connection_id") @db.Uuid
+  chatAddress    String    @map("chat_address") @db.VarChar(160)
+  endpointId     String?   @map("endpoint_id") @db.Uuid
+  platformMsgId  String    @map("platform_msg_id") @db.VarChar(160)
+  screenKind     String    @map("screen_kind") @db.VarChar(32)
+  stateVersion   BigInt    @default(1) @map("state_version")
+  editableUntil  DateTime? @map("editable_until") @db.Timestamptz(6)
+  lastRenderedAt DateTime  @default(dbgenerated("clock_timestamp()")) @map("last_rendered_at") @db.Timestamptz(6)
+  connection     ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_living_cards_connection_fkey")
+  endpoint       ChannelEndpoint?  @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_living_cards_endpoint_fkey")
+
+  @@unique([connectionId, chatAddress], map: "channel_living_cards_chat_key")
+  @@map("channel_living_cards")
+  @@schema("foundation")
+}
+
+model ChannelUiAction {
+  token        String    @id @db.VarChar(64)
+  connectionId String    @map("connection_id") @db.Uuid
+  subject      String    @db.VarChar(160)
+  actionKind   String    @map("action_kind") @db.VarChar(32)
+  targetRef    String    @map("target_ref") @db.VarChar(160)
+  singleUse    Boolean   @default(false) @map("single_use")
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt   DateTime? @map("consumed_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
+  connection   ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_ui_actions_connection_fkey")
+
+  @@map("channel_ui_actions")
+  @@schema("foundation")
+}
+
+model ChannelIntakeBuilderState {
+  id           String    @id @db.Uuid
+  connectionId String    @map("connection_id") @db.Uuid
+  subject      String    @db.VarChar(160)
+  draftId      String?   @map("draft_id") @db.Uuid
+  stepCode     String    @map("step_code") @db.VarChar(32)
+  keyId        String?   @map("key_id") @db.VarChar(64)
+  wrappedDek   Bytes?    @map("wrapped_dek")
+  nonce        Bytes?
+  ciphertext   Bytes?
+  authTag      Bytes?    @map("auth_tag")
+  aadContext   String?   @map("aad_context") @db.VarChar(128)
+  stateVersion BigInt    @default(1) @map("state_version")
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz(6)
+  submittedAt  DateTime? @map("submitted_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
+  connection   ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_builder_connection_fkey")
+  draft        ClientIntakeDraft? @relation(fields: [draftId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_builder_draft_fkey")
+
+  @@map("channel_intake_builder_states")
+  @@schema("foundation")
+}
+
+// The versioned consent link of 033, extended by 044: the MAX `DECLINED` action carries
+// no `consent_records` row, so `consent_id` is nullable and `action` is mandatory. The
+// table is written only by the identity slice through raw SQL, so the model is kept as a
+// scalar mirror (the composite binding FKs of 033 are not declared as Prisma relations).
+model ChannelBindingConsentChange {
+  id          String @id @db.Uuid
+  identityId  String @map("identity_id") @db.Uuid
+  endpointId  String @map("endpoint_id") @db.Uuid
+  oldBindingId String @map("old_binding_id") @db.Uuid
+  newBindingId String @map("new_binding_id") @db.Uuid
+  consentId   String? @map("consent_id") @db.Uuid
+  action      String  @db.VarChar(16)
+
+  @@unique([oldBindingId], map: "channel_binding_consent_changes_old_binding_id_key")
+  @@unique([newBindingId], map: "channel_binding_consent_changes_new_binding_id_key")
+  @@unique([consentId], map: "channel_binding_consent_changes_consent_id_key")
+  @@map("channel_binding_consent_changes")
   @@schema("foundation")
 }

@@ -4,7 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
-import { deny } from '../../requests/intake/errors.js';
+import { deny, RequestFailure } from '../../requests/intake/errors.js';
 import { lockIdentityKeys } from '../../requests/identity/continuation.js';
 import { recordAuditInTx } from '../../history/access/audit.js';
 import type { ClientFilesServicePorts } from './types.js';
@@ -242,15 +242,27 @@ export async function runClientFileRetentionPass(
     }
 
     // Append deletion event to external FileLedger (if not yet ledgered) & delete physical objects from S3.
-    const ledgerEntry = existingLedger ?? await ports.ledger.appendDeletionEvent({
-      eventId,
-      intentId,
-      items: deleteTargets.map((t) => ({
-        attemptKind: t.attemptKind,
-        attemptId: t.attemptId,
-        objectKey: t.objectKey,
-      })),
-    });
+    //
+    // §2.1(54–55): the witness-aware `ClientFileLedgerPort` refuses with its own closed error type
+    // (`CloudWitnessOperationError`/`DurableStoreError`), and a bare propagation of it reaches the
+    // HTTP layer as `500 INTERNAL_ERROR`. A ledger append that cannot be confirmed is a dependency
+    // outage — the deletion must stay unconfirmed and retryable — so it is mapped onto the closed
+    // `DEPENDENCY_UNAVAILABLE` the problem filters turn into `503 NOT_READY`.
+    let ledgerEntry: { readonly seq: number; readonly hash: string };
+    try {
+      ledgerEntry = existingLedger ?? await ports.ledger.appendDeletionEvent({
+        eventId,
+        intentId,
+        items: deleteTargets.map((t) => ({
+          attemptKind: t.attemptKind,
+          attemptId: t.attemptId,
+          objectKey: t.objectKey,
+        })),
+      });
+    } catch (error) {
+      if (error instanceof RequestFailure) { throw error; }
+      return deny('DEPENDENCY_UNAVAILABLE');
+    }
 
     for (const item of deleteTargets) {
       if (await ports.storage.objectExists(item.bucket, item.objectKey)) {

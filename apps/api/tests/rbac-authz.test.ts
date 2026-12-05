@@ -360,6 +360,38 @@ describe('inspectAccess projects individual geography grants for the UI', () => 
     const manager = pool([...webIdentity('MANAGER'), marked(managerRole, []), bootstrapEmpty]);
     expect(await manager.service.inspectAccess(web)).not.toHaveProperty('channelPermissions');
   });
+  it('gates the P07-STORE cloud.witness.* load of ADMIN on the 043 marker in inspectAccess and role writes', async () => {
+    // §7.1: the SAME pg_catalog probe pattern as the 042 marker, for migration 043. Without
+    // it an S0–S3 schema would be asked for a table it does not have, and a strict SQL double
+    // would fail on the extra statement instead of reporting "no grant".
+    const witnessQuery = { contains: 'p.module=$3', rows: [{ code: 'cloud.witness.read' }] };
+    const storeMarked = (role: typeof adminRole | typeof managerRole,
+      grants: { code: string; scope: string; protected?: boolean }[]) => ({
+      contains: 'FROM foundation.staff s',
+      rows: policyRows(role, grants).map(row => ({ ...row, p07_store_present: true })),
+    });
+    // The probe itself must be in the lookup, and it must be the 043 command journal.
+    const admin = pool([...webIdentity('ADMIN'),
+      storeMarked(adminRole, [{ code: 'roles.permissions.manage', scope: 'GLOBAL', protected: true }]),
+      bootstrapEmpty, witnessQuery]);
+    const view = await admin.service.inspectAccess(web);
+    expect(view.cloudWitnessPermissions).toEqual(['cloud.witness.read']);
+    expect(admin.statements.some(({ sql }) =>
+      sql.includes("to_regclass('foundation.cloud_witness_command_results') IS NOT NULL AS p07_store_present")))
+      .toBe(true);
+    // The role editor sees the actor's own codes through the SAME marker, so a role write can
+    // refuse a delegation the actor does not itself hold.
+    await expect(admin.service.authorizeForWrite(web, 'roles.permissions.manage', GLOBAL_SCOPE,
+      ctx => Promise.resolve(ctx.cloudWitnessPermissions))).resolves.toEqual(['cloud.witness.read']);
+    // Without the marker (S0/S3, or a pre-043 schema) the field is ABSENT, never an empty list
+    // that would look like "the database has the table but grants nothing".
+    const legacy = pool([...webIdentity('ADMIN'), { contains: 'FROM foundation.staff s', rows: policyRows(adminRole) },
+      bootstrapEmpty]);
+    expect(await legacy.service.inspectAccess(web)).not.toHaveProperty('cloudWitnessPermissions');
+    // A MANAGER never receives the codes even on a 043 schema: the role gate is not the marker.
+    const manager = pool([...webIdentity('MANAGER'), storeMarked(managerRole, []), bootstrapEmpty]);
+    expect(await manager.service.inspectAccess(web)).not.toHaveProperty('cloudWitnessPermissions');
+  });
 });
 
 const customRole = { id: 'role-custom', code: 'CUSTOM_1', role_type: 'CUSTOM' } as const;

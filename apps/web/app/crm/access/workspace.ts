@@ -1,5 +1,5 @@
 import { isP03Capability, P03_CAPABILITY_METADATA, type P03Scope } from '@fixlevelup/p03-contracts';
-import { isChannelAdminCapability, isP04Capability, p04Scopes, type Access, type Client, type Grant, type P04Capability, type Person, type Permission, type Role } from './api';
+import { isChannelAdminCapability, isCloudWitnessCapability, isP04Capability, p04Scopes, type Access, type Client, type Grant, type P04Capability, type Person, type Permission, type Role } from './api';
 
 export function has(a: Access, code: string) { return a.permissions.includes(code); }
 function isSystemAdminRole(r: { type: 'SYSTEM' | 'CUSTOM'; code: string }) { return r.type === 'SYSTEM' && r.code === 'ADMIN'; }
@@ -65,6 +65,8 @@ export function allowedScopes(r: Role, p: Permission) {
   if (isP03Capability(p.code)) { return p03Scopes(r, p.code).filter(s => p.scopes.includes(s)); }
   // P07-06a (D89): `channels.*` belongs to the SYSTEM ADMIN role at GLOBAL only.
   if (isChannelAdminCapability(p.code)) { return isSystemAdminRole(r) ? ['GLOBAL' as const] : []; }
+  // P07-STORE (D109): `cloud.witness.*` belongs to the SYSTEM ADMIN role at GLOBAL only.
+  if (isCloudWitnessCapability(p.code)) { return isSystemAdminRole(r) ? ['GLOBAL' as const] : []; }
   if (p.scopes.length === 1) { return p.scopes; }
   const targetAdmin = r.type === 'SYSTEM' && r.code === 'ADMIN';
   if ((r.type === 'SYSTEM' && r.code === 'TECHNICIAN') || (p.code === 'geography.publish' && !targetAdmin)) { return []; }
@@ -75,6 +77,8 @@ export function delegable(a: Access, r: Role) {
     if (isP04Capability(g.code)) { return holdsGlobalP04(a, g.code); }
     if (isP03Capability(g.code)) { return g.scope !== 'SELF' && p03Scopes(r, g.code).includes(g.scope) && hasP03(a, g.code, 'GLOBAL'); }
     if (isChannelAdminCapability(g.code)) { return g.scope === 'GLOBAL' && Boolean(a.channelPermissions?.includes(g.code)); }
+    // P07-STORE (D109): `cloud.witness.*` is never delegated beyond the SYSTEM ADMIN GLOBAL grant.
+    if (isCloudWitnessCapability(g.code)) { return g.scope === 'GLOBAL' && Boolean(a.cloudWitnessPermissions?.includes(g.code)); }
     return has(a, g.code) || (g.scope === 'SELF' && ['staff.self.read','staff.self.update','staff.self.deactivate'].includes(g.code)) ||
       (g.scope !== 'SELF' && hasGeo(a, g.code, 'GLOBAL') && (g.scope === 'CITY' || (r.type === 'SYSTEM' && r.code === 'ADMIN')) &&
         (g.code !== 'geography.publish' || (r.type === 'SYSTEM' && r.code === 'ADMIN')));
@@ -98,6 +102,8 @@ export function canEditGrant(a: Access, r: Role, grant: Permission | string, man
     return scopes.length > 0 && (hasP03(a, code, 'GLOBAL') || (a.role.id !== r.id && r.permissions.some(g => g.code === code && scopes.includes(g.scope as P03Scope))));
   }
   if (isChannelAdminCapability(code)) { return isSystemAdminRole(r) && (Boolean(a.channelPermissions?.includes(code)) || retained); }
+  // P07-STORE (D109): only the SYSTEM ADMIN role may edit `cloud.witness.*`; a retained code stays editable.
+  if (isCloudWitnessCapability(code)) { return isSystemAdminRole(r) && (Boolean(a.cloudWitnessPermissions?.includes(code)) || retained); }
   if (typeof grant === 'string' || grant.scopes.length === 1) { return has(a, code) || retained; }
   const retainedAtAllowedScope = r.permissions.some(g => g.code === code && allowedScopes(r, grant).includes(g.scope));
   return (hasGeo(a, code, 'GLOBAL') || retainedAtAllowedScope) && allowedScopes(r, grant).length > 0;

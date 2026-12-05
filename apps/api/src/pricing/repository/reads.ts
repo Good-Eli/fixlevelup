@@ -2,6 +2,7 @@ import type { CatalogClient } from '../../catalog/contracts.js';
 import { CatalogInternalError } from '../../catalog/validation.js';
 import { normalizePricingInput, PricingError } from '../engine/index.js';
 import type { PricingInput } from '../engine/index.js';
+import { p044Columns } from './columns.js';
 import {
   containsAt, effectiveEnd, estimateRequest, estimateResult, invalid, MAX_ESTIMATES, MAX_RULES, pricingRequest,
   queryAfterFence, SNAPSHOT_CTES, SNAPSHOT_STATUS, utc, wall,
@@ -154,13 +155,16 @@ export async function readPricingInput(client: CatalogClient, input: ReadPricing
     adjustments: r.adjustments, evidence: r.evidence });
 }
 
-const ESTIMATE_SQL = `WITH ${SNAPSHOT_CTES}, eligible_category AS MATERIALIZED (
+// `fault_id` is an additive `044` column (D114): without it the read still projects the
+// documented `NULL` fallback so pre-`044` databases keep serving effective estimates.
+const estimateSql = (faultId: boolean) => `WITH ${SNAPSHOT_CTES}, eligible_category AS MATERIALIZED (
   SELECT e.id FROM city JOIN foundation.catalog_directory_entries e ON e.id=$4 AND e.kind='CATEGORY'
   WHERE e.archived_at IS NULL AND e.current_version_id IS NOT NULL
 ), estimates AS MATERIALIZED (
   SELECT s.code,v.id,s.id AS series_id,jsonb_build_object(${SOURCES},'seriesId',s.id,'version',v.version,
     'categoryId',s.category_id,'code',s.code,'title',v.title,'currency',v.currency,'minMinor',v.min_minor::text,
     'maxMinor',v.max_minor::text,'conditions',v.conditions,'disclaimer',v.disclaimer,'sourceRef',v.source_ref,
+    'faultId',${faultId ? 's.fault_id' : 'NULL::uuid'},
     'reviewedBy',v.reviewed_by,'publishedAt',${utc('v.published_at')},'validUntil',${utc('v.valid_until')}) AS source
   FROM city CROSS JOIN eligible_category AS e
   JOIN foundation.public_price_estimate_series AS s ON s.city_id=city.city_id AND s.category_id=e.id AND s.archived_at IS NULL
@@ -178,7 +182,8 @@ interface EstimateRow { status: string; pricing_at: string; category_ok: boolean
 /** Internal reviewed ranges. They are never a fixed source or a pricing fallback. */
 export async function readEffectiveEstimates(client: CatalogClient, input: ReadEffectiveEstimatesInput): Promise<readonly EffectiveEstimate[]> {
   const r = estimateRequest(input);
-  const row = await queryAfterFence<EstimateRow>(client, ESTIMATE_SQL, [r.cityId, r.cityVersionId, r.categoryId]);
+  const columns = await p044Columns(client);
+  const row = await queryAfterFence<EstimateRow>(client, estimateSql(columns.estimateFaultId), [r.cityId, r.cityVersionId, r.categoryId]);
   if (!row.category_ok) {
     return invalid('categoryId');
   }

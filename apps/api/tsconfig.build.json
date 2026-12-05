@@ -11,5 +11,5 @@
     "src/files/client-files", "src/files/file-restore/p07-client-restore.ts",
     "src/files/file-access/ready-attachment.ts", "src/infrastructure/admission/launcher.ts",
     "src/infrastructure/admission/registry.ts", "src/infrastructure/admission/control-contour.ts",
-    "src/channels"]
+    "src/channels", "src/infrastructure/cloud-witness", "src/bootstrap/t-main.ts"]
 }

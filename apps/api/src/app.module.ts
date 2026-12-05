@@ -34,7 +34,16 @@ function requireAdmission(admission: ProcessAuthorization | undefined, database:
 
 @Module({})
 export class AppModule {
-  static register(database?: DatabaseConfig, webAuth?: WebAuthConfig, telegramAuth?: TelegramAuthConfig, admission?: ProcessAuthorization): DynamicModule {
+  /**
+   * @param extraModules T-only modules mounted in the operator/test composition.
+   *
+   * The release artifact excludes the cloud witness subtree entirely
+   * (`tsconfig.build.json` + `scripts/build-release.mjs`), so this generic seam is the ONLY
+   * way a T module can reach the Nest container: `app.module.ts` itself never imports one, and
+   * therefore stays compilable and complete in the release build.
+   */
+  static register(database?: DatabaseConfig, webAuth?: WebAuthConfig, telegramAuth?: TelegramAuthConfig, admission?: ProcessAuthorization,
+    extraModules: readonly DynamicModule[] = []): DynamicModule {
     if ((webAuth || telegramAuth) && !database) { throw new Error('Web authentication requires a database'); }
     if (telegramAuth && !webAuth) { throw new Error('Telegram authentication requires web authentication configuration'); }
     // P05-01 §7: every DB consumer in this module exists only behind the launch
@@ -68,6 +77,6 @@ export class AppModule {
         ] : []),
       ] : []),
     ];
-    return { module: AppModule, controllers, providers };
+    return { module: AppModule, imports: [...extraModules], controllers, providers };
   }
 }

@@ -9,6 +9,7 @@ export const itemsPath = '/catalog/items', mappingsPath = '/catalog/fault-servic
 export const rulesPath = '/pricing/rules', avitoPath = '/content/external-reviews';
 export const citiesPath = '/pricing/cities', cityPath = `${citiesPath}/${id.city}`;
 export const policyPath = `${cityPath}/policy-versions`, estimatesPath = `${cityPath}/public-estimates`;
+export const cityFaultsPath = `${cityPath}/faults`;
 export const tag = (version: number) => `"p04-v${String(version)}"`;
 const grants = ['catalog.read', 'catalog.manage', 'pricing.rules.read', 'pricing.rules.manage', 'pricing.read', 'pricing.manage',
   'content.externalreviews.read', 'content.externalreviews.manage', 'content.externalreviews.publish'] as const;
@@ -79,7 +80,8 @@ export const profile = { ...withTitle(140, 'qa-profile', 'Профиль QA'), k
 export const review = { ...withTitle(141, 'qa-review', 'Ранее сохранённый отзыв QA'), kind: 'REVIEW', profileId: profile.id } satisfies Avito;
 export const city = { id: id.city, code: 'qa-city', name: 'Свои городские цены' };
 export const outsideCity = { id: uuid(150), code: 'qa-outside', name: 'Другой город' };
-export const estimate = { ...entity(151, 'qa-estimate'), cityId: city.id, categoryId: category.id };
+export const estimate = { ...entity(151, 'qa-estimate'), cityId: city.id, categoryId: category.id,
+  faultId: fault.id, faultLabel: fault.title };
 export const estimatePath = `${estimatesPath}/${estimate.id}`;
 export const period = { validFrom: '2099-01-03T01:00:00.000Z', validUntil: null, sourceRef: 'synthetic-approved-source' };
 export const fixed = { id: uuid(160), version: 1, cityId: city.id, cityVersionId: id.cityVersion,
@@ -113,6 +115,9 @@ export function cityReads(s: Fixture, cities = [city]) {
         title: `Позиция ${kind}`, technicianVisible: false, publicVisible: false }))));
     }
     if (h.path === `${cityPath}/categories`) { return wire(route, listing([{ id: category.id, code: category.code, title: category.title }])); }
+    if (h.path === cityFaultsPath) {
+      return wire(route, listing([{ id: fault.id, code: fault.code, name: fault.title, categoryId: fault.categoryId }]));
+    }
     if (h.path === `${cityPath}/rules`) { return wire(route, listing(Object.values(rules).map(({ id, code, kind }) => ({ id, code, kind })))); }
   });
 }

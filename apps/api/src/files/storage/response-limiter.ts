@@ -293,8 +293,14 @@ function boundBody(body: unknown, limit: number): unknown {
  * error, and any non-GET response (a successful PUT whose body nobody reads) — is a
  * service body and is capped. An unknown method is treated as "cap it" (fail closed).
  */
-function isServiceBody(request: RawRequest, statusCode: number): boolean {
+function isServiceBody(request: RawRequest, statusCode: number, capSuccessfulGet = false): boolean {
   if (statusCode >= 300) {
+    return true;
+  }
+  // The witness contour reads whole metadata/manifest objects whose size is NOT bounded by a
+  // caller-side `maxBytes` drain, so a successful GET must be capped there as well. The file
+  // storage adapter keeps its documented `maxBytes` behaviour and leaves this off.
+  if (capSuccessfulGet) {
     return true;
   }
   return request.method !== 'GET';
@@ -309,7 +315,9 @@ function isServiceBody(request: RawRequest, statusCode: number): boolean {
  * `httpHandlerConfigs` are preserved so host-header selection, `client.destroy()`
  * and config extensions keep seeing a normal handler.
  */
-export function installResponseBodyCap(client: ClientWithHandler, maxResponseBodyBytes: number): void {
+export function installResponseBodyCap(client: ClientWithHandler, maxResponseBodyBytes: number,
+  options?: { readonly capSuccessfulGet?: boolean }): void {
+  const capSuccessfulGet = options?.capSuccessfulGet === true;
   const original = client.config.requestHandler;
   const capped: RawHandler = {
     metadata: original.metadata,
@@ -345,7 +353,7 @@ export function installResponseBodyCap(client: ClientWithHandler, maxResponseBod
         destroySource(response.body);
         throw new ResponseBodyLimitError();
       }
-      if (!isServiceBody(request, response.statusCode)) {
+      if (!isServiceBody(request, response.statusCode, capSuccessfulGet)) {
         // Successful GET: the object payload is bounded by the caller's own maxBytes.
         return { response };
       }

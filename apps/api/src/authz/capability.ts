@@ -181,3 +181,24 @@ export function isChannelAdminCapability(value: unknown): value is ChannelAdminC
 export function isGrantScope(value: unknown): value is GrantScope {
   return value === 'GLOBAL' || value === 'SELF' || value === 'CITY';
 }
+
+/**
+ * P07-STORE · the two `cloud.witness.*` codes of the CRM tab «Настройки → Облачный
+ * журнал безопасности» (docs/P07-STORE-CONTRACT.md §4.3, D89/D109).
+ *
+ * They follow the exact `channels.*` model: NOT part of `PERMISSION_CODES` /
+ * `isPermissionCode` (the closed legacy dictionary keeps its meaning), never protected,
+ * an ordinary catalog row of the fixed `cloud_witness` module, stored ONLY on the exact
+ * SYSTEM ADMIN role at GLOBAL. Migration 043 seeds them there and its
+ * `cloud_witness_role_permissions_admin_only_guard` trigger refuses any other role with
+ * `23514`, so a migrator, a fixture and the role editor all fail the same way.
+ */
+export const CLOUD_WITNESS_CAPABILITIES = Object.freeze([
+  'cloud.witness.read',
+  'cloud.witness.manage',
+] as const);
+export type CloudWitnessCapability = (typeof CLOUD_WITNESS_CAPABILITIES)[number];
+export const CLOUD_WITNESS_MODULE = 'cloud_witness' as const;
+export function isCloudWitnessCapability(value: unknown): value is CloudWitnessCapability {
+  return typeof value === 'string' && (CLOUD_WITNESS_CAPABILITIES as readonly string[]).includes(value);
+}

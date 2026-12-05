@@ -13,6 +13,112 @@ import { objectId, readSnapshot, requireAuthorityV2, requireAuthorityV3, sameHea
 import { issueReadyGetGrant, requireLifecycleGetGrant, type ReadyGetGrant } from '../storage/lifecycle-proof.js';
 import type { ReadyReadStorage } from '../file-lifecycle/contract.js';
 import { privateStorageError } from '../storage/errors.js';
+/**
+ * The read side of the VERIFIED merged revocation journal, as this `R` module consumes it.
+ *
+ * It is declared STRUCTURALLY here, not imported from `history/revocation/port.ts`:
+ * `rescrub.ts` is compiled into the release artifact, and even a type-only import of an
+ * excluded module puts that module (and its own imports) back into the emitted `R` tree. The
+ * `T` operator composition passes its real `RevocationJournalPort`, which satisfies this shape.
+ */
+export interface WitnessRevocationReadPort {
+  confirmedHighWatermark(): Promise<{ readonly highWatermark: number; readonly attestedAfterRestore: boolean }>;
+  readAll(upToLsn: number): Promise<readonly { readonly prepareLsn: number }[]>;
+}
+
+/**
+ * The operator-supplied witness view this `R` module consumes (§5(3)).
+ *
+ * `rescrub.ts` is compiled into the release artifact, so it may never import the `T`-only
+ * history/witness subtrees (`docs/P07-STORE-CONTRACT.md` §7.2: `src/history` and
+ * `src/infrastructure/cloud-witness` are excluded from `tsconfig.build.json`, and importing
+ * them here would drag them back into `R`). The restore context therefore declares the
+ * validated-chain seam, and the `T` operator composition supplies both halves of the
+ * application:
+ *
+ *  - `revocationJournal()` — the VERIFIED merged journal of the `1..MAX(G_db, G_manifest)`
+ *    chain, re-verified on every read;
+ *  - `applyRevocations(target)` — the actual replay against the restored target.
+ *
+ * A witness that offers only `chain()`/`contour()` cannot be applied, and `rescrubFileRestore`
+ * refuses it instead of reporting a successful restore over an unapplied history.
+ */
+export interface WitnessRevocationApplication {
+  revocationJournal(): Promise<WitnessRevocationReadPort>;
+  /**
+   * Replays the VERIFIED merged journal against the restored target.
+   *
+   * `deferReady` semantics are the applier's obligation: activation below remains the only
+   * thing that may open runtime access, and an unresolved `PREPARED` fence stays unresolved.
+   */
+  applyRevocations(target: RestoreContext['targetOperatorPool']): Promise<void>;
+}
+
+/** The witness as the restore sees it: a validated chain plus the appliable history. */
+function revocationApplication(witness: object): WitnessRevocationApplication | undefined {
+  const candidate = witness as {
+    readonly revocationJournal?: unknown; readonly applyRevocations?: unknown;
+  };
+  if (typeof candidate.revocationJournal !== 'function' || typeof candidate.applyRevocations !== 'function') {
+    return undefined;
+  }
+  const journal = candidate.revocationJournal as WitnessRevocationApplication['revocationJournal'];
+  const apply = candidate.applyRevocations as WitnessRevocationApplication['applyRevocations'];
+  return {
+    revocationJournal: () => journal.call(witness),
+    applyRevocations: (target) => apply.call(witness, target),
+  };
+}
+
+/**
+ * Proves the merged journal is the COMPLETE, gapless history before it is applied (§5(3)).
+ *
+ * An attested watermark and `prepareLsn = 1..N` are the preconditions of a faithful replay: a
+ * gap would silently skip a fence, so it is a closed `RESTORE_LEDGER` refusal.
+ */
+async function requireCompleteRevocationHistory(journal: WitnessRevocationReadPort): Promise<number> {
+  const watermark = await journal.confirmedHighWatermark();
+  if (!watermark.attestedAfterRestore) { return refuseRestore('RESTORE_LEDGER'); }
+  const entries = await journal.readAll(watermark.highWatermark);
+  if (entries.length !== watermark.highWatermark) { return refuseRestore('RESTORE_LEDGER'); }
+  for (let index = 0; index < entries.length; index += 1) {
+    if (entries[index]?.prepareLsn !== index + 1) { return refuseRestore('RESTORE_LEDGER'); }
+  }
+  return watermark.highWatermark;
+}
+
+/**
+ * Applies the VERIFIED merged revocation history to the restored target (§5(3)).
+ *
+ * Validating the chain and listing the contour objects is not application: the fences the
+ * history demands must actually be replayed against the target before runtime access is
+ * granted, or the restored database would serve revoked resources while reporting success.
+ *
+ * An EMPTY verified history is the only case a snapshot without the reconciliation schema
+ * (`S0..S3`, which predate `036`) can honour: there is nothing to apply. A non-empty history
+ * over such a snapshot is a closed refusal, because the snapshot cannot record the applied
+ * fences and therefore cannot be proven to honour them.
+ */
+async function applyMergedRevocationHistory(target: RestoreContext['targetOperatorPool'],
+  application: WitnessRevocationApplication): Promise<void> {
+  const journal = await application.revocationJournal();
+  const highWatermark = await requireCompleteRevocationHistory(journal);
+  if (highWatermark === 0) { return; }
+  let installed: boolean;
+  try {
+    const { rows: [probe] } = await target.query<{ present: boolean }>(`
+      SELECT to_regclass('foundation.restore_reconciliation_state') IS NOT NULL
+         AND to_regclass('foundation.restore_fence_applied') IS NOT NULL
+         AND to_regclass('foundation.restore_unresolved_scopes') IS NOT NULL AS present`);
+    installed = probe?.present === true;
+  } catch { return refuseRestore('RESTORE_LEDGER'); }
+  if (!installed) { return refuseRestore('RESTORE_LEDGER'); }
+  try {
+    // The applier replays the fences with `deferReady`, so the activation below remains the
+    // only thing that may open runtime access.
+    await application.applyRevocations(target);
+  } catch { return refuseRestore('RESTORE_LEDGER'); }
+}
 
 /** §5.3 gate: file-only activation requires a proven P05-absent TARGET whose
  * fact matches the manifest's schema profile exactly — a clean pre-P05 target
@@ -219,6 +325,24 @@ export async function rescrubFileRestore(ctx: RestoreContext, snapshot: SignedSn
     const conn = ctx.targetOperatorPool;
     stage = 'RESTORE_CLOSED';
     if (ACTIVATION_STARTED.has(conn)) { refuseRestore(stage); }
+    // P07-STORE (§5(3)): the merged cloud history is validated BEFORE any target mutation.
+    // The snapshot being restored may be `S0..S3` and therefore have no `043` tables, so the
+    // authoritative post-snapshot revocations live in the signed cumulative manifest. An
+    // unreadable or unverifiable chain is a closed refusal — an empty chain would silently
+    // apply nothing and still report success.
+    let mergedRevocationApplication: WitnessRevocationApplication | undefined;
+    if (ctx.witness !== undefined) {
+      stage = 'RESTORE_LEDGER';
+      try { await ctx.witness.chain(); } catch { return refuseRestore('RESTORE_LEDGER'); }
+      const application = revocationApplication(ctx.witness);
+      if (application === undefined) {
+        // A witness that cannot hand over AND apply its verified journal cannot satisfy §5(3):
+        // a "validated" chain alone would leave every post-snapshot revocation unapplied.
+        return refuseRestore('RESTORE_LEDGER');
+      }
+      try { await application.revocationJournal(); } catch { return refuseRestore('RESTORE_LEDGER'); }
+      mergedRevocationApplication = application;
+    }
     stage = 'RESTORE_AUTHORITY';
     const challenge = NONCE();
     const observer = ctx.sourceObserver;
@@ -408,6 +532,12 @@ export async function rescrubFileRestore(ctx: RestoreContext, snapshot: SignedSn
       observed: { cluster: drained.cluster, inventorySha256: drained.inventorySha256 } });
     stage = 'RESTORE_LEDGER';
     if (!sameHead((await ctx.verifier.verifyLineage(nextScope, lineage.head)).head, lineage.head)) {refuseRestore('RESTORE_LEDGER');}
+    if (mergedRevocationApplication !== undefined) {
+      // §5(3): the VERIFIED merged revocations are APPLIED to the restored target before the
+      // activation below opens runtime access. Reading the contour was never the requirement —
+      // an unapplied history would serve revoked resources while reporting success.
+      await applyMergedRevocationHistory(conn, mergedRevocationApplication);
+    }
     stage = 'RESTORE_CLOSED';
     abortCheck(signal);
     // The migrator transaction can publish only this proven epoch, using an exact CAS;

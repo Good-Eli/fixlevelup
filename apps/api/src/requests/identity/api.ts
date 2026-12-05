@@ -26,6 +26,7 @@ import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type { P07ChannelContext } from '@fixlevelup/p03-contracts/p07';
 import type { RevocationPrepareInput } from '../../history/revocation/port.js';
+import { prepareRevocationFence } from '../../history/revocation/port.js';
 import type { RevocationRuntimeGate } from '../../history/revocation/reconciler.js';
 import type { Actor } from '../intake/effects.js';
 import { deny, RequestFailure } from '../intake/errors.js';
@@ -486,15 +487,26 @@ async function runWithPreparedFences<T>(
       } finally {
         preClient.release();
       }
-      for (const fence of planned) {
-        await ports.revocationJournal.prepare(fence);
-        preparedFences.push({
-          correlationId: fence.correlationId,
-          scopeKind: fence.scopeKind,
-          scopeId: fence.scopeId,
-          fenceKind: fence.fenceKind,
-          fenceValue: fence.fenceValue,
-        });
+      // §2.1(54–55): a witness refusal is mapped by `prepareRevocationFence`, and a failure on
+      // the SECOND (or later) fence must not leave the already-prepared speculative fences
+      // dangling: an unapplied PREPARE that was never followed by COMMIT/ABORT is replayed as an
+      // unresolved scope forever. Abort them best-effort, then report the same closed refusal.
+      try {
+        for (const fence of planned) {
+          await prepareRevocationFence(ports.revocationJournal, fence);
+          preparedFences.push({
+            correlationId: fence.correlationId,
+            scopeKind: fence.scopeKind,
+            scopeId: fence.scopeId,
+            fenceKind: fence.fenceKind,
+            fenceValue: fence.fenceValue,
+          });
+        }
+      } catch (error) {
+        for (const prepared of preparedFences) {
+          await ports.revocationJournal.abort(prepared.correlationId).catch(() => undefined);
+        }
+        throw error;
       }
     }
 
@@ -668,16 +680,47 @@ export async function recordReissueWithPool(
       const { rows: participants } = await client.query<{ binding_id: string | null; is_isolated_new: boolean }>(`
         SELECT b.id AS binding_id,
                (e.connection_id = $1::uuid AND e.subject = $2 AND EXISTS (
+                 WITH RECURSIVE binding_lineage(binding_id, depth) AS (
+                   SELECT b.id, 0
+                   UNION ALL
+                   SELECT change.old_binding_id, lineage.depth + 1
+                     FROM foundation.channel_binding_consent_changes change
+                     JOIN binding_lineage lineage ON lineage.binding_id = change.new_binding_id
+                     JOIN foundation.endpoint_bindings previous
+                       ON previous.id = change.old_binding_id
+                      AND previous.endpoint_id = change.endpoint_id
+                      AND previous.identity_id = change.identity_id
+                      AND previous.state = 'REVOKED'
+                      AND previous.revoke_reason = 'CONSENT_CHANGED'
+                    WHERE lineage.depth < 32
+                 )
                  SELECT 1 FROM foundation.identity_continuations d
-                  WHERE d.isolated_binding_id = b.id AND d.outcome = 'ISOLATED' AND d.number_digest = $3
+                  WHERE d.outcome = 'ISOLATED' AND d.number_digest = $3
+                    AND d.isolated_binding_id IN (SELECT lineage.binding_id FROM binding_lineage lineage)
                )) AS is_isolated_new
           FROM foundation.channel_endpoints e
           LEFT JOIN foundation.endpoint_bindings b ON b.endpoint_id = e.id AND b.state = 'ACTIVE'
          WHERE (e.connection_id = $1::uuid AND e.subject = $2)
             OR EXISTS (SELECT 1 FROM foundation.phone_identity_numbers p WHERE p.identity_id = b.identity_id
                         AND p.valid_to IS NULL AND p.number_digest = $3 AND p.digest_key_id = $4)
-            OR EXISTS (SELECT 1 FROM foundation.identity_continuations d WHERE d.isolated_binding_id = b.id
-                        AND d.outcome = 'ISOLATED' AND d.number_digest = $3)`,
+            OR EXISTS (
+              WITH RECURSIVE binding_lineage(binding_id, depth) AS (
+                SELECT b.id, 0
+                UNION ALL
+                SELECT change.old_binding_id, lineage.depth + 1
+                  FROM foundation.channel_binding_consent_changes change
+                  JOIN binding_lineage lineage ON lineage.binding_id = change.new_binding_id
+                  JOIN foundation.endpoint_bindings previous
+                    ON previous.id = change.old_binding_id
+                   AND previous.endpoint_id = change.endpoint_id
+                   AND previous.identity_id = change.identity_id
+                   AND previous.state = 'REVOKED'
+                   AND previous.revoke_reason = 'CONSENT_CHANGED'
+                 WHERE lineage.depth < 32
+              )
+              SELECT 1 FROM foundation.identity_continuations d
+               WHERE d.outcome = 'ISOLATED' AND d.number_digest = $3
+                 AND d.isolated_binding_id IN (SELECT lineage.binding_id FROM binding_lineage lineage))`,
       [input.newOwnerClaim.context.connectionId, input.newOwnerClaim.context.subject, number.digest, number.keyId]);
 
       const fences: RevocationPrepareInput[] = [{

@@ -32,11 +32,11 @@ assert.deepEqual(accepted.excluded, [...EXCLUDED_P05_MIGRATIONS]);
 ok('accepts exactly the pinned 21 prefix + the three reviewed P05 migrations');
 
 const acceptedP07 = validateInventory(p07Chain, pins);
-assert.equal(acceptedP07.chain.length, 42);
+assert.equal(acceptedP07.chain.length, 44);
 assert.deepEqual(acceptedP07.pins, pins);
 assert.deepEqual(acceptedP07.excluded, [...EXCLUDED_P05_MIGRATIONS, ...EXCLUDED_P07_MIGRATIONS]);
 ok('accepts the exact P07 continuation and keeps the S0 applied prefix');
-assert.deepEqual(validateInventory(p07Chain.slice(0, 31), pins).excluded, acceptedP07.excluded.slice(0, -11));
+assert.deepEqual(validateInventory(p07Chain.slice(0, 31), pins).excluded, acceptedP07.excluded.slice(0, -13));
 ok('accepts the historical P07-01 snapshot with the same S0 cap');
 
 // The excluded suffix is exactly the reviewed P05 layers, in order.
@@ -69,12 +69,12 @@ refuses('refuses a non-hex pin checksum', () => validateInventory(chain, [{ ...p
 
 // The real tree must satisfy the same contract, with byte-verified checksums.
 const real = await migrationInventory();
-assert.equal(real.chain.length, 42);
+assert.equal(real.chain.length, 44);
 assert.equal(real.pins.length, 21);
 assert.equal(real.scripts.length, 21);
 assert.deepEqual(real.excluded, [...EXCLUDED_P05_MIGRATIONS, ...EXCLUDED_P07_MIGRATIONS]);
 assert.equal(real.chain[23], '20261125000100_request_intake_effects');
-assert.equal(real.chain.at(-1), '20261206000300_p07_channel_admin_acl');
+assert.equal(real.chain.at(-1), '20261208000100_p07_channel_adapter_runtime');
 ok('real tree has the pinned 21 prefix and both reviewed continuations');
 
 /** ---------------------------------------------------------------------------

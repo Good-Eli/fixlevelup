@@ -13,6 +13,11 @@ const prohibited = [
   'files/file-access/ready-attachment.js',
   'infrastructure/admission/launcher.js', 'infrastructure/admission/registry.js',
   'infrastructure/admission/control-contour.js',
+  // P07-STORE: the cloud witness client and the CRM controller are isolated T only until
+  // the separate release gate accepts them.
+  'infrastructure/cloud-witness',
+  // The T bootstrap entry point mounts that subtree, so it is T-only as well.
+  'bootstrap/t-main.js',
 ];
 
 /** tsc never removes files excluded by a new build config. Refuse to certify a

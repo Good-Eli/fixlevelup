@@ -38,6 +38,8 @@ export interface EffectiveEstimate {
   readonly seriesId: string;
   readonly version: number;
   readonly categoryId: string;
+  /** `D114` symptom the series is tied to, or `null` for the whole category. */
+  readonly faultId: string | null;
   readonly code: string;
   readonly title: string;
   readonly currency: string;
@@ -215,7 +217,7 @@ export function estimateRequest(value: unknown): ReadEffectiveEstimatesInput {
 }
 
 export function estimateResult(value: unknown, input: ReadEffectiveEstimatesInput, pricingAt: string): EffectiveEstimate {
-  const r = record(value, ['id', 'cityId', 'cityVersionId', 'seriesId', 'version', 'categoryId', 'code', 'title', 'currency',
+  const r = record(value, ['id', 'cityId', 'cityVersionId', 'seriesId', 'version', 'categoryId', 'faultId', 'code', 'title', 'currency',
     'minMinor', 'maxMinor', 'conditions', 'disclaimer', 'sourceRef', 'reviewedBy', 'publishedAt', 'validFrom', 'validUntil', 'effectiveUntil'], 'estimate');
   const { cityId, cityVersionId } = city(r);
   const categoryId = uuid(r.get('categoryId'), 'categoryId');
@@ -234,8 +236,10 @@ export function estimateResult(value: unknown, input: ReadEffectiveEstimatesInpu
     return invalid('estimate');
   }
   const conditions = r.get('conditions');
+  const faultId = r.get('faultId');
   return Object.freeze({ id: uuid(r.get('id'), 'estimateId'), seriesId: uuid(r.get('seriesId'), 'seriesId'),
-    version, cityId, cityVersionId, categoryId, code: slug(r.get('code'), 2, 64, 'code'),
+    version, cityId, cityVersionId, categoryId, faultId: faultId === null ? null : uuid(faultId, 'faultId'),
+    code: slug(r.get('code'), 2, 64, 'code'),
     title: text(r.get('title'), 160, 'title'), currency: currency(r.get('currency')), minMinor, maxMinor,
     conditions: conditions === null ? null : text(conditions, 1000, 'conditions', true),
     disclaimer: text(r.get('disclaimer'), 500, 'disclaimer'), sourceRef: text(r.get('sourceRef'), 200, 'sourceRef'),

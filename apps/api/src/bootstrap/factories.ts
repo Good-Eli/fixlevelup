@@ -12,14 +12,23 @@ import { SafeLogger } from '../runtime/safe-logger.js';
 import { ProblemFilter } from '../runtime/problem.filter.js';
 import { boundedJson } from '../settings/management/body-parser.js';
 import type { ProcessAuthorization } from '../infrastructure/admission/process-admission.js';
+import type { DynamicModule } from '@nestjs/common';
 
-export async function createApi(config: RuntimeConfig, logger: SafeLogger, database?: DatabaseConfig, webAuth?: WebAuthConfig, telegramAuth?: TelegramAuthConfig, admission?: ProcessAuthorization) {
+/**
+ * @param extraModules T-only modules to mount (the operator/test composition).
+ *
+ * This parameter is a GENERIC seam: this file is shared with the release artifact, so it
+ * must not import a T-only subtree. The T bootstrap passes the cloud witness module through
+ * here; the release build compiles this file unchanged and mounts nothing extra.
+ */
+export async function createApi(config: RuntimeConfig, logger: SafeLogger, database?: DatabaseConfig, webAuth?: WebAuthConfig, telegramAuth?: TelegramAuthConfig, admission?: ProcessAuthorization,
+  extraModules: readonly DynamicModule[] = []) {
   // P05-01 §7: no runtime DB consumer may be constructed without the launch
   // admission; the application never composes it from environment variables here.
   if (database && !admission) { throw new ConfigurationError(['LAUNCH_PROOF_TOKEN']); }
   // Nest's public options contract uses a structural class with no methods.
   // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment
-  const app = await NestFactory.create(AppModule.register(database, webAuth, telegramAuth, admission), {
+  const app = await NestFactory.create(AppModule.register(database, webAuth, telegramAuth, admission, extraModules), {
     logger,
     abortOnError: false,
     bodyParser: false,

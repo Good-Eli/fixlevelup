@@ -203,6 +203,11 @@ export function requireProof(ring: KeyringConfig, context: P07ChannelContext, pr
     return deny('CHANNEL_PROOF_REQUIRED');
   }
   if (!proof.admission.fresh) { return deny('CHANNEL_PROOF_STALE'); }
+  // `decodeP07ChannelProof` (`§2.4`) already guarantees this window is structurally
+  // possible and that `fresh` agrees with it, so for a decoded DTO the line above is the
+  // whole verdict. The check stays because `requireProof` is also called with proofs that
+  // never went through the decoder (DB fixtures and adapter-level construction), where a
+  // hand-set `fresh: true` must not override a window that says the proof was stale.
   if (!(issued <= received && received <= until && issued < until)) { return deny('CHANNEL_PROOF_STALE'); }
   let e164: string;
   try { e164 = normalizeE164(proof.number); }

@@ -525,6 +525,14 @@ const SNAPSHOT_EXCLUDE = [
   /(^|\/)node_modules\//,
   /(^|\/)(dist|\.next|coverage|test-results|backups|uploads|secrets|private|local-data)\//,
   /\.(pem|key|p12|pfx|dump|backup|sql\.gz|tsbuildinfo|log)$/,
+  /**
+   * `info/` is the OWNER's reference material (price sheets, Telegram sticker packs,
+   * VK icon sets, design references). It is not product code, no build step and no
+   * test reads it, and part of it is untracked-but-not-ignored, so it would otherwise
+   * be copied into the S3 test snapshot on every build — enlarging the build context
+   * with files that are explicitly outside every task's scope.
+   */
+  /(^|\/)info\//,
 ];
 
 function snapshotPaths() {
@@ -692,6 +700,34 @@ function oldBinaryMount(flags) {
 }
 
 /**
+ * The pinned PostgreSQL 18.7 client tools (`psql`, `pg_dump`, `pg_restore`) are
+ * installed OFF-PATH under `/opt/p05-lab/bin`, with their shared libraries under
+ * `/opt/p05-lab/lib`; the image deliberately sets neither variable.
+ *
+ * Publishing `LD_LIBRARY_PATH` for the WHOLE container — the earlier approach — also
+ * rewrote the library search path of `node`, the Prisma schema engine and every child
+ * process they spawn: those would resolve `libc`/`libssl` from the PostgreSQL image
+ * instead of from their own runtime, which is a transport defect that has nothing to do
+ * with the archive proof. The library path is therefore scoped to the three tools only,
+ * through idempotent wrappers, and `node` keeps the image's own environment.
+ */
+const LAB_TOOL_SHIM = '/tmp/p05lab-bin';
+const LAB_TOOL_WRAPPERS = ['psql', 'pg_dump', 'pg_restore'];
+const LAB_TOOL_PATH = `${LAB_TOOL_SHIM}:/opt/p05-lab/bin:`
+  + '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+
+/** Shell prologue that (re)creates the three per-tool wrappers; idempotent by design. */
+function labToolShimScript() {
+  return [
+    `mkdir -p ${LAB_TOOL_SHIM}`,
+    `for tool in ${LAB_TOOL_WRAPPERS.join(' ')}; do`,
+    `  printf '#!/bin/sh\\nLD_LIBRARY_PATH=/opt/p05-lab/lib exec /opt/p05-lab/bin/%s "$@"\\n' "$tool" > ${LAB_TOOL_SHIM}/"$tool"`,
+    `  chmod 0755 ${LAB_TOOL_SHIM}/"$tool"`,
+    'done',
+  ];
+}
+
+/**
  * `s3test` — run an arbitrary verification command against a fresh disposable
  * 024 database in the private lab namespace, using the current-tree snapshot.
  *
@@ -725,6 +761,7 @@ function s3test(argv) {
   // run the command -> drop the DB by its own OID. `--rm` leaves nothing behind.
   const script = [
     'set -u',
+    ...labToolShimScript(),
     'node infra/p05-lab/makedb.mjs > /tmp/p05lab-db.json || { echo "p05-lab: 024 database provisioning failed"; exit 90; }',
     'oid=$(node -e \'process.stdout.write(JSON.parse(require("node:fs").readFileSync("/tmp/p05lab-db.json","utf8")).oid)\')',
     'export FIXLEVELUP_LAB_DATABASE_OID="$oid"',
@@ -738,6 +775,10 @@ function s3test(argv) {
     '--env-file', state.envFile,
     '-e', `FIXLEVELUP_LAB_DATABASE=${database}`,
     '-e', 'FIXLEVELUP_LAB_MIGRATION_LIMIT=24',
+    // The archive round-trip proof needs `pg_dump`/`pg_restore`. They are published
+    // through the tool-only wrappers above, so `node`/Prisma never inherit
+    // `/opt/p05-lab/lib` on their own library search path.
+    '-e', `PATH=${LAB_TOOL_PATH}`,
     // Opt-in suites (`--s3`, `--privacy`, `--ledger`, `--restore`) are enabled by
     // explicit flags; each reviewed fixture still requires its own env gate.
     ...optInEnv(state, flags).flatMap((entry) => ['-e', entry]),
@@ -981,6 +1022,7 @@ async function startEngineController(state, { ticket, exchange, fixture, descrip
   process.stdout.write('p05-lab: engine controller ready\n');
   const script = [
     'set -u',
+    ...labToolShimScript(),
     'node infra/p05-lab/makedb.mjs > /tmp/p05lab-db.json || { echo "p05-lab: 024 database provisioning failed"; exit 90; }',
     'oid=$(node -e \'process.stdout.write(JSON.parse(require("node:fs").readFileSync("/tmp/p05lab-db.json","utf8")).oid)\')',
     'export FIXLEVELUP_LAB_DATABASE_OID="$oid"',
@@ -997,6 +1039,9 @@ async function startEngineController(state, { ticket, exchange, fixture, descrip
       '--env-file', state.envFile,
       '-e', `FIXLEVELUP_LAB_DATABASE=${database}`,
       '-e', 'FIXLEVELUP_LAB_MIGRATION_LIMIT=24',
+    // The archive round-trip proof needs `pg_dump`/`pg_restore`. They are published through
+    // the tool-only wrappers above, so `node`/Prisma never inherit `/opt/p05-lab/lib`.
+    '-e', `PATH=${LAB_TOOL_PATH}`,
       '-e', `FIXLEVELUP_LAB_ENGINE_TICKET=${ticket}`,
       '-e', `FIXLEVELUP_FILE_PROCESSING_FIXTURE=/p05lab-engine-fixture.json`,
       '-e', 'FIXLEVELUP_FILE_PROCESSING_TESTS=1',

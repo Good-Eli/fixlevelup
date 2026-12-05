@@ -333,8 +333,14 @@ function decodeSenderLink(value: unknown, path: string): SenderLinkEvidence {
 /**
  * Decodes the proof and refuses every internally inconsistent combination:
  * a method the provider does not have, a sender-link kind that does not belong to
- * the method, an admission window that cannot be true, and a number that is not
- * E.164. Refusing here keeps the service free of "is this even a proof" checks.
+ * the method, an admission window that cannot exist (`issued >= validUntil`), a
+ * `fresh` flag that contradicts its own window, and a number that is not E.164.
+ * Refusing here keeps the service free of "is this even a proof" checks.
+ *
+ * A proof that arrived after `validUntil` (or a negative clock skew) is NOT a decoder
+ * error: it is a well-formed proof with `fresh: false`, and the domain answers
+ * `409 CHANNEL_PROOF_STALE` (`§2.4`). Rejecting it here would surface `422 BAD_VALUE`
+ * and hide the domain verdict.
  */
 export function decodeP07ChannelProof(value: unknown, path = '$.proof'): P07ChannelProof {
   const record = object(value, path,
@@ -361,9 +367,17 @@ export function decodeP07ChannelProof(value: unknown, path = '$.proof'): P07Chan
   const issued = Date.parse(issuedAt);
   const received = Date.parse(receivedAt);
   const until = Date.parse(validUntil);
-  // The database enforces the same window; a proof outside it is not a proof.
-  if (!(issued <= received && received <= until && issued < until)) {
+  // Only the STRUCTURE of the window is decoded here: a proof that arrived after
+  // `validUntil` (or a clock skew that puts `receivedAt` before `issuedAt`) is a
+  // well-formed proof with `fresh: false`, and refusing it as a decode error would
+  // hide the domain's `409 CHANNEL_PROOF_STALE` behind a `422 BAD_VALUE`. What is
+  // still refused is a window that cannot exist (`issued >= until`) and a `fresh`
+  // flag that contradicts the window it claims to describe (`040:239`).
+  if (!(issued < until)) {
     return fail('SEMANTIC', 'BAD_VALUE', `${path}.admission`);
+  }
+  if (fresh !== (issued <= received && received <= until)) {
+    return fail('SEMANTIC', 'BAD_VALUE', `${path}.admission.fresh`);
   }
   const senderLink = decodeSenderLink(record['senderLink'], `${path}.senderLink`);
   const subject = text(record['subject'], `${path}.subject`, 1, 160);
@@ -846,7 +860,8 @@ export interface AdapterCapabilities {
   readonly provider: P07Provider;
   readonly contactProof: {
     readonly available: boolean;
-    readonly method: ChannelProofMethod | null;
+    /** Every proof method the provider can carry; empty when it has none (VK). */
+    readonly methods: readonly ChannelProofMethod[];
     readonly requiresPrivateChat: boolean;
     readonly requiresUserAction: boolean;
     readonly requiresSignedLaunchParams: boolean;

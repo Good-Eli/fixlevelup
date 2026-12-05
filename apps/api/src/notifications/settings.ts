@@ -10,6 +10,7 @@ import { peekReaderIdentity } from '../history/access/authorize.js';
 import { hasChannelConnectionControls, lockConnectionShared, readConnectionGate } from '../requests/intake/channel-availability.js';
 import type { RevocationRuntimeGate } from '../history/revocation/reconciler.js';
 import { deny } from '../requests/intake/errors.js';
+import { hasChannelEndpointPermissions, permissionFilterSql } from './routing.js';
 import {
   assertConnectionLocksCover,
   ConnectionSetExpandedError,
@@ -48,6 +49,9 @@ export async function listMessengersWithCommunicationRight(
   identityId: string,
 ): Promise<readonly MessengerWithCommunicationRight[]> {
   const hasControls = await hasChannelConnectionControls(client);
+  // P07-ADAPTER-CORE §5.2 п.3: a DENIED (TG/MAX) or non-ALLOWED (VK) endpoint permission
+  // removes the messenger from the communication-right list; pre-`044` keeps every row.
+  const hasPermissions = await hasChannelEndpointPermissions(client);
   const { rows } = await client.query<{
     binding_id: string;
     endpoint_id: string;
@@ -68,6 +72,7 @@ export async function listMessengersWithCommunicationRight(
         AND ce.state = 'ACTIVE'
         AND cc.state = 'ACTIVE'
         ${hasControls ? 'AND coalesce(ctl.maintenance, false) = false -- P07-06 §4.4 п.6' : ''}
+        ${hasPermissions ? `AND ${permissionFilterSql('ce.id')}` : ''}
         AND foundation.p07_endpoint_number_current(ce.id, $1::uuid)
         AND NOT EXISTS (
           SELECT 1

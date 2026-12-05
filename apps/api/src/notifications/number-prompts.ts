@@ -76,8 +76,21 @@ export type ConfirmNumberPromptResult =
       readonly promptId: string;
       readonly state: 'DISMISSED';
       readonly replaced: true;
-      readonly replayed?: boolean;
-    } & Pick<ReplaceNumberResult, 'bindingVersion' | 'changedAt'>);
+      readonly replayed: boolean;
+    } & Pick<ReplaceNumberResult, 'bindingVersion' | 'changedAt'>)
+  /*
+   * §4.3 (`MAX-02`, `MAX-P1-2`): a DIFFERENT number presented on a MAX endpoint is never a
+   * Г3 replacement — MAX cannot change the phone of an existing account. The prompt is
+   * dismissed, no Step B runs, and the caller gets the calm "new MAX profile" hint.
+   * `replayed` is mandatory on every path so a retry is always distinguishable.
+   */
+  | {
+      readonly promptId: string;
+      readonly state: 'DISMISSED';
+      readonly replaced: false;
+      readonly replayed: boolean;
+      readonly maxNewProfileHint: true;
+    };
 
 export interface DismissNumberPromptResult {
   readonly promptId: string;
@@ -697,7 +710,8 @@ export async function confirmNumberPrompt(
   type Tx1Outcome =
     | { readonly kind: 'STALE_CONFLICT' }
     | { readonly kind: 'CONFIRMED'; readonly result: ConfirmNumberPromptResult }
-    | { readonly kind: 'REPLACE'; readonly bindingVersion: number; readonly promptId: string; readonly replayed: boolean };
+    | { readonly kind: 'REPLACE'; readonly bindingVersion: number; readonly promptId: string; readonly replayed: boolean }
+    | { readonly kind: 'MAX_LOCAL_ONLY'; readonly promptId: string; readonly replayed: boolean };
 
   const client = await pool.connect();
   let outcome: Tx1Outcome;
@@ -892,6 +906,19 @@ export async function confirmNumberPrompt(
               WHERE id = $1::uuid`,
             [prompt.id, auditId],
           );
+          /*
+           * §4.3 (`MAX-02`, `MAX-P1-2`): on MAX a different (old) number is NOT a Г3
+           * replacement. The prompt is dismissed with the `DIFFERENT_NUMBER` audit and
+           * Step B is never started — `replaceNumber` refuses MAX anyway, so calling it
+           * would only turn a calm hint into a `409`.
+           */
+          if (input.context.provider === 'MAX') {
+            return { kind: 'MAX_LOCAL_ONLY', promptId: prompt.id, replayed: false } as const;
+          }
+        }
+        if (input.context.provider === 'MAX') {
+          // A retry after the dismissal: the same calm, non-replacing answer.
+          return { kind: 'MAX_LOCAL_ONLY', promptId: prompt.id, replayed: true } as const;
         }
 
         return {
@@ -917,6 +944,15 @@ export async function confirmNumberPrompt(
   }
   if (outcome.kind === 'CONFIRMED') {
     return outcome.result;
+  }
+  if (outcome.kind === 'MAX_LOCAL_ONLY') {
+    return {
+      promptId: outcome.promptId,
+      state: 'DISMISSED',
+      replaced: false,
+      replayed: outcome.replayed,
+      maxNewProfileHint: true,
+    };
   }
   if (!input.proof) {
     return deny('INVALID_REQUEST');
