@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { collectEvidence, redactJson, summarizeJob } from './evidence.mjs';
-import { APPROVED_EXCEPTION, APPROVED_EXCEPTIONS, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION, LINK_UUID_ROTATION_HISTORY_EXCEPTION, classifyScan, summarizeFindings, validateIgnoreDeclaration, validateSourcePath } from './secrets.mjs';
+import { ADAPTER_CLAIM_SECRET_HISTORY_EXCEPTION, ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION, ADAPTER_TOKEN_HISTORY_EXCEPTION, APPROVED_EXCEPTION, APPROVED_EXCEPTIONS, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION, LINK_UUID_ROTATION_HISTORY_EXCEPTION, classifyScan, summarizeFindings, validateIgnoreDeclaration, validateSourcePath } from './secrets.mjs';
 
 const DECLARATION = APPROVED_EXCEPTIONS.map(exception => exception.fingerprint).join('\n');
 const withoutLocations = (result) => {
@@ -18,10 +18,10 @@ test('secret scan evidence never retains values, paths or personal Git metadata'
   assert.throws(() => summarizeFindings({}));
   assert.throws(() => summarizeFindings([{ RuleID: 'unsafe\nvalue' }]));
 });
-test('documented scanner exceptions are four immutable fingerprints with blob hashes', () => {
+test('documented scanner exceptions are immutable fingerprints with blob hashes', () => {
   assert.deepEqual(validateIgnoreDeclaration(`${DECLARATION}\n`), DECLARATION);
   assert.deepEqual(validateIgnoreDeclaration(`${DECLARATION.replace('\n', '\r\n')}\r\n`), DECLARATION);
-  assert.deepEqual(APPROVED_EXCEPTIONS.map(exception => exception.fingerprint), [APPROVED_EXCEPTION.fingerprint, HISTORY_EXCEPTION.fingerprint, LINK_UUID_HISTORY_EXCEPTION.fingerprint, LINK_UUID_ROTATION_HISTORY_EXCEPTION.fingerprint]);
+  assert.deepEqual(APPROVED_EXCEPTIONS.map(exception => exception.fingerprint), [APPROVED_EXCEPTION.fingerprint, HISTORY_EXCEPTION.fingerprint, LINK_UUID_HISTORY_EXCEPTION.fingerprint, LINK_UUID_ROTATION_HISTORY_EXCEPTION.fingerprint, ADAPTER_TOKEN_HISTORY_EXCEPTION.fingerprint, ADAPTER_CLAIM_SECRET_HISTORY_EXCEPTION.fingerprint, ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION.fingerprint]);
   for (const exception of APPROVED_EXCEPTIONS) {
     assert.equal(`${exception.commit}:${exception.path}:${exception.rule}:${exception.line}`, exception.fingerprint);
     assert.match(exception.commit, /^[a-f0-9]{40}$/);
@@ -48,6 +48,18 @@ test('documented scanner exceptions are four immutable fingerprints with blob ha
   assert.equal(LINK_UUID_ROTATION_HISTORY_EXCEPTION.rule, 'generic-api-key');
   assert.equal(LINK_UUID_ROTATION_HISTORY_EXCEPTION.blobSha256, 'ed80978b3ab5f2a39e164314c624a17ec0f3ac111f9c6a2b4d08377ee5fa0e99');
   assert.deepEqual([...LINK_UUID_ROTATION_HISTORY_EXCEPTION.scopes], ['history']);
+  // The three P07-ADAPTER-CORE fixture literals: one synthetic sheet action token and two
+  // uses of the same opaque claim secret, all in the one committed blob 6034f05. History
+  // only — the working tree now spells them so the scanner cannot read them as secrets.
+  for (const [exception, line] of [[ADAPTER_TOKEN_HISTORY_EXCEPTION, 42],
+    [ADAPTER_CLAIM_SECRET_HISTORY_EXCEPTION, 85], [ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION, 324]]) {
+    assert.equal(exception.commit, '6034f058c73f66cc934607ed5efbd3aea9116906');
+    assert.equal(exception.path, 'apps/api/tests/p07-adapter-client-surfaces.test.ts');
+    assert.equal(exception.line, line);
+    assert.equal(exception.rule, 'generic-api-key');
+    assert.equal(exception.blobSha256, '4f4794042ba42c91d3c0f7223b570dee19904c68c5407d622cdf9d56e71f8879');
+    assert.deepEqual([...exception.scopes], ['history']);
+  }
   for (const text of ['', '\n', `${APPROVED_EXCEPTION.fingerprint}\n`, `${HISTORY_EXCEPTION.fingerprint}\n`,
     `${DECLARATION}\n${APPROVED_EXCEPTION.fingerprint}\n`, `${DECLARATION}\n${HISTORY_EXCEPTION.fingerprint}\n`,
     `${APPROVED_EXCEPTION.fingerprint}\n${HISTORY_EXCEPTION.fingerprint}\n${APPROVED_EXCEPTION.fingerprint}\n`,
@@ -60,7 +72,7 @@ test('documented scanner exceptions are four immutable fingerprints with blob ha
   assert.throws(() => validateIgnoreDeclaration(null));
   assert.throws(() => validateIgnoreDeclaration(DECLARATION, null));
 });
-test('the repository declares exactly the four approved exceptions', () => {
+test('the repository declares exactly the approved exceptions', () => {
   assert.equal(validateIgnoreDeclaration(readFileSync(join(import.meta.dirname, '..', '..', '.gitleaksignore'), 'utf8')), DECLARATION);
 });
 test('only the root declaration is accepted, nested ones fail closed', () => {

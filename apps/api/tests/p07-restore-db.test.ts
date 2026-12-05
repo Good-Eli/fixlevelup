@@ -808,6 +808,17 @@ async function populateP07_04Slice(fixture: P07Fixture, slots: PayloadKeySlots) 
   const invPorts = { ring: ring04, keySlots: slots, gate, audit, journal, activityPolicy: () => policy };
   const grpPorts = { ring: ring04, keySlots: slots, gate, audit, journal };
 
+  // The archive publishes a second consent text version above, so every account seeded
+  // here must consent to the version that is current NOW. The `GIVEN` trigger refuses
+  // stale text (`23514`), and the `037` views expose client files only against the
+  // current version, so reusing the fixture's original version id would be wrong twice.
+  const currentConsentVersionId = await fixture.asRuntime(async (client) => {
+    const { rows: [row] } = await client.query<{ current_version_id: string | null }>(
+      'SELECT current_version_id FROM foundation.legal_documents WHERE id=$1', [fixture.consentDocumentId]);
+    if (!row?.current_version_id) { throw new Error('Missing current consent version for the P07 archive'); }
+    return row.current_version_id;
+  });
+
   const seed04Account = async (phone: string) => {
     const connId = await seedChannelConnection(fixture, 'TG', 'SYNTHETIC');
     const subject = `tg04-${randomUUID().slice(0, 8)}`;
@@ -845,7 +856,7 @@ async function populateP07_04Slice(fixture: P07Fixture, slots: PayloadKeySlots) 
            (id, channel_endpoint_id, document_id, document_version_id, purpose, action, legal_basis, source, evidence_ref)
          SELECT $1, $2, v.document_id, v.id, 'REQUEST_PROCESSING', 'GIVEN', v.legal_basis, 'CHANNEL', $4
            FROM foundation.legal_document_versions v WHERE v.id = $3`,
-        [consentId, endpointId, fixture.consentDocumentVersionId, randomUUID()],
+        [consentId, endpointId, currentConsentVersionId, randomUUID()],
       );
     });
     return { context, identityId, endpointId, consentId };
@@ -955,7 +966,7 @@ async function populateP07_04Slice(fixture: P07Fixture, slots: PayloadKeySlots) 
         address: { street: 'ул. Мира', building: '5' },
         preferredWindows: [{ from: '2026-12-06T10:00:00.000Z', to: '2026-12-06T12:00:00.000Z' }],
         noCall: false,
-        consent: { documentVersionId: fixture.consentDocumentVersionId, evidenceRef: randomUUID() },
+        consent: { documentVersionId: currentConsentVersionId, evidenceRef: randomUUID() },
       },
     }),
   );
@@ -981,7 +992,7 @@ async function populateP07_04Slice(fixture: P07Fixture, slots: PayloadKeySlots) 
   const draft = await openClientIntakeDraft(fixture.runtime, cfPorts, {
     context: a.context,
     proof: make04Proof(a.context, '+79996100001'),
-    documentVersionId: fixture.consentDocumentVersionId,
+    documentVersionId: currentConsentVersionId,
     evidenceRef: randomUUID(),
     idempotencyKey: randomUUID(),
   });

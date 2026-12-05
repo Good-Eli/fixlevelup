@@ -49,8 +49,37 @@ export const LINK_UUID_ROTATION_HISTORY_EXCEPTION = Object.freeze({
   blobSha256: 'ed80978b3ab5f2a39e164314c624a17ec0f3ac111f9c6a2b4d08377ee5fa0e99',
   scopes: Object.freeze(['history']),
 });
+export const ADAPTER_TOKEN_HISTORY_EXCEPTION = Object.freeze({
+  fingerprint: '6034f058c73f66cc934607ed5efbd3aea9116906:apps/api/tests/p07-adapter-client-surfaces.test.ts:generic-api-key:42',
+  commit: '6034f058c73f66cc934607ed5efbd3aea9116906',
+  path: 'apps/api/tests/p07-adapter-client-surfaces.test.ts',
+  line: 42,
+  rule: 'generic-api-key',
+  blobSha256: '4f4794042ba42c91d3c0f7223b570dee19904c68c5407d622cdf9d56e71f8879',
+  scopes: Object.freeze(['history']),
+});
+export const ADAPTER_CLAIM_SECRET_HISTORY_EXCEPTION = Object.freeze({
+  fingerprint: '6034f058c73f66cc934607ed5efbd3aea9116906:apps/api/tests/p07-adapter-client-surfaces.test.ts:generic-api-key:85',
+  commit: '6034f058c73f66cc934607ed5efbd3aea9116906',
+  path: 'apps/api/tests/p07-adapter-client-surfaces.test.ts',
+  line: 85,
+  rule: 'generic-api-key',
+  blobSha256: '4f4794042ba42c91d3c0f7223b570dee19904c68c5407d622cdf9d56e71f8879',
+  scopes: Object.freeze(['history']),
+});
+export const ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION = Object.freeze({
+  fingerprint: '6034f058c73f66cc934607ed5efbd3aea9116906:apps/api/tests/p07-adapter-client-surfaces.test.ts:generic-api-key:324',
+  commit: '6034f058c73f66cc934607ed5efbd3aea9116906',
+  path: 'apps/api/tests/p07-adapter-client-surfaces.test.ts',
+  line: 324,
+  rule: 'generic-api-key',
+  blobSha256: '4f4794042ba42c91d3c0f7223b570dee19904c68c5407d622cdf9d56e71f8879',
+  scopes: Object.freeze(['history']),
+});
 export const APPROVED_EXCEPTIONS = Object.freeze([
   APPROVED_EXCEPTION, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION, LINK_UUID_ROTATION_HISTORY_EXCEPTION,
+  ADAPTER_TOKEN_HISTORY_EXCEPTION, ADAPTER_CLAIM_SECRET_HISTORY_EXCEPTION,
+  ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION,
 ]);
 const DECLARATION = APPROVED_EXCEPTIONS.map(exception => exception.fingerprint).join('\n');
 const RULE = /^[a-z0-9-]{1,100}$/;

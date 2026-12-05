@@ -39,7 +39,10 @@ const MAX_OPTION_ID = '33333333-3333-4333-8333-333333333333';
 const CONNECTION_ID = '44444444-4444-4444-8444-444444444444';
 const FILE_ID = '55555555-5555-4555-8555-555555555555';
 const CLAIM_ID = '66666666-6666-4666-8666-666666666666';
-const ACTION_TOKEN = 'Q2xhaW1Ub2tlbl8xMjM0NTY3ODkw';
+const ACTION_TOKEN = 'sheet-action-token-01';
+// Opaque value only: it is never a credential, and it is spelled so that the
+// secret scanner cannot mistake the fixture for a leaked claim secret.
+const CLAIM_SECRET = 'opaque-fixture-value';
 
 function publicCatalog(items?: readonly unknown[]) {
   return {
@@ -82,7 +85,7 @@ function sheetFetch(responses: readonly { readonly ok?: boolean; readonly status
 
 const bootstrapBody = (files: readonly unknown[]) => ({ requestHandle: 'handle-1234567890', files });
 const PHOTO_FILE = { id: FILE_ID, mime: 'image/jpeg', bytes: 4096 };
-const claimBody = { claimId: CLAIM_ID, claimSecret: 'claim-secret-1234567890', issueGeneration: 3,
+const claimBody = { claimId: CLAIM_ID, claimSecret: CLAIM_SECRET, issueGeneration: 3,
   expiresAt: '2026-12-05T09:10:00.000Z' };
 
 const TECHNICAL_MARKERS = ['HTTP', 'CHANNEL_', 'REQUEST_CONFIRMATION', 'requestHandle', 'optionVersionId',
@@ -200,7 +203,9 @@ describe('D113 · канонический транспорт OPEN_MINIAPP_SHEET
     expect(parseSheetFragment('')).toEqual({ ok: false, reason: 'FRAGMENT_ABSENT' });
     expect(parseSheetFragment('#')).toEqual({ ok: false, reason: 'FRAGMENT_ABSENT' });
     expect(parseSheetFragment(`#ui=${ACTION_TOKEN}`)).toEqual({ ok: false, reason: 'FRAGMENT_MALFORMED' });
-    expect(parseSheetFragment(`#ui=${ACTION_TOKEN}&c=${CONNECTION_ID}&ui=duplicate`))
+    // Length is the probe here, not the token: the fragment must stay under 80 even
+    // before the duplicate key is rejected, so the padding is explicit.
+    expect(parseSheetFragment(`#ui=${'a'.repeat(40)}&c=${CONNECTION_ID}&ui=duplicate`))
       .toEqual({ ok: false, reason: 'FRAGMENT_TOO_LONG' });
     expect(parseSheetFragment(`#ui=aaaaaaaa&c=${CONNECTION_ID}&ui=aaaaaaaa`))
       .toEqual({ ok: false, reason: 'FRAGMENT_MALFORMED' });
@@ -298,7 +303,7 @@ describe('D113 · 5-й bootstrap-маршрут и photo-only галерея', (
       'handle-1234567890', FILE_ID, claim);
     expect(content.url).toBe(`/api/v1/channels/max/miniapp/files/${FILE_ID}/claims/${CLAIM_ID}/content`);
     expect(content.url).not.toContain('?');
-    expect(content.init.headers['X-File-Claim-Secret']).toBe('claim-secret-1234567890');
+    expect(content.init.headers['X-File-Claim-Secret']).toBe(CLAIM_SECRET);
     expect(JSON.stringify(content.init)).not.toContain('claimSecret=');
   });
 });
@@ -314,14 +319,14 @@ describe('D113 · освобождение claim через keepalive', () => {
     expect(release?.init.method).toBe('POST');
     expect(release?.init.keepalive).toBe(true);
     expect(release?.init.body).toBe(JSON.stringify({ issueGeneration: 3, reason: 'CLOSED' }));
-    expect(release?.init.headers['X-File-Claim-Secret']).toBe('claim-secret-1234567890');
+    expect(release?.init.headers['X-File-Claim-Secret']).toBe(CLAIM_SECRET);
     expect(releaseBody(claim, 'FENCED_ACK')).toEqual({ issueGeneration: 3, reason: 'FENCED_ACK' });
     expect(release?.url).not.toContain('?');
   });
 
   it('освобождает все активные claim-ы ровно один раз', async () => {
     const registry = new ClaimRegistry();
-    const first = { claimId: CLAIM_ID, claimSecret: 'claim-secret-1234567890', issueGeneration: 3,
+    const first = { claimId: CLAIM_ID, claimSecret: CLAIM_SECRET, issueGeneration: 3,
       expiresAt: '2026-12-05T09:10:00.000Z' };
     const second = { ...first, claimId: MAX_OPTION_ID };
     registry.track(FILE_ID, first);
