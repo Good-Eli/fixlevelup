@@ -15,8 +15,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { ChannelsPage } from '../app/channels/channels-client';
 import {
   CHANNELS_FALLBACK, CHANNELS_HEADING, CHANNELS_LOADING, CHANNELS_REQUEST, CHANNELS_URL,
-  PHONE_ORIENTATION, REPAIR_FORM, channelsView, decodePublicCustomerChannels, loadCustomerChannels,
-  type ChannelsFetch, type ChannelsState,
+  PHONE_ORIENTATION, REPAIR_FORM, browserChannelsFetch, channelsView, decodePublicCustomerChannels,
+  loadCustomerChannels, type ChannelsFetch, type ChannelsState,
 } from '../app/channels/channels';
 
 const appRoot = resolve(import.meta.dirname, '..');
@@ -40,8 +40,9 @@ function catalog(overrides: Record<string, unknown> = {}) {
 }
 
 const ready = (): ChannelsState => ({ kind: 'READY', cards: decodePublicCustomerChannels(catalog()) });
-const renderPage = (state: ChannelsState, load?: () => Promise<ChannelsState>) =>
-  renderToStaticMarkup(createElement(ChannelsPage, { initialState: state, ...(load === undefined ? {} : { load }) }));
+const renderPage = (state: ChannelsState, load?: () => Promise<ChannelsState>, repairFormHref?: string) =>
+  renderToStaticMarkup(createElement(ChannelsPage, { initialState: state, ...(load === undefined ? {} : { load }),
+    ...(repairFormHref === undefined ? {} : { repairFormHref }) }));
 
 function fetchReturning(body: unknown, ok = true, status = 200): ChannelsFetch {
   return () => Promise.resolve({ ok, status, json: () => Promise.resolve(body) });
@@ -69,7 +70,7 @@ describe('D112 · страница /channels: единственный запр�
   it('запрашивает относительный публичный каталог через reverse proxy с no-store', () => {
     expect(CHANNELS_URL).toBe('/api/v1/public/customer-channels?purpose=REQUEST_CONFIRMATION');
     expect(CHANNELS_REQUEST.url).toBe(CHANNELS_URL);
-    expect(CHANNELS_REQUEST.init).toEqual({ cache: 'no-store', credentials: 'same-origin',
+    expect(CHANNELS_REQUEST.init).toEqual({ cache: 'no-store', credentials: 'same-origin', redirect: 'error',
       headers: { Accept: 'application/json' } });
     expect(CHANNELS_URL.startsWith('/')).toBe(true);
     expect(CHANNELS_URL).not.toMatch(/^https?:/u);
@@ -82,6 +83,15 @@ describe('D112 · страница /channels: единственный запр�
     expect(state.cards.map(card => card.title)).toEqual(['Telegram', 'MAX']);
     expect(state.cards[0]?.actions).toEqual(['Подтвердить визит', 'Отменить визит']);
     expect(state.cards[1]?.actions).toEqual([]);
+  });
+
+  it('привязывает receiver globalThis к браузерному fetch без Illegal invocation', async () => {
+    function strictFetch(this: unknown): Promise<Response> {
+      if (this !== globalThis) { throw new TypeError('Illegal invocation'); }
+      return Promise.resolve(Response.json({ data: catalog() }));
+    }
+    const state = await loadCustomerChannels(browserChannelsFetch(strictFetch));
+    expect(state.kind).toBe('READY');
   });
 
   it.each([
@@ -123,6 +133,8 @@ describe('D112 · страница /channels: строгий декодер пу
       { optionVersionId: TG_OPTION_ID, provider: 'TG', label: 'Вторая', displayOrder: 2, supportedActions: [] },
     ] })],
     ['неверная дата', () => catalog({ evaluatedAt: 'вчера' })],
+    ['нецелый displayOrder', () => catalog({ items: [{ optionVersionId: TG_OPTION_ID, provider: 'TG',
+      label: 'Написать', displayOrder: '1', supportedActions: [] }] })],
     ['лишний ключ', () => catalog({ secret: 'canary' })],
   ] as const)('отвергает %s', (_name, payload) => {
     expect(() => decodePublicCustomerChannels(payload())).toThrow();
@@ -137,13 +149,13 @@ describe('D112 · страница /channels: строгий декодер пу
 
 describe('D112 · страница /channels: SSR-рендер', () => {
   it('рендерит карточки, переход к веб-форме и ориентир телефона', () => {
-    const markup = renderPage(ready());
+    const markup = renderPage(ready(), undefined, '/repair');
     expect(markup).toContain(CHANNELS_HEADING);
     expect(markup).toContain('Telegram');
     expect(markup).toContain('Написать в Telegram');
     expect(markup).toContain('Написать в MAX');
     expect(markup).toContain('В чате: Подтвердить визит · Отменить визит');
-    expect(markup).toContain(`href="${REPAIR_FORM.href}"`);
+    expect(markup).toContain('href="/repair"');
     expect(markup).toContain(REPAIR_FORM.label);
     expect(markup).toContain(PHONE_ORIENTATION.title);
     expect(markup).toContain(PHONE_ORIENTATION.text);
@@ -158,7 +170,9 @@ describe('D112 · страница /channels: SSR-рендер', () => {
     expect(markup).toContain('channels-notice');
     expect(markup).not.toContain('data-testid="channels-card"');
     expect(markup).not.toContain('Мессенджеры');
-    expect(markup).toContain(`href="${REPAIR_FORM.href}"`);
+    expect(markup).not.toContain('href="/"');
+    expect(markup).toContain('Веб-форма пока недоступна');
+    expect(renderPage({ kind: 'FALLBACK' }, undefined, '/repair')).toContain('href="/repair"');
     expect(markup).toContain(PHONE_ORIENTATION.title);
     expectNoTechnicalCodes(markup);
   });

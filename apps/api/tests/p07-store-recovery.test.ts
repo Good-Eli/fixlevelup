@@ -10,7 +10,7 @@
  */
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
-import { createPublicKey, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import type { Pool } from 'pg';
 import type { S3Client } from '@aws-sdk/client-s3';
@@ -19,12 +19,14 @@ import { MirroredManifestStore, manifestGeneration, parseManifestPayload } from 
 import type { CloudWitnessManifestPort } from '../src/infrastructure/cloud-witness/manifest-store.js';
 import { validateCloudWitnessConfig } from '../src/infrastructure/cloud-witness/config.js';
 import { createWitnessS3Client, transportTarget } from '../src/infrastructure/cloud-witness/s3-client.js';
-import { WitnessContourWriter, WitnessFileLedger, WitnessFloorStore } from '../src/infrastructure/cloud-witness/adapters.js';
+import { MemoryClientFileStore, WitnessClientFileLedger, WitnessContourWriter, WitnessFileLedger, WitnessFloorStore }
+  from '../src/infrastructure/cloud-witness/adapters.js';
+import { CloudClientFileLedger, CloudWitnessRestoreSource } from '../src/infrastructure/cloud-witness/restore-composition.js';
 import { createWitnessLedgerVerification, verifiedWithDependencies }
   from '../src/infrastructure/cloud-witness/ledger-verification.js';
 import type { WitnessLedgerVerification } from '../src/infrastructure/cloud-witness/ledger-verification.js';
 import type { WitnessLogger } from '../src/infrastructure/cloud-witness/witness-store.js';
-import { keyPin } from '../src/files/file-ledger/codec.js';
+import { headMessage, keyPin } from '../src/files/file-ledger/codec.js';
 import { FileLedgerError } from '../src/files/file-ledger/contract.js';
 import type { DurableFloorStore, FileLedger, FileLedgerVerifier, LedgerEvent, LedgerFloor,
   LedgerHead, LedgerPosition, LedgerScope, SignedLedgerHead } from '../src/files/file-ledger/contract.js';
@@ -139,11 +141,14 @@ class StubManifestPort implements CloudWitnessManifestPort {
   readonly active = new Map<number, CloudWitnessManifest>();
   pending: CloudWitnessManifest | undefined;
   fail = false;
+  integrityFail = false;
+  emptyContours = false;
 
   write(): Promise<void> { return Promise.resolve(); }
   /** The off-DB switch queue: the stub runs the callback directly. */
   serialize<T>(fn: () => Promise<T>): Promise<T> { return fn(); }
   readHead(): Promise<CloudWitnessManifest | undefined> {
+    if (this.integrityFail) { return Promise.reject(new CloudWitnessOperationError('CLOUD_WITNESS_INTEGRITY_VIOLATION')); }
     if (this.fail) { return Promise.reject(new Error('unavailable')); }
     return Promise.resolve(this.head);
   }
@@ -155,6 +160,7 @@ class StubManifestPort implements CloudWitnessManifestPort {
   hasActive(generation: number): Promise<boolean> { return Promise.resolve(this.active.has(generation)); }
   /** The stub keeps one attempt per slot, so `0` means "no suffixed attempt exists". */
   latestAttempt(): Promise<number> { return Promise.resolve(0); }
+  slotContoursEmpty(): Promise<boolean> { return Promise.resolve(this.emptyContours); }
 }
 
 function generationOf(n: number, profileCode: CloudWitnessProfileCode = 'YANDEX_CLOUD')
@@ -204,6 +210,9 @@ describe('live runtime verdict is fail-closed', () => {
     port.head = manifestOf(2, 'ACTIVE');
     port.active.set(2, port.head);
     expect(await liveVerdict(port, dbSnapshot(2))).toEqual({ blocked: false });
+    expect(await liveVerdict(port, dbSnapshot(3))).toEqual({ blocked: true, reason: 'MANIFEST_UNAVAILABLE' });
+    expect(await liveVerdict(port, { ...dbSnapshot(2), activeProfileRevisionId: generationOf(1).profileRevisionId }))
+      .toEqual({ blocked: true, reason: 'PARITY_MISMATCH' });
   });
 
   it('BLOCKS when G_manifest > G_db (the rollback case)', async () => {
@@ -215,13 +224,30 @@ describe('live runtime verdict is fail-closed', () => {
 
   it('BLOCKS while the seed placeholder is still the active revision', async () => {
     const port = new StubManifestPort();
-    port.head = manifestOf(1, 'ACTIVE');
-    port.active.set(1, port.head);
     const db: CloudWitnessDbSnapshot = { activeGeneration: 1,
       activeProfileRevisionId: CLOUD_WITNESS_SEED_REVISION_ID,
       generations: [{ generation: 1, profileRevisionId: CLOUD_WITNESS_SEED_REVISION_ID,
         configurationDigest: '0'.repeat(64) }] };
     expect(await liveVerdict(port, db)).toEqual({ blocked: true, reason: 'SEED_PLACEHOLDER' });
+
+    function firstSwitch(phase: 'ACTIVE' | 'PENDING'): CloudWitnessManifest {
+      const { payload, signatureHex } = manifestOf(2, phase);
+      return { signatureHex, payload: { ...payload, generations: payload.generations.map((entry) =>
+        entry.generation === 1 ? { ...entry, profileRevisionId: db.activeProfileRevisionId,
+          configurationDigest: '0'.repeat(64) } : entry) } };
+    }
+
+    port.head = firstSwitch('ACTIVE');
+    expect(await liveVerdict(port, db)).toEqual({ blocked: true, reason: 'MANIFEST_AHEAD' });
+    port.head = firstSwitch('PENDING');
+    expect(await liveVerdict(port, db)).toEqual({ blocked: true, reason: 'MANIFEST_AHEAD' });
+    port.emptyContours = true;
+    expect(await liveVerdict(port, db)).toEqual({ blocked: true, reason: 'SEED_PLACEHOLDER' });
+
+    port.active.set(2, firstSwitch('ACTIVE'));
+    expect(await liveVerdict(port, db)).toEqual({ blocked: true, reason: 'MANIFEST_AHEAD' });
+    port.integrityFail = true;
+    expect(await liveVerdict(port, db)).toEqual({ blocked: true, reason: 'SIGNATURE_INVALID' });
   });
 
   it('BLOCKS on an unresolved non-empty PENDING', async () => {
@@ -261,6 +287,9 @@ describe('live runtime verdict is fail-closed', () => {
     const failing = new StubManifestPort();
     failing.fail = true;
     expect(await liveVerdict(failing, dbSnapshot(1))).toEqual({ blocked: true, reason: 'MANIFEST_UNAVAILABLE' });
+    const tampered = new StubManifestPort();
+    tampered.integrityFail = true;
+    expect(await liveVerdict(tampered, dbSnapshot(2))).toEqual({ blocked: true, reason: 'SIGNATURE_INVALID' });
   });
 });
 
@@ -300,6 +329,19 @@ describe('operator restore reads the full 1..MAX(G_db, G_manifest) chain', () =>
     const chain = await restoreChain(port, dbSnapshot(2));
     expect(chain.manifestAhead).toBe(false);
     expect(chain.generations.map((entry) => entry.generation)).toEqual([1, 2]);
+  });
+
+  it('uses the ACTIVE generation if a first PENDING read overlaps promotion', async () => {
+    const port = new StubManifestPort();
+    port.head = manifestOf(3, 'PENDING');
+    port.emptyContours = true;
+    const pending = await restoreChain(port, dbSnapshot(2));
+    expect(pending.headGeneration).toBe(2);
+
+    port.active.set(3, manifestOf(3, 'ACTIVE'));
+    const promoted = await restoreChain(port, dbSnapshot(2));
+    expect(promoted.headGeneration).toBe(3);
+    expect(promoted.manifestAhead).toBe(true);
   });
 
   it('refuses a genuine gap neither side knows', async () => {
@@ -406,6 +448,21 @@ describe('multi-profile contour reading', () => {
     const chain = await restoreChain(port, dbSnapshot(1));
     const records = await readChainContour(config(stand.endpoint), mirrors, chain, 'revocation');
     expect(records.map((record) => record.generation)).toEqual([1, 2, 3]);
+
+    const cfg = config(stand.endpoint);
+    let active = generationOf(2);
+    const writer = new WitnessContourWriter(cfg, { active: () => Promise.resolve(active) },
+      (binding) => mirrors.find((mirror) => mirror.profileCode === binding.profileCode)?.client);
+    const ledger = new WitnessClientFileLedger(writer, new MemoryClientFileStore());
+    const first = await ledger.appendDeletionEvent({ eventId: 'event-1', intentId: 'intent-1', items: [] });
+    active = generationOf(3, 'YANDEX_OBJECT_STORAGE');
+    const second = await ledger.appendDeletionEvent({ eventId: 'event-2', intentId: 'intent-2', items: [] });
+    const source = new CloudWitnessRestoreSource(cfg, port, mirrors, () => Promise.resolve(dbSnapshot(1)));
+    await expect(new CloudClientFileLedger(source).history()).resolves.toMatchObject({
+      attestedAfterRestore: true, headSeq: second.seq, headHash: second.hash,
+      events: [{ ...first, eventId: 'event-1', intentId: 'intent-1' },
+        { ...second, eventId: 'event-2', intentId: 'intent-2' }],
+    });
   });
 
   it('verifies the envelope digest and refuses a header rewrite', async () => {
@@ -702,6 +759,42 @@ describe('the witness ledger verification distinguishes an outage from a denial 
       return Promise.resolve(1);
     })).rejects.toMatchObject({ code: 'LEDGER_UNAVAILABLE' });
     expect(verified).toBe(false);
+
+    const privateKey = createPrivateKey(KEYS.privateKey);
+    const signedHead = (challenge: string): SignedLedgerHead => {
+      const facts: LedgerHead = { ...SCOPE, seq: 0n, hash: ZERO_HASH };
+      const signature = sign(null, headMessage(facts, challenge), privateKey).toString('hex');
+      return { ...facts, v: 1 as const, challenge, signature };
+    };
+    const pinOutageFloor: DurableFloorStore = {
+      read: () => Promise.resolve(floorAt(0n, ZERO_HASH)),
+      compareAndPin: () => Promise.reject(new FileLedgerError('LEDGER_UNAVAILABLE')),
+    };
+    const pinOutage = createWitnessLedgerVerification({
+      ledger: new ScriptedLedger((_call, challenge) => Promise.resolve(signedHead(challenge))),
+      floor: pinOutageFloor,
+      signerPublicKey: createPublicKey(KEYS.publicKey),
+      limits: { maxItems: 8, maxProofEvents: 8 },
+    });
+    await expect(pinOutage.verifier.verifyLineage(SCOPE, { ...SCOPE, seq: 0n, hash: ZERO_HASH }))
+      .rejects.toMatchObject({ code: 'LEDGER_UNAVAILABLE' });
+    // `lineageFloor` allows restore `verifyLineage` while live `verifyMembership` stays fenced on `floor`.
+    const restoreReadyFloor: DurableFloorStore = {
+      read: () => Promise.resolve(floorAt(0n, ZERO_HASH)),
+      compareAndPin: () => Promise.resolve(true),
+    };
+    const split = createWitnessLedgerVerification({
+      ledger: new ScriptedLedger((_call, challenge) => Promise.resolve(signedHead(challenge))),
+      floor: pinOutageFloor,
+      lineageFloor: restoreReadyFloor,
+      signerPublicKey: createPublicKey(KEYS.publicKey),
+      limits: { maxItems: 8, maxProofEvents: 8 },
+    });
+    await expect(split.verifier.verifyLineage(SCOPE, { ...SCOPE, seq: 0n, hash: ZERO_HASH }))
+      .resolves.toMatchObject({ head: { seq: 0n } });
+    await expect(split.verifier.verifyMembership({
+      ...SCOPE, eventId: randomUUID(), intentId: randomUUID(), accessEpoch: 1n, items: [],
+    }, 1n, SCOPE)).rejects.toMatchObject({ code: 'LEDGER_DENIED' });
   });
 });
 
@@ -771,6 +864,12 @@ describe('the append-only manifest protocol resolves slots by attempt (STORE-09/
     const head = await store.readHead();
     expect(head?.payload.phase).toBe('ACTIVE');
     expect(head?.payload.headGeneration).toBe(2);
+
+    // A mirror is temporarily behind while the terminal marker is being published.
+    stand.state.objects.delete(`${COMMERCIAL_BUCKET}/${KEY_PREFIX}/witness-manifests/gen-000003-ABORTED.json`);
+    await expect(store.readHead()).rejects.toMatchObject({ code: 'CLOUD_WITNESS_UNAVAILABLE' });
+    expect(await store.repairMirrors()).toBe(1);
+    expect((await store.readHead())?.payload.headGeneration).toBe(2);
   });
 
   it('does not fall back to the unsuffixed PENDING of a closed attempt', async () => {

@@ -260,11 +260,14 @@ export function renderMaxMarkdown(value: FormattedText): string {
       case 'code':
         rendered += `\`${escaped}\``;
         break;
-      case 'link':
-        rendered += `[${escaped}](${span.url})`;
+      case 'link': {
+        const safeUrl = span.url.replaceAll('(', '%28').replaceAll(')', '%29');
+        rendered += `[${escaped}](${safeUrl})`;
         break;
+      }
     }
   }
+  if (rendered.length > MAX_RENDERED_TEXT_LENGTH) { throw new TypographyError('TOO_LONG'); }
   return rendered;
 }
 

@@ -230,6 +230,7 @@ BEGIN
             AND received_at <= v_cutoff - p_pii_ttl
           ORDER BY received_at ASC
           LIMIT 500
+          FOR UPDATE SKIP LOCKED
      );
     GET DIAGNOSTICS v_scrubbed = ROW_COUNT;
 
@@ -241,6 +242,7 @@ BEGIN
                  OR (proof_method IS NULL AND sender_link_kind IS NULL AND text_key_id IS NULL))
           ORDER BY received_at ASC
           LIMIT 500
+          FOR UPDATE SKIP LOCKED
      );
     GET DIAGNOSTICS v_deleted = ROW_COUNT;
 
@@ -250,6 +252,7 @@ BEGIN
          SELECT token FROM foundation.channel_ui_actions
           WHERE expires_at <= v_cutoff - interval '1 day'
           ORDER BY expires_at ASC LIMIT 500
+          FOR UPDATE SKIP LOCKED
      );
     DELETE FROM foundation.channel_intake_builder_states
      WHERE id IN (
@@ -257,6 +260,7 @@ BEGIN
           WHERE expires_at <= v_cutoff
              OR (submitted_at IS NOT NULL AND submitted_at <= v_cutoff - interval '7 days')
           ORDER BY updated_at ASC LIMIT 500
+          FOR UPDATE SKIP LOCKED
      );
 
     RETURN QUERY SELECT v_scrubbed, v_deleted;

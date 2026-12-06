@@ -25,6 +25,7 @@ import type { CloudWitnessConfig } from './config.js';
 import { bootstrapTargetOf, configurationDigest } from './config.js';
 import type { CloudWitnessSecretFingerprint } from './config.js';
 import { refuse } from './errors.js';
+import { DurableStoreError } from './durable-store.js';
 import type { CloudWitnessManifestPort } from './manifest-store.js';
 import { manifestGeneration } from './manifest-store.js';
 import type { CloudWitnessManifestGeneration, CloudWitnessManifestPayload, CloudWitnessProfileCode } from './types.js';
@@ -429,7 +430,8 @@ export interface WitnessClientResolver {
 
 export class CloudWitnessAdminService {
   constructor(private readonly config: CloudWitnessConfig, private readonly manifest: CloudWitnessManifestPort,
-    private readonly resolver: WitnessClientResolver, private readonly logger?: WitnessLogger) {}
+    private readonly resolver: WitnessClientResolver, private readonly logger?: WitnessLogger,
+    private readonly generationLock?: <T>(fn: () => Promise<T>) => Promise<T>) {}
 
   // -------------------------------------------------------------------------
   // GetCloudWitnessSettings
@@ -576,13 +578,24 @@ export class CloudWitnessAdminService {
   /** Phase B — the S3 round trip, performed OUTSIDE every database transaction. */
   async probeBucket(plan: ProbePlan & { readonly kind: 'probe' }): Promise<BucketProbeResult> {
     const { revision, probeId } = plan;
-    const client = this.resolver.clientFor({ profileCode: revision.profile_code, endpoint: revision.endpoint,
-      region: revision.region, secretRef: revision.secret_ref });
+    const description = this.credentialDescription(revision);
+    const client = this.matchesCredential(revision) ? this.resolver.clientFor(description) : undefined;
     const result = client === undefined
       ? { ok: false as const, reasonCode: 'CONNECT_FAILED' }
       : await probeWitnessBucket(client, this.config, revision.bucket, revision.key_prefix, probeId, this.logger);
     if (!result.ok) { this.logger?.event('cloud_witness_probe_failed'); }
     return result;
+  }
+
+  private credentialDescription(revision: RevisionRow) {
+    return { profileCode: revision.profile_code, endpoint: revision.endpoint, region: revision.region,
+      bucket: revision.bucket, keyPrefix: revision.key_prefix, secretRef: revision.secret_ref };
+  }
+
+  private matchesCredential(revision: RevisionRow): boolean {
+    const description = this.credentialDescription(revision);
+    const fingerprint = this.resolver.fingerprintFor(description);
+    return fingerprint !== undefined && configurationDigest(description, fingerprint) === revision.configuration_digest;
   }
 
   /**
@@ -687,8 +700,14 @@ export class CloudWitnessAdminService {
    * acquired BEFORE any database transaction and released AFTER the ACTIVE manifest is
    * written. Two concurrent switches therefore cannot interleave their phases.
    */
-  manifestLock<T>(fn: () => Promise<T>): Promise<T> {
-    return this.manifest.serialize(fn);
+  async manifestLock<T>(fn: () => Promise<T>): Promise<T> {
+    try {
+      return await this.manifest.serialize(() => this.generationLock === undefined
+        ? fn() : this.generationLock(fn));
+    } catch (error) {
+      if (error instanceof DurableStoreError) { return refuse('CLOUD_WITNESS_UNAVAILABLE'); }
+      throw error;
+    }
   }
 
   /**
@@ -745,12 +764,20 @@ export class CloudWitnessAdminService {
          ORDER BY probed_at DESC, id DESC LIMIT 1`, [target.id, target.configuration_digest])).rows[0];
     if (probe === undefined || probe.status !== 'PASS') { return refuse('CLOUD_WITNESS_PROBE_REQUIRED'); }
     if (!probe.fresh) { return refuse('CLOUD_WITNESS_PROBE_EXPIRED'); }
+    // Domain 409 check for rotated secret material precedes 412 If-Match (§4.3); missing
+    // runtime secret material or unconfigured bootstrap target stays 503 after 412.
+    const description = this.credentialDescription(target);
+    const fingerprint = this.resolver.fingerprintFor(description);
+    if (fingerprint !== undefined
+      && configurationDigest(description, fingerprint) !== target.configuration_digest) {
+      return refuse('CLOUD_WITNESS_PROBE_REQUIRED');
+    }
     // 412 only after the replay check: a retried command never fails on a moved version.
     if (ifMatchVersion !== state.rowVersion) { return refuse('CLOUD_WITNESS_VERSION_CONFLICT'); }
     // The target profile MUST be in the static bootstrap registry, otherwise the signed
     // manifest could never be mirrored and recovered.
     const bootstrap = bootstrapTargetOf(this.config, target.profile_code);
-    if (bootstrap === undefined) { return refuse('CLOUD_WITNESS_UNAVAILABLE'); }
+    if (bootstrap === undefined || fingerprint === undefined) { return refuse('CLOUD_WITNESS_UNAVAILABLE'); }
     const nextGeneration = state.activeGeneration + 1;
     const generations = await this.cumulativeGenerations(client, nextGeneration, target);
     // §3.3/§5(2): a slot whose previous attempt was ABORTED is reopened with a NEW immutable
@@ -796,7 +823,21 @@ export class CloudWitnessAdminService {
    */
   async finishSwitch(result: SwitchResult,
     resolution?: SwitchPendingResolution): Promise<SwitchOutcome> {
-    if (!result.manifestWritten) { return result.outcome; }
+    if (!result.manifestWritten) {
+      if (result.outcome.activeGeneration >= 2 && !(await this.manifest.hasActive(result.outcome.activeGeneration))) {
+        if (resolution === undefined) { return refuse('CLOUD_WITNESS_UNAVAILABLE'); }
+        try {
+          await this.reconcilePending(resolution.generationInDb, resolution.contourPrefixesEmpty);
+        } catch {
+          return refuse('CLOUD_WITNESS_UNAVAILABLE');
+        }
+        if (!(await this.manifest.hasActive(result.outcome.activeGeneration))) {
+          return refuse('CLOUD_WITNESS_UNAVAILABLE');
+        }
+        this.logger?.event('cloud_witness_profile_switched');
+      }
+      return result.outcome;
+    }
     const active: CloudWitnessManifestPayload = { ...result.payload, phase: 'ACTIVE' };
     try {
       await this.manifest.write('ACTIVE', active);

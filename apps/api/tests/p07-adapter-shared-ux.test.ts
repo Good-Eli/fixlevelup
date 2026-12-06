@@ -18,7 +18,13 @@
  * Всё детерминировано: время инъектируется, таймеры коалесцера — фейковые,
  * сети и БД нет.
  */
-import { describe, expect, it } from 'vitest';
+import { decodeP07ChannelContext, decodeP07ChannelForm } from '@fixlevelup/p03-contracts/p07';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  MAX_CAPABILITIES,
+  TELEGRAM_CAPABILITIES,
+  VK_CAPABILITIES,
+} from '../src/channels/shared/ports.js';
 import type {
   ExistingLivingCardRef,
   LivingCardCapabilities,
@@ -68,6 +74,7 @@ import {
 } from '../src/channels/shared/typography.js';
 import {
   INTAKE_STEP_CODES,
+  IntakeWizardEngine,
   IntakeWizardError,
   OPTIONAL_DETAILS_LABEL,
   advanceIntakeWizard,
@@ -75,7 +82,6 @@ import {
   createIntakeBuilderDraftState,
   intakeStepRequiredQuestions,
   matchCatalogLiveSearch,
-  missingRequiredAnswers,
   photoCounterLabel,
   toChannelSubmission,
 } from '../src/channels/shared/intake-wizard.js';
@@ -83,6 +89,7 @@ import type { IntakeBuilderDraftState } from '../src/channels/shared/intake-wiza
 import {
   DEFAULT_EXPRESS_THRESHOLD_MINUTES,
   ESTIMATE_NEUTRAL_TEXT,
+  EstimatePreviewError,
   calculateIntakeEstimatePreview,
   formatRubMinor,
 } from '../src/channels/shared/estimate-preview.js';
@@ -101,40 +108,17 @@ const CONNECTION_ID = '018f0000-0000-7000-8000-000000000001';
 const CHAT_ADDRESS = '9000000001';
 const CITY_ID = '018f0000-0000-7000-8000-0000000000c1';
 const CATEGORY_ID = '018f0000-0000-7000-8000-0000000000c2';
+const BRAND_ID = '018f0000-0000-7000-8000-0000000000b1';
+const CONSENT = {
+  documentVersionId: '018f0000-0000-7000-8000-0000000000d1',
+  evidenceRef: '018f0000-0000-7000-8000-0000000000e1',
+};
 const FAULT_CHEAP = '018f0000-0000-7000-8000-0000000000f1';
 const FAULT_EXPENSIVE = '018f0000-0000-7000-8000-0000000000f2';
 
-const TG_CAPS: LivingCardCapabilities = Object.freeze({
-  supportsRichBlocks: true,
-  supportsCompactTable: true,
-  supportsExpandableBlocks: true,
-  supportsCopyButton: true,
-  supportsButtonStyles: true,
-  supportsInPlaceEdit: true,
-  editWindowSeconds: null,
-  maxButtonsPerRow: 8,
-  maxRows: null,
-  maxTotalButtons: null,
-  maxCallbackDataBytes: 64,
-});
-
-const VK_CAPS: LivingCardCapabilities = Object.freeze({
-  ...TG_CAPS,
-  supportsRichBlocks: false,
-  editWindowSeconds: 86_400,
-  maxButtonsPerRow: 5,
-  maxRows: 6,
-  maxTotalButtons: 10,
-  maxCallbackDataBytes: 255,
-});
-
-const MAX_CAPS: LivingCardCapabilities = Object.freeze({
-  ...TG_CAPS,
-  supportsCopyButton: false,
-  maxButtonsPerRow: 7,
-  maxRows: 30,
-  maxCallbackDataBytes: 1024,
-});
+const TG_CAPS: LivingCardCapabilities = TELEGRAM_CAPABILITIES;
+const VK_CAPS: LivingCardCapabilities = VK_CAPABILITIES;
+const MAX_CAPS: LivingCardCapabilities = MAX_CAPABILITIES;
 
 function capsFor(provider: 'TG' | 'VK' | 'MAX'): LivingCardCapabilities {
   return provider === 'TG' ? TG_CAPS : provider === 'VK' ? VK_CAPS : MAX_CAPS;
@@ -161,6 +145,10 @@ function menuScreen(): LivingCardScreen {
     buttons: [[{ kind: 'CALLBACK', label: 'Мои заявки', actionToken: 'tok-0000000000001', style: 'secondary' }]],
     stateVersion: 4,
   };
+}
+
+function loadMenuScreen(): Promise<LivingCardScreen> {
+  return Promise.resolve(menuScreen());
 }
 
 function contactScreen(): LivingCardScreen {
@@ -274,6 +262,15 @@ function request(overrides?: Partial<LivingCardUpdateRequest>): LivingCardUpdate
 }
 
 describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_CLEANUP (D110)', () => {
+  it('возвращает SEND при первичной отправке', async () => {
+    const { transport } = recordingTransport();
+    const result = await runLivingCardUpdate({
+      store: memoryStore(null).store, renderer: rendererFor('TG'), transport, now: () => NOW,
+      loadCurrentScreen: loadMenuScreen,
+    }, request());
+    expect(result).toMatchObject({ outcome: 'SENT', mode: 'SEND', stateVersion: 1 });
+  });
+
   it('обновляет карточку на месте при клике inline-кнопки', async () => {
     const existing: LivingCardRow = {
       platformMsgId: 'msg-1',
@@ -284,7 +281,7 @@ describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_
     const { transport, log } = recordingTransport();
     const store = memoryStore(existing);
     const result = await runLivingCardUpdate(
-      { store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW },
+      { store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW, loadCurrentScreen: loadMenuScreen },
       request({ trigger: 'CALLBACK' }),
     );
     expect(result.mode).toBe('EDIT');
@@ -294,6 +291,27 @@ describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_
     expect(log.edits[0]?.platformMsgId).toBe('msg-1');
     expect(log.sends).toHaveLength(0);
     expect(log.clearedKeyboards).toEqual([]);
+  });
+
+  it('передаёт в редактирование собственный дедлайн и сохраняет отмену вызывающего', async () => {
+    const deadline = new AbortController();
+    const caller = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    const { transport } = recordingTransport();
+    const edit = vi.spyOn(transport, 'edit');
+    try {
+      await runLivingCardUpdate({
+        store: memoryStore({
+          platformMsgId: 'msg-1', stateVersion: 4, editableUntil: null, screenKind: 'MAIN_MENU',
+        }).store,
+        renderer: rendererFor('TG'), transport, now: () => NOW, loadCurrentScreen: loadMenuScreen,
+      }, request({ signal: caller.signal }));
+      const signal = edit.mock.calls[0]?.[0].signal;
+      expect(timeout).toHaveBeenCalled();
+      expect(signal?.aborted).toBe(false);
+      caller.abort();
+      expect(signal?.aborted).toBe(true);
+    } finally { timeout.mockRestore(); }
   });
 
   it('перевыпускает пульт внизу при сообщении клиента (Anchor-Down Reissue)', async () => {
@@ -306,7 +324,7 @@ describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_
     const { transport, log } = recordingTransport({ platformMsgId: 'msg-bottom' });
     const store = memoryStore(existing);
     const result = await runLivingCardUpdate(
-      { store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW },
+      { store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW, loadCurrentScreen: loadMenuScreen },
       request({ trigger: 'MESSAGE' }),
     );
     expect(result.mode).toBe('REISSUE_WITH_CLEANUP');
@@ -328,7 +346,7 @@ describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_
     const { transport, log } = recordingTransport({ platformMsgId: 'max-new' });
     const store = memoryStore(existing);
     const result = await runLivingCardUpdate(
-      { store: store.store, renderer: rendererFor('MAX'), transport, now: () => NOW },
+      { store: store.store, renderer: rendererFor('MAX'), transport, now: () => NOW, loadCurrentScreen: loadMenuScreen },
       request({ provider: 'MAX', trigger: 'MESSAGE' }),
     );
     expect(result.mode).toBe('REISSUE_WITH_CLEANUP');
@@ -345,7 +363,7 @@ describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_
     const { transport, log } = recordingTransport({ platformMsgId: 'tg-contact' });
     const store = memoryStore(existing);
     const result = await runLivingCardUpdate(
-      { store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW },
+      { store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW, loadCurrentScreen: loadMenuScreen },
       request({ trigger: 'CONTACT', screen: contactScreen() }),
     );
     expect(screenHasRequestContact(contactScreen())).toBe(true);
@@ -383,6 +401,30 @@ describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_
     expect(editableUntilFor(MAX_CAPS, NOW)).toBeNull();
   });
 
+  it('не продлевает окно VK при редактировании существующего сообщения', async () => {
+    const { transport } = recordingTransport();
+    const editableUntil = '2026-12-05T09:00:01.000Z';
+    const store = memoryStore({ platformMsgId: 'vk-1', stateVersion: 4, editableUntil, screenKind: 'MAIN_MENU' });
+    const result = await runLivingCardUpdate({
+      store: store.store, renderer: rendererFor('VK'), transport, now: () => NOW, loadCurrentScreen: loadMenuScreen,
+    }, request({ provider: 'VK' }));
+    expect(result.mode).toBe('EDIT');
+    expect(store.row()?.editableUntil).toBe(editableUntil);
+  });
+
+  it('восстанавливает удалённый пульт из актуального экрана', async () => {
+    const { transport, log } = recordingTransport({ failEdit: new StaleError('MESSAGE_NOT_FOUND') });
+    const store = memoryStore({ platformMsgId: 'deleted', stateVersion: 4, editableUntil: null, screenKind: 'MAIN_MENU' });
+    const currentScreen: LivingCardScreen = { ...menuScreen(), kind: 'HELP', stateVersion: 5 };
+    const result = await runLivingCardUpdate({
+      store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW,
+      loadCurrentScreen: () => Promise.resolve(currentScreen),
+    }, request({ actionToken: 'tok-stale' }));
+    expect(result).toMatchObject({ outcome: 'REFRESHED', mode: 'REISSUE_WITH_CLEANUP', platformMsgId: 'msg-new-1' });
+    expect(log.sends[0]?.payload).toMatchObject({ kind: 'HELP', version: 5 });
+    expect(store.row()?.screenKind).toBe('HELP');
+  });
+
   it('показывает нейтральный тост «Экран обновлён» на устаревшем токене и перерисовывает экран', async () => {
     const existing: LivingCardRow = {
       platformMsgId: 'msg-stale',
@@ -393,7 +435,7 @@ describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_
     const { transport, log } = recordingTransport({ failEdit: new StaleError('TOKEN_STALE'), failEditTimes: 1 });
     const store = memoryStore(existing);
     const result = await runLivingCardUpdate(
-      { store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW },
+      { store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW, loadCurrentScreen: loadMenuScreen },
       request({ actionToken: 'tok-stale', toast: { text: 'Открываю…' } }),
     );
     expect(result.outcome).toBe('REFRESHED');
@@ -412,7 +454,7 @@ describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_
         platformMsgId: 'msg-1', stateVersion: 1, editableUntil: null, screenKind: 'MAIN_MENU',
       });
       const result = await runLivingCardUpdate(
-        { store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW },
+        { store: store.store, renderer: rendererFor('TG'), transport, now: () => NOW, loadCurrentScreen: loadMenuScreen },
         request({ actionToken: 'tok' }),
       );
       expect(result.softRefreshed).toBe(true);
@@ -420,9 +462,24 @@ describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_
     }
   });
 
-  it('держит микро-тост в пределах 400 мс и не превышает бюджет отклика', () => {
+  it('начинает отправку микро-тоста до чтения карточки с бюджетом 400 мс', async () => {
     expect(MICRO_TOAST_MAX_LATENCY_MS).toBe(400);
-    expect(MICRO_TOAST_MAX_LATENCY_MS).toBeLessThanOrEqual(400);
+    const { transport, log } = recordingTransport();
+    const { store } = memoryStore(null);
+    const result = await runLivingCardUpdate({
+      store: {
+        ...store,
+        readCard(connectionId, chatAddress) {
+          expect(log.answers.map((answer) => answer.text)).toEqual(['Готово']);
+          return store.readCard(connectionId, chatAddress);
+        },
+      },
+      renderer: rendererFor('TG'),
+      transport,
+      now: () => NOW,
+      loadCurrentScreen: loadMenuScreen,
+    }, request({ actionToken: 'tok-toast', toast: { text: 'Готово' } }));
+    expect(result.outcome).toBe('SENT');
   });
 
   it('отдаёт ровно один яркий акцент и плоский список кнопок экрана', () => {
@@ -433,6 +490,7 @@ describe('P07-ADAPTER-CORE §8.6 · живой пульт: EDIT vs REISSUE_WITH_
       store: memoryStore(null).store,
       renderer: rendererFor('TG'),
       transport: recordingTransport().transport,
+      loadCurrentScreen: loadMenuScreen,
       now: () => NOW,
     });
     expect(runner).toBeInstanceOf(LivingCardRunner);
@@ -619,6 +677,9 @@ describe('P07-ADAPTER-CORE §8.6 · типографика (D111)', () => {
     }
     expect(() => link('x', 'javascript:alert(1)')).toThrow(TypographyError);
     expect(() => renderMaxMarkdown([link('x', 'https://ok.example')])).not.toThrow();
+    expect(renderMaxMarkdown([link('wiki', 'https://example.test/a_(b)')]))
+      .toBe('[wiki](https://example.test/a_%28b%29)');
+    expect(() => renderMaxMarkdown([bold('x'.repeat(4096))])).toThrow(TypographyError);
   });
 });
 
@@ -626,7 +687,7 @@ describe('P07-ADAPTER-CORE §8.6 · конструктор А2: 3 карточк
   function filledState(): IntakeBuilderDraftState {
     let state = createIntakeBuilderDraftState({ connectionId: CONNECTION_ID, subject: CHAT_ADDRESS });
     state = advanceIntakeWizard(state, { type: 'SELECT_CATEGORY', categoryId: CATEGORY_ID }).state;
-    state = advanceIntakeWizard(state, { type: 'SELECT_BRAND', brandId: 'brand-bosch' }).state;
+    state = advanceIntakeWizard(state, { type: 'SELECT_BRAND', brandId: BRAND_ID }).state;
     state = advanceIntakeWizard(state, { type: 'NEXT' }).state;
     state = advanceIntakeWizard(state, { type: 'TOGGLE_FAULT', faultId: FAULT_EXPENSIVE }).state;
     state = advanceIntakeWizard(state, { type: 'NEXT' }).state;
@@ -651,13 +712,20 @@ describe('P07-ADAPTER-CORE §8.6 · конструктор А2: 3 карточк
     expect(OPTIONAL_DETAILS_LABEL).toBe('➕ Добавить детали (по желанию)');
   });
 
-  it('не пропускает шаг без обязательных ответов', () => {
-    const state = createIntakeBuilderDraftState({ connectionId: CONNECTION_ID, subject: CHAT_ADDRESS });
-    const result = advanceIntakeWizard(state, { type: 'NEXT' });
-    expect(result.advanced).toBe(false);
-    expect(result.missingRequired).toEqual(['CATEGORY', 'BRAND']);
-    expect(result.stepCode).toBe('CARD_1_APPLIANCE');
-    expect(missingRequiredAnswers(state)).toEqual(['CATEGORY', 'BRAND']);
+  it('проверяет обязательные ответы между последовательными действиями и сохраняет рост версии после сброса', () => {
+    const engine = new IntakeWizardEngine(createIntakeBuilderDraftState({
+      connectionId: CONNECTION_ID, subject: CHAT_ADDRESS,
+    }));
+    expect(engine.advance({ type: 'NEXT' })).toMatchObject({
+      advanced: false, stepCode: 'CARD_1_APPLIANCE', missingRequired: ['CATEGORY', 'BRAND'],
+    });
+    engine.advance({ type: 'SELECT_CATEGORY', categoryId: CATEGORY_ID });
+    engine.advance({ type: 'SELECT_BRAND', brandId: BRAND_ID });
+    expect(engine.advance({ type: 'NEXT' }).stepCode).toBe('CARD_2_FAULT');
+    const version = engine.current.stateVersion;
+    engine.advance({ type: 'RESET' });
+    expect(engine.current).toMatchObject({ stepCode: 'CARD_1_APPLIANCE', stateVersion: version + 1 });
+    expect(engine.missingRequired()).toEqual(['CATEGORY', 'BRAND']);
   });
 
   it('проходит 3 карточки и доходит до Превью', () => {
@@ -714,6 +782,9 @@ describe('P07-ADAPTER-CORE §8.6 · конструктор А2: 3 карточк
     expect(other.from).toBe('2026-12-15T09:00:00.000Z');
     expect(() => buildVisitWindow({ now: NOW, timeZone: 'Europe/Moscow', day: 'OTHER', slot: 'DAY' }))
       .toThrow(IntakeWizardError);
+    expect(() => buildVisitWindow({
+      now: NOW, timeZone: 'Europe/Moscow', day: 'OTHER', slot: 'DAY', otherDate: '2026-02-30',
+    })).toThrow(IntakeWizardError);
   });
 
   it('отклоняет окно длиннее 8 ч и без .000Z', () => {
@@ -726,12 +797,20 @@ describe('P07-ADAPTER-CORE §8.6 · конструктор А2: 3 карточк
       type: 'SET_VISIT_WINDOW',
       window: { from: '2026-12-05T05:00:00.000Z', to: '2026-12-05T14:00:00.000Z' },
     })).toThrow(IntakeWizardError);
+    expect(() => advanceIntakeWizard(state, {
+      type: 'SET_VISIT_WINDOW',
+      window: { from: '2026-12-05T05:00:00.100Z', to: '2026-12-05T11:00:00.000Z' },
+    })).toThrow(IntakeWizardError);
     state = advanceIntakeWizard(state, {
       type: 'SET_VISIT_WINDOW',
       window: { from: '2026-12-05T05:00:00.000Z', to: '2026-12-05T11:00:00.000Z' },
     }).state;
     expect(state.visit.windows).toHaveLength(1);
     expect(state.visit.windows[0]?.to.endsWith('.000Z')).toBe(true);
+    expect(() => advanceIntakeWizard(state, {
+      type: 'SET_VISIT_WINDOW',
+      window: { from: '2026-12-05T10:00:00.000Z', to: '2026-12-05T12:00:00.000Z' },
+    })).toThrow(IntakeWizardError);
   });
 
   it('маппит DTO без cityId/name: город из SINGLE_CITY, имя — в displayName', () => {
@@ -741,7 +820,7 @@ describe('P07-ADAPTER-CORE §8.6 · конструктор А2: 3 карточк
     const mapped = toChannelSubmission(state, {
       provider: 'TG',
       environment: 'SYNTHETIC',
-      consent: { documentVersionId: 'doc-1', evidenceRef: 'ev-1' },
+      consent: CONSENT,
     });
     const formRecord = mapped.form as unknown as Record<string, unknown>;
     const addressRecord = mapped.form.address as unknown as Record<string, unknown>;
@@ -754,10 +833,22 @@ describe('P07-ADAPTER-CORE §8.6 · конструктор А2: 3 карточк
     expect(mapped.context.subject).toBe(CHAT_ADDRESS);
     expect(mapped.form.address).toEqual({ street: 'ул. Ленина', building: '1', apartment: '12' });
     expect(mapped.form.appliance.categoryId).toBe(CATEGORY_ID);
-    expect(mapped.form.appliance.brandId).toBe('brand-bosch');
+    expect(mapped.form.appliance.brandId).toBe(BRAND_ID);
     expect(mapped.form.fault.faultIds).toEqual([FAULT_EXPENSIVE]);
     expect(mapped.form.noCall).toBe(false);
-    expect(mapped.form.consent).toEqual({ documentVersionId: 'doc-1', evidenceRef: 'ev-1' });
+    expect(mapped.form.consent).toEqual(CONSENT);
+    expect(decodeP07ChannelForm(mapped.form)).toEqual(mapped.form);
+    expect(decodeP07ChannelContext(mapped.context)).toEqual(mapped.context);
+  });
+
+  it('отклоняет значение, которое не примет доменный декодер', () => {
+    const state = filledState();
+    expect(() => advanceIntakeWizard(state, { type: 'SET_DISPLAY_NAME', displayName: '🟢'.repeat(101) }))
+      .toThrow(IntakeWizardError);
+    expect(() => toChannelSubmission(state, {
+      provider: 'TG', environment: 'SYNTHETIC',
+      consent: { documentVersionId: CONSENT.documentVersionId, evidenceRef: CONSENT.documentVersionId },
+    })).toThrow(IntakeWizardError);
   });
 
   it('опускает brandId при «Другой бренд» и пишет текст в modelText', () => {
@@ -772,7 +863,7 @@ describe('P07-ADAPTER-CORE §8.6 · конструктор А2: 3 карточк
     const mapped = toChannelSubmission(state, {
       provider: 'MAX',
       environment: 'SYNTHETIC',
-      consent: { documentVersionId: 'doc-1', evidenceRef: 'ev-1' },
+      consent: CONSENT,
     });
     expect(mapped.form.appliance.brandId).toBeUndefined();
     expect(mapped.form.appliance.modelText).toBe('Bork');
@@ -785,7 +876,7 @@ describe('P07-ADAPTER-CORE §8.6 · конструктор А2: 3 карточк
     expect(() => toChannelSubmission(empty, {
       provider: 'TG',
       environment: 'SYNTHETIC',
-      consent: { documentVersionId: 'doc-1', evidenceRef: 'ev-1' },
+      consent: CONSENT,
     })).toThrow(IntakeWizardError);
   });
 });
@@ -969,6 +1060,25 @@ describe('P07-ADAPTER-CORE §8.6 · ориентир цены и плашки (D
     expect(nightResult.maxMinor).toBe(220_000);
   });
 
+  it('учитывает неполную минуту внутри тарифа и исключает минуты, пропущенные переводом часов', () => {
+    const evening = rule({ id: 'rv-e', ruleId: 'r-e', kind: 'EVENING', fixedMinor: 5_000,
+      startMinute: 18 * 60, endMinute: 19 * 60, wrapsMidnight: false });
+    const estimates = [estimate({ seriesId: 's', minMinor: 10_000, maxMinor: 20_000,
+      validFrom: '2026-01-01T00:00:00.000Z' })];
+    const endsBefore = [{ from: '2026-12-05T14:59:30.000Z', to: '2026-12-05T15:00:00.000Z' }];
+    const endsInside = [{ from: '2026-12-05T14:59:30.000Z', to: '2026-12-05T15:00:30.000Z' }];
+    const pricing = { estimates, rules: [evening] };
+    expect(calculateIntakeEstimatePreview(baseInput({ ...pricing, visitWindows: endsBefore })).badges).toEqual([]);
+    expect(calculateIntakeEstimatePreview(baseInput({ ...pricing, visitWindows: endsInside })).badges).toEqual(['EVENING']);
+    const skippedHour = rule({ id: 'rv-n', ruleId: 'r-n', kind: 'NIGHT', fixedMinor: 5_000,
+      startMinute: 120, endMinute: 180, wrapsMidnight: false, validFrom: '2026-01-01T00:00:00.000Z' });
+    const springForward = calculateIntakeEstimatePreview(baseInput({
+      cityTimeZone: 'Europe/Berlin', now: new Date('2026-03-29T00:00:00.000Z'), estimates, rules: [skippedHour],
+      visitWindows: [{ from: '2026-03-29T00:55:00.000Z', to: '2026-03-29T01:05:00.000Z' }],
+    }));
+    expect(springForward.badges).toEqual([]);
+  });
+
   it('начисляет FIXED и RATE надбавки на обе границы с min_delta/max_delta', () => {
     const fixed = rule({
       id: 'rv-f', ruleId: 'r-f', kind: 'EVENING', fixedMinor: 10_000, maxDelta: 15_000,
@@ -982,6 +1092,7 @@ describe('P07-ADAPTER-CORE §8.6 · ориентир цены и плашки (D
       faultIds: [FAULT_EXPENSIVE],
       estimates: [estimate({ seriesId: 's', faultId: FAULT_EXPENSIVE, minMinor: 100_000, maxMinor: 200_000 })],
       rules: [fixed, rate],
+      compatibilities: [{ leftRuleId: fixed.ruleId, rightRuleId: rate.ruleId }],
       visitWindows: [
         { from: '2026-12-05T16:00:00.000Z', to: '2026-12-05T17:00:00.000Z' },
         { from: '2026-12-05T20:30:00.000Z', to: '2026-12-05T22:00:00.000Z' },
@@ -994,6 +1105,105 @@ describe('P07-ADAPTER-CORE §8.6 · ориентир цены и плашки (D
     expect(result.minMinor).toBe(115_000);
     expect(result.maxMinor).toBe(220_000);
     expect(result.appliedRuleIds).toEqual(['rv-f', 'rv-r']);
+  });
+
+  it('трактует minBase/maxBase как пороги применимости (0 при выходе за границы, без clamping)', () => {
+    const rate = rule({
+      id: 'rv-rate-bound', ruleId: 'r-rate-bound', kind: 'NIGHT', method: 'RATE', rateBps: 1000,
+      minBase: 150_000, maxBase: 250_000, startMinute: 23 * 60, endMinute: 6 * 60, wrapsMidnight: true,
+    });
+    const fixed = rule({
+      id: 'rv-fixed-bound', ruleId: 'r-fixed-bound', kind: 'EVENING', method: 'FIXED', fixedMinor: 30_000,
+      minBase: 150_000, maxBase: 250_000, startMinute: 18 * 60, endMinute: 23 * 60, wrapsMidnight: false,
+    });
+    // minMinor=100_000 (< minBase 150_000 -> 0), maxMinor=200_000 (в [150_000, 250_000] -> начисляется)
+    const partial = calculateIntakeEstimatePreview(baseInput({
+      faultIds: [FAULT_EXPENSIVE],
+      estimates: [estimate({ seriesId: 's', faultId: FAULT_EXPENSIVE, minMinor: 100_000, maxMinor: 200_000 })],
+      rules: [rate, fixed],
+      compatibilities: [{ leftRuleId: rate.ruleId, rightRuleId: fixed.ruleId }],
+      visitWindows: [
+        { from: '2026-12-05T16:00:00.000Z', to: '2026-12-05T17:00:00.000Z' },
+        { from: '2026-12-05T20:30:00.000Z', to: '2026-12-05T22:00:00.000Z' },
+      ],
+    }));
+    expect(partial.surcharge).toEqual({ minMinor: 0, maxMinor: 50_000 });
+    expect(partial.minMinor).toBe(100_000);
+    expect(partial.maxMinor).toBe(250_000);
+
+    // maxMinor=300_000 (> maxBase 250_000 -> 0 для обеих границ)
+    const aboveMax = calculateIntakeEstimatePreview(baseInput({
+      faultIds: [FAULT_EXPENSIVE],
+      estimates: [estimate({ seriesId: 's', faultId: FAULT_EXPENSIVE, minMinor: 100_000, maxMinor: 300_000 })],
+      rules: [rate, fixed],
+      compatibilities: [{ leftRuleId: rate.ruleId, rightRuleId: fixed.ruleId }],
+      visitWindows: [
+        { from: '2026-12-05T16:00:00.000Z', to: '2026-12-05T17:00:00.000Z' },
+        { from: '2026-12-05T20:30:00.000Z', to: '2026-12-05T22:00:00.000Z' },
+      ],
+    }));
+    expect(aboveMax.surcharge).toEqual({ minMinor: 0, maxMinor: 0 });
+
+    // Не переворачивает вилку (minMinor <= maxMinor), когда maxBase отсекает надбавку на верхней границе:
+    const splitMaxBase = calculateIntakeEstimatePreview(baseInput({
+      faultIds: [FAULT_EXPENSIVE],
+      estimates: [estimate({ seriesId: 's', faultId: FAULT_EXPENSIVE, minMinor: 100_000, maxMinor: 120_000 })],
+      rules: [rule({
+        id: 'rv-split', ruleId: 'r-split', kind: 'EVENING', method: 'FIXED', fixedMinor: 50_000,
+        maxBase: 110_000, startMinute: 18 * 60, endMinute: 23 * 60, wrapsMidnight: false,
+      })],
+      visitWindows: [{ from: '2026-12-05T16:00:00.000Z', to: '2026-12-05T17:00:00.000Z' }],
+    }));
+    expect(Number(splitMaxBase.minMinor)).toBeLessThanOrEqual(Number(splitMaxBase.maxMinor));
+
+    // Покомпонентное округление по правилам (как в P04) и учёт DST fall-back для NIGHT:
+    const dstNight = calculateIntakeEstimatePreview(baseInput({
+      cityTimeZone: 'Europe/Berlin',
+      now: new Date('2026-10-24T12:00:00.000Z'),
+      faultIds: [FAULT_EXPENSIVE],
+      estimates: [estimate({
+        seriesId: 's', faultId: FAULT_EXPENSIVE, minMinor: 101, maxMinor: 101,
+        validFrom: '2026-01-01T00:00:00.000Z',
+      })],
+      policy: { ...policy, validFrom: '2026-01-01T00:00:00.000Z', roundingMode: 'HALF_UP' },
+      rules: [
+        rule({
+          id: 'rv-n', ruleId: 'r-n', kind: 'NIGHT', method: 'RATE', rateBps: 5000,
+          startMinute: 0, endMinute: 6 * 60, wrapsMidnight: false, validFrom: '2026-01-01T00:00:00.000Z',
+        }),
+        rule({
+          id: 'rv-x', ruleId: 'r-x', kind: 'EXPRESS', method: 'RATE', rateBps: 5000,
+          validFrom: '2026-01-01T00:00:00.000Z',
+        }),
+      ],
+      compatibilities: [{ leftRuleId: 'r-n', rightRuleId: 'r-x' }],
+      asSoonAsPossible: false,
+      // 2026-10-25 00:30Z..01:15Z в Europe/Berlin — переход CEST->CET (02:30 -> 02:15 на тех же сутках).
+      visitWindows: [{ from: '2026-10-25T00:30:00.000Z', to: '2026-10-25T01:15:00.000Z' }],
+    }));
+    expect(dstNight.badges).toContain('NIGHT');
+
+    // Две независимые RATE 50% на базе 101 при HALF_UP дают 51 + 51 = 102 (итого 203), а не 101:
+    const perRuleHalfUp = calculateIntakeEstimatePreview(baseInput({
+      policy: { ...policy, roundingMode: 'HALF_UP' },
+      faultIds: [FAULT_EXPENSIVE],
+      estimates: [estimate({ seriesId: 's', faultId: FAULT_EXPENSIVE, minMinor: 101, maxMinor: 101 })],
+      rules: [
+        rule({ id: 'rv-1', ruleId: 'r-1', kind: 'EXPRESS', method: 'RATE', rateBps: 5000 }),
+        rule({
+          id: 'rv-2', ruleId: 'r-2', kind: 'EVENING', method: 'RATE', rateBps: 5000,
+          startMinute: 18 * 60, endMinute: 23 * 60, wrapsMidnight: false,
+        }),
+      ],
+      compatibilities: [{ leftRuleId: 'r-1', rightRuleId: 'r-2' }],
+      asSoonAsPossible: true,
+      visitWindows: [{ from: '2026-12-05T16:00:00.000Z', to: '2026-12-05T17:00:00.000Z' }],
+    }));
+    expect(perRuleHalfUp.surcharge).toEqual({ minMinor: 102, maxMinor: 102 });
+    expect(perRuleHalfUp.minMinor).toBe(203);
+
+    expect(() => calculateIntakeEstimatePreview(baseInput({ cityTimeZone: 'Invalid/Zone' })))
+      .toThrow(EstimatePreviewError);
   });
 
   it('уважает price_rule_scopes и приоритеты правил', () => {
@@ -1058,6 +1268,19 @@ describe('P07-ADAPTER-CORE §8.6 · ориентир цены и плашки (D
     }));
     expect(result.badges).toEqual(['EVENING']);
     expect(result.appliedRuleIds).toEqual(['rv-evening']);
+    const withoutPairs = calculateIntakeEstimatePreview(baseInput({
+      faultIds: [FAULT_EXPENSIVE], estimates,
+      asSoonAsPossible: true,
+      visitWindows: [{ from: '2026-12-05T16:00:00.000Z', to: '2026-12-05T17:00:00.000Z' }],
+      rules: [
+        rule({ id: 'rv-express', ruleId: 'r-express', kind: 'EXPRESS', fixedMinor: 20_000 }),
+        rule({
+          id: 'rv-evening', ruleId: 'r-evening', kind: 'EVENING', fixedMinor: 10_000,
+          startMinute: 18 * 60, endMinute: 23 * 60, wrapsMidnight: false,
+        }),
+      ],
+    }));
+    expect(withoutPairs.badges).toEqual(['EVENING']);
   });
 
   it('округляет DOWN и HALF_UP по политике города', () => {
@@ -1071,6 +1294,17 @@ describe('P07-ADAPTER-CORE §8.6 · ориентир цены и плашки (D
     // 100 001 * 0.0001 = 10.0001 → HALF_UP → 10.
     expect(halfUp.surcharge.minMinor).toBe(10);
     expect(halfUp.minMinor).toBe(100_011);
+    const wide = calculateIntakeEstimatePreview(baseInput({
+      faultIds: [FAULT_EXPENSIVE],
+      estimates: [estimate({
+        seriesId: 's', faultId: FAULT_EXPENSIVE, minMinor: '9223372036854775806', maxMinor: '9223372036854775807',
+      })],
+      rules: [rule({ id: 'rv', ruleId: 'r', kind: 'EXPRESS', method: 'RATE', rateBps: 10_000 })],
+      asSoonAsPossible: true,
+    }));
+    expect(wide.surcharge).toEqual({ minMinor: '9223372036854775806', maxMinor: '9223372036854775807' });
+    expect(wide.minMinor).toBe('18446744073709551612');
+    expect(wide.maxMinor).toBe('18446744073709551614');
     const down = calculateIntakeEstimatePreview(baseInput({
       policy: { ...policy, roundingMode: 'DOWN' },
       faultIds: [FAULT_EXPENSIVE],
@@ -1154,6 +1388,28 @@ describe('P07-ADAPTER-CORE §8.6 · лимиты раскладки, микро-
       }]],
     };
     expect(livingCardLayoutViolations(okSheet, TG_CAPS)).toEqual([]);
+    const malformedSheet: LivingCardScreen = {
+      ...menuScreen(),
+      buttons: [[{ kind: 'MINI_APP_FILES', label: 'Фото', sheetUrl: 'https://miniapp.example/tg/files#other=value' }]],
+    };
+    expect(livingCardLayoutViolations(malformedSheet, TG_CAPS)).toEqual(['SHEET_URL_FRAGMENT_INVALID']);
+    const notice: LivingCardScreen = {
+      ...menuScreen(),
+      kind: 'MAINTENANCE_STUB',
+      buttons: [[{ kind: 'OPEN_LINK', label: 'Каналы', url: 'https://fixlevelup.example/channels' }]],
+    };
+    expect(livingCardLayoutViolations(notice, TG_CAPS)).toEqual([]);
+    expect(livingCardLayoutViolations({
+      ...notice, buttons: [[{ kind: 'OPEN_LINK', label: 'Каналы', url: 'https://fixlevelup.example/api/channels' }]],
+    }, TG_CAPS)).toEqual(['OPEN_LINK_INVALID']);
+    expect(livingCardLayoutViolations({
+      ...menuScreen(),
+      buttons: [[{ kind: 'OPEN_LINK', label: 'Сайт', url: 'https://fixlevelup.example/help?RequestHandle=abc' }]],
+    }, TG_CAPS)).toEqual(['OPEN_LINK_INVALID']);
+    let longBrandState = createIntakeBuilderDraftState({ connectionId: CONNECTION_ID, subject: CHAT_ADDRESS });
+    longBrandState = advanceIntakeWizard(longBrandState, { type: 'SELECT_OTHER_BRAND', brandText: 'B'.repeat(150) }).state;
+    expect(() => advanceIntakeWizard(longBrandState, { type: 'SET_MODEL_TEXT', modelText: 'M'.repeat(60) }))
+      .toThrow(IntakeWizardError);
   });
 
   it('нормализует микро-тост до одной строки и 90 символов UTF-16', () => {

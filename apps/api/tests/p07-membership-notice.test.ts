@@ -396,13 +396,15 @@ p07DatabaseIntegration('P07-04a · membership_notices, outbox, ackMembershipNoti
     expect(freshRow?.state).toBe('PENDING');
   });
 
+  let directNoticePhoneSeq = 1000;
   async function seedRemovedNoticeDirect(options?: { readonly ageHours?: number; readonly revokeBinding?: boolean }) {
     const audit = createHistoryAudit(fixture.runtime);
     const invPorts = { ring, keySlots, gate, audit, journal, activityPolicy: () => DEFAULT_ACTIVITY_POLICY };
     const grpPorts = { ring, keySlots, gate, audit, journal };
 
-    const a = await seedAccount(fixture, ring, keySlots, `+7999705${String(Math.floor(Math.random() * 9000) + 1000)}`);
-    const bPhone = `+7999706${String(Math.floor(Math.random() * 9000) + 1000)}`;
+    const seq = directNoticePhoneSeq++;
+    const a = await seedAccount(fixture, ring, keySlots, `+7999705${String(seq)}`);
+    const bPhone = `+7999706${String(seq)}`;
     const b = await seedAccount(fixture, ring, keySlots, bPhone);
 
     if (options?.ageHours !== undefined) {

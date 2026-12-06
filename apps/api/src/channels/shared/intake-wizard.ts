@@ -23,7 +23,7 @@
  *     до `applyChannelSubmit` и затираются атомарно.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import type { P05Address, P05Appliance, P05Fault } from '@fixlevelup/p03-contracts/p05';
+import { P05DecodeError, type P05Address, type P05Appliance, type P05Fault } from '@fixlevelup/p03-contracts/p05';
 import type {
   P07ChannelContext,
   P07ChannelForm,
@@ -32,7 +32,10 @@ import type {
   P07Provider,
   P07VisitWindow,
 } from '@fixlevelup/p03-contracts/p07';
-import { P07_MAX_VISIT_WINDOWS, P07_MAX_WINDOW_MS } from '@fixlevelup/p03-contracts/p07';
+import {
+  decodeP07ChannelContext, decodeP07ChannelForm, decodeP07VisitWindows,
+  P07_MAX_VISIT_WINDOWS, P07_MAX_WINDOW_MS,
+} from '@fixlevelup/p03-contracts/p07';
 import type { Pool, PoolClient } from 'pg';
 import type { ChannelInlineAadDomain, ChannelInlineCipher, ChannelInlineEnvelope } from './inline-cipher.js';
 
@@ -221,10 +224,32 @@ export function intakeRequiredQuestionLabel(question: IntakeRequiredQuestion): s
   return REQUIRED_LABELS[question];
 }
 
-function trimmed(value: string | null): string | null {
+const MAX_FAULT_IDS = 20;
+const CATALOG_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+function assertCleanText(value: string, maxLength: number, allowNewline: boolean): void {
+  if (/[\p{Cs}]/u.test(value)) { throw new IntakeWizardError('MALFORMED'); }
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    const allowedWs = allowNewline && (code === 0x09 || code === 0x0a);
+    if ((code < 0x20 && !allowedWs) || (code >= 0x7f && code <= 0x9f)) {
+      throw new IntakeWizardError('MALFORMED');
+    }
+  }
+  if (value.length > maxLength) { throw new IntakeWizardError('MALFORMED'); }
+}
+
+function trimmed(value: string | null, maxLength = 2000, allowNewline = true): string | null {
   if (value === null) { return null; }
-  const normalized = value.normalize('NFC').trim();
-  return normalized.length < 1 ? null : normalized;
+  const normalized = (allowNewline ? value.replace(/\r\n?/gu, '\n') : value).normalize('NFC').trim();
+  if (normalized.length < 1) { return null; }
+  assertCleanText(normalized, maxLength, allowNewline);
+  return normalized;
+}
+
+function catalogId(value: string): string {
+  if (!CATALOG_ID.test(value)) { throw new IntakeWizardError('MALFORMED'); }
+  return value;
 }
 
 /** Каких обязательных ответов не хватает на текущем шаге. */
@@ -345,10 +370,12 @@ export function matchCatalogLiveSearch<T extends CatalogSearchEntry>(
 // Окна визита: `<= 8 ч`, UTC ISO-8601 с `.000Z`.
 // ---------------------------------------------------------------------------
 
-const UTC_MILLIS_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
+const UTC_MILLIS_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/u;
 
 export function isUtcMillisWindow(value: string): boolean {
-  return UTC_MILLIS_ISO.test(value);
+  if (!UTC_MILLIS_ISO.test(value)) { return false; }
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value;
 }
 
 interface ZonedParts {
@@ -361,16 +388,21 @@ interface ZonedParts {
 }
 
 function zonedParts(instantMs: number, timeZone: string): ZonedParts {
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    hourCycle: 'h23',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    throw new IntakeWizardError('MALFORMED');
+  }
   const values = new Map<string, number>();
   for (const part of formatter.formatToParts(new Date(instantMs))) {
     if (part.type === 'literal') { continue; }
@@ -436,6 +468,15 @@ export function assertVisitWindow(window: P07VisitWindow): P07VisitWindow {
   return window;
 }
 
+function validateVisitWindows(windows: readonly P07VisitWindow[]): readonly P07VisitWindow[] {
+  if (windows.length > P07_MAX_VISIT_WINDOWS) { throw new IntakeWizardError('TOO_MANY_WINDOWS'); }
+  try {
+    return decodeP07VisitWindows(windows.map(assertVisitWindow));
+  } catch {
+    throw new IntakeWizardError('INVALID_WINDOW');
+  }
+}
+
 /**
  * Окно визита по дню и городскому слоту. Ночной слот (`22:00–06:00`) корректно
  * переходит через полночь, но остаётся интервалом ровно 8 часов.
@@ -451,8 +492,11 @@ export function buildVisitWindow(input: {
   const slotSpec = INTAKE_SLOT_LOCAL_HOURS[input.slot];
   let date: { readonly year: number; readonly month: number; readonly day: number };
   if (input.day === 'OTHER') {
-    const match = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(input.otherDate ?? '');
-    if (match === null) { throw new IntakeWizardError('MALFORMED'); }
+    const otherDate = input.otherDate ?? '';
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(otherDate);
+    if (match === null || !isUtcMillisWindow(`${otherDate}T00:00:00.000Z`)) {
+      throw new IntakeWizardError('MALFORMED');
+    }
     date = { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) };
   } else {
     const today = localDateOf(input.now.getTime(), input.timeZone);
@@ -524,21 +568,33 @@ export function advanceIntakeWizard(
   switch (action.type) {
     case 'SELECT_CATEGORY':
       return ok(withVersion(state, {
-        appliance: { ...state.appliance, categoryId: action.categoryId },
+        appliance: { ...state.appliance, categoryId: catalogId(action.categoryId) },
         fault: { ...state.fault, faultIds: [] },
       }));
     case 'SELECT_BRAND':
       return ok(withVersion(state, {
-        appliance: { ...state.appliance, brandId: action.brandId, brandText: null },
+        appliance: { ...state.appliance, brandId: catalogId(action.brandId), brandText: null },
       }));
-    case 'SELECT_OTHER_BRAND':
+    case 'SELECT_OTHER_BRAND': {
+      const brandText = trimmed(action.brandText, 200, false);
+      const combined = combineBrandText(brandText, state.appliance.modelText);
+      if (combined !== undefined && combined.length > 200) {
+        throw new IntakeWizardError('MALFORMED');
+      }
       return ok(withVersion(state, {
-        appliance: { ...state.appliance, brandId: null, brandText: trimmed(action.brandText) },
+        appliance: { ...state.appliance, brandId: null, brandText },
       }));
-    case 'SET_MODEL_TEXT':
+    }
+    case 'SET_MODEL_TEXT': {
+      const modelText = trimmed(action.modelText, 200, false);
+      const combined = combineBrandText(state.appliance.brandText, modelText);
+      if (combined !== undefined && combined.length > 200) {
+        throw new IntakeWizardError('MALFORMED');
+      }
       return ok(withVersion(state, {
-        appliance: { ...state.appliance, modelText: trimmed(action.modelText) },
+        appliance: { ...state.appliance, modelText },
       }));
+    }
     case 'SET_APPROXIMATE_AGE': {
       if (!Number.isSafeInteger(action.years) || action.years < 0 || action.years > 100) {
         throw new IntakeWizardError('MALFORMED');
@@ -546,39 +602,46 @@ export function advanceIntakeWizard(
       return ok(withVersion(state, { appliance: { ...state.appliance, approximateAge: action.years } }));
     }
     case 'TOGGLE_FAULT': {
-      const selected = state.fault.faultIds.includes(action.faultId)
-        ? state.fault.faultIds.filter((id) => id !== action.faultId)
-        : [...state.fault.faultIds, action.faultId];
+      const faultId = catalogId(action.faultId);
+      const exists = state.fault.faultIds.includes(faultId);
+      if (!exists && state.fault.faultIds.length >= MAX_FAULT_IDS) {
+        throw new IntakeWizardError('MALFORMED');
+      }
+      const selected = exists
+        ? state.fault.faultIds.filter((id) => id !== faultId)
+        : [...state.fault.faultIds, faultId];
       return ok(withVersion(state, { fault: { ...state.fault, faultIds: selected } }));
     }
     case 'SET_OTHER_DESCRIPTION':
       return ok(withVersion(state, {
-        fault: { ...state.fault, otherDescription: trimmed(action.otherDescription) },
+        fault: { ...state.fault, otherDescription: trimmed(action.otherDescription, 1000, true) },
       }));
     case 'SET_ERROR_CODE':
-      return ok(withVersion(state, { fault: { ...state.fault, errorCode: trimmed(action.errorCode) } }));
+      return ok(withVersion(state, { fault: { ...state.fault, errorCode: trimmed(action.errorCode, 100, false) } }));
     case 'SET_FAULT_DESCRIPTION':
-      return ok(withVersion(state, { fault: { ...state.fault, description: trimmed(action.description) } }));
+      return ok(withVersion(state, { fault: { ...state.fault, description: trimmed(action.description, 2000, true) } }));
     case 'ADD_PHOTO':
       return ok(withVersion(state, { fault: { ...state.fault, photoCount: state.fault.photoCount + 1 } }));
     case 'SET_ADDRESS':
       return ok(withVersion(state, {
-        visit: { ...state.visit, street: trimmed(action.street), building: trimmed(action.building) },
+        visit: { ...state.visit, street: trimmed(action.street, 300, false), building: trimmed(action.building, 50, false) },
       }));
-    case 'SET_ADDRESS_DETAILS':
+    case 'SET_ADDRESS_DETAILS': {
+      const districtId = action.districtId === undefined ? state.visit.districtId : trimmed(action.districtId, 160, false);
       return ok(withVersion(state, {
         visit: {
           ...state.visit,
-          districtId: action.districtId === undefined ? state.visit.districtId : trimmed(action.districtId),
-          apartment: action.apartment === undefined ? state.visit.apartment : trimmed(action.apartment),
-          entrance: action.entrance === undefined ? state.visit.entrance : trimmed(action.entrance),
-          floor: action.floor === undefined ? state.visit.floor : trimmed(action.floor),
-          intercom: action.intercom === undefined ? state.visit.intercom : trimmed(action.intercom),
-          accessNotes: action.accessNotes === undefined ? state.visit.accessNotes : trimmed(action.accessNotes),
+          districtId: districtId === null ? null : catalogId(districtId),
+          apartment: action.apartment === undefined ? state.visit.apartment : trimmed(action.apartment, 50, false),
+          entrance: action.entrance === undefined ? state.visit.entrance : trimmed(action.entrance, 50, false),
+          floor: action.floor === undefined ? state.visit.floor : trimmed(action.floor, 50, false),
+          intercom: action.intercom === undefined ? state.visit.intercom : trimmed(action.intercom, 100, false),
+          accessNotes: action.accessNotes === undefined ? state.visit.accessNotes : trimmed(action.accessNotes, 1000, true),
         },
       }));
+    }
     case 'SET_DISPLAY_NAME':
-      return ok(withVersion(state, { visit: { ...state.visit, displayName: trimmed(action.displayName) } }));
+      return ok(withVersion(state, { visit: { ...state.visit, displayName: trimmed(action.displayName, 200, false) } }));
     case 'SET_NO_CALL':
       return ok(withVersion(state, { visit: { ...state.visit, noCall: action.noCall } }));
     case 'SET_ASAP':
@@ -590,9 +653,9 @@ export function advanceIntakeWizard(
         },
       }));
     case 'SET_VISIT_WINDOW': {
-      const window = assertVisitWindow(action.window);
-      const windows = [...state.visit.windows.filter((existing) => existing.from !== window.from), window];
-      if (windows.length > P07_MAX_VISIT_WINDOWS) { throw new IntakeWizardError('TOO_MANY_WINDOWS'); }
+      const windows = validateVisitWindows([
+        ...state.visit.windows.filter((existing) => existing.from !== action.window.from), action.window,
+      ]);
       return ok(withVersion(state, { visit: { ...state.visit, windows, asSoonAsPossible: false } }));
     }
     case 'CLEAR_VISIT_WINDOWS':
@@ -604,12 +667,12 @@ export function advanceIntakeWizard(
     case 'BACK':
       return ok(withVersion(state, { stepCode: previousStep(state.stepCode) }));
     case 'RESET':
-      return ok(createIntakeBuilderDraftState({
+      return ok(withVersion(state, createIntakeBuilderDraftState({
         connectionId: state.connectionId,
         subject: state.subject,
         pendingFlow: state.pendingFlow,
         proof: state.proof,
-      }));
+      })));
     case 'NEXT': {
       const missingRequired = missingRequiredAnswers(state);
       if (missingRequired.length > 0) {
@@ -637,13 +700,6 @@ export interface IntakeConsentInput {
 export interface IntakeSubmissionMapping {
   readonly form: P07ChannelForm;
   readonly context: P07ChannelContext;
-}
-
-function sanitizeDisplayName(value: string | null): string | undefined {
-  if (value === null) { return undefined; }
-  const normalized = value.normalize('NFC').trim();
-  if (normalized.length < 1 || normalized.length > 200) { return undefined; }
-  return normalized;
 }
 
 function combineBrandText(brandText: string | null, modelText: string | null): string | undefined {
@@ -676,35 +732,38 @@ export function toChannelSubmission(
     throw new IntakeWizardError('REQUIRED_MISSING', missing);
   }
   const categoryId = state.appliance.categoryId;
-  const street = trimmed(state.visit.street);
-  const building = trimmed(state.visit.building);
+  const street = trimmed(state.visit.street, 300, false);
+  const building = trimmed(state.visit.building, 50, false);
   if (categoryId === null || street === null || building === null) {
     throw new IntakeWizardError('REQUIRED_MISSING', ['CATEGORY', 'ADDRESS']);
   }
-  const brandText = trimmed(state.appliance.brandText);
-  const modelText = trimmed(state.appliance.modelText);
+  const brandId = state.appliance.brandId;
+  const brandText = trimmed(state.appliance.brandText, 200, false);
+  const modelText = trimmed(state.appliance.modelText, 200, false);
   const combinedModelText = combineBrandText(brandText, modelText);
   const appliance: P05Appliance = {
     categoryId,
-    ...(state.appliance.brandId === null ? {} : { brandId: state.appliance.brandId }),
+    ...(brandId === null ? {} : { brandId }),
     ...(combinedModelText === undefined ? {} : { modelText: combinedModelText }),
     ...(state.appliance.approximateAge === null ? {} : { approximateAge: state.appliance.approximateAge }),
   };
-  const otherDescription = trimmed(state.fault.otherDescription);
-  const description = trimmed(state.fault.description);
-  const errorCode = trimmed(state.fault.errorCode);
+  const otherDescription = trimmed(state.fault.otherDescription, 1000, true);
+  const description = trimmed(state.fault.description, 2000, true);
+  const errorCode = trimmed(state.fault.errorCode, 100, false);
+  const faultIds = [...new Set(state.fault.faultIds)];
+  if (faultIds.length > MAX_FAULT_IDS) { throw new IntakeWizardError('MALFORMED'); }
   const fault: P05Fault = {
-    faultIds: [...state.fault.faultIds],
+    faultIds,
     ...(otherDescription === null ? {} : { otherDescription }),
     ...(description === null ? {} : { description }),
     ...(errorCode === null ? {} : { errorCode }),
   };
-  const districtId = trimmed(state.visit.districtId);
-  const apartment = trimmed(state.visit.apartment);
-  const entrance = trimmed(state.visit.entrance);
-  const floor = trimmed(state.visit.floor);
-  const intercom = trimmed(state.visit.intercom);
-  const accessNotes = trimmed(state.visit.accessNotes);
+  const districtId = state.visit.districtId;
+  const apartment = trimmed(state.visit.apartment, 50, false);
+  const entrance = trimmed(state.visit.entrance, 50, false);
+  const floor = trimmed(state.visit.floor, 50, false);
+  const intercom = trimmed(state.visit.intercom, 100, false);
+  const accessNotes = trimmed(state.visit.accessNotes, 1000, true);
   const address: P05Address = {
     street,
     building,
@@ -715,24 +774,29 @@ export function toChannelSubmission(
     ...(intercom === null ? {} : { intercom }),
     ...(accessNotes === null ? {} : { accessNotes }),
   };
-  const windows = state.visit.windows.map((window) => assertVisitWindow(window));
+  const windows = validateVisitWindows(state.visit.windows);
   const form: P07ChannelForm = {
     appliance,
     fault,
     address,
     ...(windows.length < 1 ? {} : { preferredWindows: windows }),
     noCall: state.visit.noCall,
-    consent: { documentVersionId: input.consent.documentVersionId, evidenceRef: input.consent.evidenceRef },
+    consent: input.consent,
   };
-  const displayName = sanitizeDisplayName(state.visit.displayName);
+  const displayName = trimmed(state.visit.displayName, 200, false);
   const context: P07ChannelContext = {
     provider: input.provider,
     connectionId: state.connectionId,
     subject: state.subject,
     environment: input.environment,
-    ...(displayName === undefined ? {} : { displayName }),
+    ...(displayName === null ? {} : { displayName }),
   };
-  return { form, context };
+  try {
+    return { form: decodeP07ChannelForm(form), context: decodeP07ChannelContext(context) };
+  } catch (error) {
+    if (error instanceof P05DecodeError) { throw new IntakeWizardError('MALFORMED'); }
+    throw error;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -748,6 +812,7 @@ export function builderAadContext(connectionId: string, subject: string): string
 }
 
 export interface PersistedBuilderState {
+  readonly id: string;
   readonly stepCode: IntakeStepCode;
   readonly stateVersion: number;
   readonly draftId: string | null;
@@ -758,18 +823,30 @@ export interface PersistedBuilderState {
 
 export interface IntakeBuilderStore {
   load(connectionId: string, subject: string): Promise<PersistedBuilderState | null>;
-  save(state: IntakeBuilderDraftState, options?: { readonly draftId?: string | null | undefined }): Promise<number>;
+  save(state: IntakeBuilderDraftState, options?: {
+    readonly draftId?: string | null | undefined;
+    /** Required to update an active builder or explicitly transition from a pending flow. */
+    readonly expected?: Pick<PersistedBuilderState, 'id' | 'stateVersion'>;
+  }): Promise<number>;
   /** Атомарная очистка: `'SCRUB'` при отправке, `'DELETE'` при отмене. */
   scrubOrDelete(input: {
     readonly connectionId: string;
     readonly subject: string;
+    readonly expectedId: string;
     readonly expectedVersion: number;
     readonly mode: 'SCRUB' | 'DELETE';
   }): Promise<boolean>;
 }
 
-const SCRUB_SQL =
-  'SELECT foundation.channel_intake_builder_scrub_or_delete($1::uuid, $2::varchar, $3::bigint, $4::varchar) AS done';
+const SCRUB_SQL = `WITH active AS MATERIALIZED (
+  SELECT id FROM foundation.channel_intake_builder_states
+   WHERE id = $5::uuid AND connection_id = $1::uuid AND subject = $2::varchar
+     AND state_version = $3::bigint AND submitted_at IS NULL
+   FOR UPDATE
+)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM active)
+  THEN foundation.channel_intake_builder_scrub_or_delete($1::uuid, $2::varchar, $3::bigint, $4::varchar)
+  ELSE false END AS done`;
 
 interface BuilderRow {
   id: string;
@@ -801,17 +878,25 @@ export function createIntakeBuilderStore(
     readonly ttlMs?: number | undefined;
   },
 ): IntakeBuilderStore {
-  const now = options?.now ?? ((): Date => new Date());
+  const customNow = options?.now;
   const ttlMs = options?.ttlMs ?? 7 * 24 * 60 * 60 * 1000;
   return {
     async load(connectionId: string, subject: string): Promise<PersistedBuilderState | null> {
       const client: PoolClient = await pool.connect();
       try {
-        const result = await client.query<BuilderRow>(
-          `SELECT ${BUILDER_COLUMNS} FROM foundation.channel_intake_builder_states
-           WHERE connection_id = $1::uuid AND subject = $2::varchar AND submitted_at IS NULL`,
-          [connectionId, subject],
-        );
+        const result = customNow === undefined
+          ? await client.query<BuilderRow>(
+            `SELECT ${BUILDER_COLUMNS} FROM foundation.channel_intake_builder_states
+             WHERE connection_id = $1::uuid AND subject = $2::varchar AND submitted_at IS NULL
+               AND step_code = ANY($3::varchar[]) AND expires_at > clock_timestamp()`,
+            [connectionId, subject, INTAKE_STEP_CODES],
+          )
+          : await client.query<BuilderRow>(
+            `SELECT ${BUILDER_COLUMNS} FROM foundation.channel_intake_builder_states
+             WHERE connection_id = $1::uuid AND subject = $2::varchar AND submitted_at IS NULL
+               AND step_code = ANY($4::varchar[]) AND expires_at > $3::timestamptz`,
+            [connectionId, subject, customNow().toISOString(), INTAKE_STEP_CODES],
+          );
         const row = result.rows[0];
         if (row === undefined) { return null; }
         if (row.key_id === null || row.wrapped_dek === null || row.nonce === null
@@ -827,10 +912,15 @@ export function createIntakeBuilderStore(
           aadContext: row.aad_context,
         };
         const decoded = cipher.openJson(BUILDER_AAD_DOMAIN, builderAadContext(connectionId, subject), envelope);
-        const state = decodeDraftState(decoded);
+        const stateVersion = Number.parseInt(row.state_version, 10);
+        const state = { ...decodeDraftState(decoded), stateVersion, draftId: row.draft_id };
+        if (state.stepCode !== row.step_code || state.connectionId !== connectionId || state.subject !== subject) {
+          throw new IntakeWizardError('MALFORMED');
+        }
         return {
+          id: row.id,
           stepCode: state.stepCode,
-          stateVersion: Number.parseInt(row.state_version, 10),
+          stateVersion,
           draftId: row.draft_id,
           pendingFlow: state.pendingFlow,
           proof: state.proof,
@@ -841,47 +931,82 @@ export function createIntakeBuilderStore(
       }
     },
 
-    async save(state: IntakeBuilderDraftState, saveOptions?: { readonly draftId?: string | null | undefined }): Promise<number> {
+    async save(state, saveOptions): Promise<number> {
       const client = await pool.connect();
-      let discard = false;
       try {
-        await client.query('BEGIN');
         const envelope = cipher.sealJson(BUILDER_AAD_DOMAIN, builderAadContext(state.connectionId, state.subject), state);
-        const expiresAt = new Date(now().getTime() + ttlMs);
         const draftId = saveOptions?.draftId === undefined ? state.draftId : saveOptions.draftId;
-        const result = await client.query<{ state_version: string }>(
-          `INSERT INTO foundation.channel_intake_builder_states
-             (id, connection_id, subject, draft_id, step_code, key_id, wrapped_dek, nonce, ciphertext, auth_tag,
-              aad_context, state_version, expires_at)
-           VALUES ($12::uuid, $1::uuid, $2::varchar, $3::uuid, $4::varchar, $5::varchar, $6::bytea, $7::bytea,
-                   $8::bytea, $9::bytea, $10::varchar, 1, $11::timestamptz)
-           ON CONFLICT (connection_id, subject) WHERE submitted_at IS NULL DO UPDATE
-             SET draft_id = excluded.draft_id,
-                 step_code = excluded.step_code,
-                 key_id = excluded.key_id,
-                 wrapped_dek = excluded.wrapped_dek,
-                 nonce = excluded.nonce,
-                 ciphertext = excluded.ciphertext,
-                 auth_tag = excluded.auth_tag,
-                 aad_context = excluded.aad_context,
-                 state_version = foundation.channel_intake_builder_states.state_version + 1,
-                 expires_at = excluded.expires_at,
-                 updated_at = clock_timestamp()
-           RETURNING state_version::text AS state_version`,
-          [state.connectionId, state.subject, draftId, state.stepCode, envelope.keyId, envelope.wrappedDek,
-            envelope.nonce, envelope.ciphertext, envelope.authTag, envelope.aadContext, expiresAt.toISOString(),
-            randomUUID()],
-        );
+        const baseFields = [state.connectionId, state.subject, draftId, state.stepCode, envelope.keyId, envelope.wrappedDek,
+          envelope.nonce, envelope.ciphertext, envelope.authTag, envelope.aadContext];
+        const expected = saveOptions?.expected;
+        let result: { rows: { state_version: string }[] };
+        if (customNow === undefined) {
+          result = expected === undefined
+            ? await client.query<{ state_version: string }>(`INSERT INTO foundation.channel_intake_builder_states AS builder
+               (id, connection_id, subject, draft_id, step_code, key_id, wrapped_dek, nonce, ciphertext, auth_tag,
+                aad_context, state_version, expires_at)
+             VALUES ($12::uuid, $1::uuid, $2::varchar, $3::uuid, $4::varchar, $5::varchar, $6::bytea, $7::bytea,
+                     $8::bytea, $9::bytea, $10::varchar, 1, clock_timestamp() + ($11::double precision * interval '1 millisecond'))
+             ON CONFLICT (connection_id, subject) WHERE submitted_at IS NULL DO UPDATE
+               SET draft_id = excluded.draft_id,
+                   step_code = excluded.step_code,
+                   key_id = excluded.key_id,
+                   wrapped_dek = excluded.wrapped_dek,
+                   nonce = excluded.nonce,
+                   ciphertext = excluded.ciphertext,
+                   auth_tag = excluded.auth_tag,
+                   aad_context = excluded.aad_context,
+                   state_version = builder.state_version + 1,
+                   expires_at = excluded.expires_at,
+                   updated_at = clock_timestamp()
+             WHERE builder.expires_at <= clock_timestamp()
+             RETURNING state_version::text AS state_version`, [...baseFields, ttlMs, randomUUID()])
+            : await client.query<{ state_version: string }>(`UPDATE foundation.channel_intake_builder_states
+             SET draft_id = $3::uuid, step_code = $4::varchar, key_id = $5::varchar, wrapped_dek = $6::bytea,
+                 nonce = $7::bytea, ciphertext = $8::bytea, auth_tag = $9::bytea, aad_context = $10::varchar,
+                 expires_at = clock_timestamp() + ($11::double precision * interval '1 millisecond'),
+                 state_version = state_version + 1, updated_at = clock_timestamp()
+             WHERE connection_id = $1::uuid AND subject = $2::varchar AND id = $12::uuid
+               AND state_version = $13::bigint AND submitted_at IS NULL AND expires_at > clock_timestamp()
+             RETURNING state_version::text AS state_version`, [...baseFields, ttlMs, expected.id, String(expected.stateVersion)]);
+        } else {
+          const current = customNow();
+          const currentIso = current.toISOString();
+          const expiresIso = new Date(current.getTime() + ttlMs).toISOString();
+          result = expected === undefined
+            ? await client.query<{ state_version: string }>(`INSERT INTO foundation.channel_intake_builder_states AS builder
+               (id, connection_id, subject, draft_id, step_code, key_id, wrapped_dek, nonce, ciphertext, auth_tag,
+                aad_context, state_version, expires_at)
+             VALUES ($13::uuid, $1::uuid, $2::varchar, $3::uuid, $4::varchar, $5::varchar, $6::bytea, $7::bytea,
+                     $8::bytea, $9::bytea, $10::varchar, 1, $11::timestamptz)
+             ON CONFLICT (connection_id, subject) WHERE submitted_at IS NULL DO UPDATE
+               SET draft_id = excluded.draft_id,
+                   step_code = excluded.step_code,
+                   key_id = excluded.key_id,
+                   wrapped_dek = excluded.wrapped_dek,
+                   nonce = excluded.nonce,
+                   ciphertext = excluded.ciphertext,
+                   auth_tag = excluded.auth_tag,
+                   aad_context = excluded.aad_context,
+                   state_version = builder.state_version + 1,
+                   expires_at = excluded.expires_at,
+                   updated_at = $12::timestamptz
+             WHERE builder.expires_at <= $12::timestamptz
+             RETURNING state_version::text AS state_version`, [...baseFields, expiresIso, currentIso, randomUUID()])
+            : await client.query<{ state_version: string }>(`UPDATE foundation.channel_intake_builder_states
+             SET draft_id = $3::uuid, step_code = $4::varchar, key_id = $5::varchar, wrapped_dek = $6::bytea,
+                 nonce = $7::bytea, ciphertext = $8::bytea, auth_tag = $9::bytea, aad_context = $10::varchar,
+                 expires_at = $11::timestamptz, state_version = state_version + 1, updated_at = $12::timestamptz
+             WHERE connection_id = $1::uuid AND subject = $2::varchar AND id = $13::uuid
+               AND state_version = $14::bigint AND submitted_at IS NULL AND expires_at > $12::timestamptz
+             RETURNING state_version::text AS state_version`,
+              [...baseFields, expiresIso, currentIso, expected.id, String(expected.stateVersion)]);
+        }
         const row = result.rows[0];
-        if (row === undefined) { throw new IntakeWizardError('MALFORMED'); }
-        await client.query('COMMIT');
+        if (row === undefined) { throw new IntakeWizardError('STALE_VERSION'); }
         return Number.parseInt(row.state_version, 10);
-      } catch (error) {
-        discard = true;
-        await client.query('ROLLBACK').catch(() => undefined);
-        throw error;
       } finally {
-        client.release(discard);
+        client.release();
       }
     },
 
@@ -889,7 +1014,7 @@ export function createIntakeBuilderStore(
       const client = await pool.connect();
       try {
         const result = await client.query<{ done: boolean }>(SCRUB_SQL, [
-          input.connectionId, input.subject, String(input.expectedVersion), input.mode,
+          input.connectionId, input.subject, String(input.expectedVersion), input.mode, input.expectedId,
         ]);
         return result.rows[0]?.done === true;
       } finally {
@@ -909,29 +1034,40 @@ function decodeDraftState(value: unknown): IntakeBuilderDraftState {
   const connectionId = record['connectionId'];
   const subject = record['subject'];
   const stateVersion = record['stateVersion'];
+  const detailsExpanded = record['detailsExpanded'];
   const appliance = record['appliance'];
   const fault = record['fault'];
   const visit = record['visit'];
   if (typeof connectionId !== 'string' || typeof subject !== 'string'
     || typeof stateVersion !== 'number' || !Number.isSafeInteger(stateVersion)
-    || appliance === null || typeof appliance !== 'object'
-    || fault === null || typeof fault !== 'object'
-    || visit === null || typeof visit !== 'object') {
+    || typeof detailsExpanded !== 'boolean'
+    || appliance === null || typeof appliance !== 'object' || Array.isArray(appliance)
+    || fault === null || typeof fault !== 'object' || Array.isArray(fault)
+    || visit === null || typeof visit !== 'object' || Array.isArray(visit)) {
     throw new IntakeWizardError('MALFORMED');
   }
-  // Полная структурная валидация каждого поля — в строгом декодере адаптера;
-  // здесь достаточно проверить закрытый набор шагов и наличие обязательных веток.
+  const faultRec = fault as Record<string, unknown>;
+  const visitRec = visit as Record<string, unknown>;
+  if (!Array.isArray(faultRec['faultIds'])
+    || typeof faultRec['photoCount'] !== 'number' || !Number.isSafeInteger(faultRec['photoCount']) || faultRec['photoCount'] < 0
+    || typeof visitRec['noCall'] !== 'boolean'
+    || typeof visitRec['asSoonAsPossible'] !== 'boolean'
+    || !Array.isArray(visitRec['windows'])) {
+    throw new IntakeWizardError('MALFORMED');
+  }
   return value as unknown as IntakeBuilderDraftState;
 }
 
 /** Полный движок мастера: состояние + переходы + маппинг (для DI в адаптеры). */
 export class IntakeWizardEngine {
-  constructor(private readonly state: IntakeBuilderDraftState) {}
+  constructor(private state: IntakeBuilderDraftState) {}
 
   get current(): IntakeBuilderDraftState { return this.state; }
 
   advance(action: IntakeWizardAction): IntakeAdvanceResult {
-    return advanceIntakeWizard(this.state, action);
+    const result = advanceIntakeWizard(this.state, action);
+    this.state = result.state;
+    return result;
   }
 
   missingRequired(): readonly IntakeRequiredQuestion[] {

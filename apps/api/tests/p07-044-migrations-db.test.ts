@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { readManagement } from '../src/catalog-management/reads.js';
+import { createPgEstimatePreviewSource } from '../src/channels/shared/estimate-preview.js';
 import { LegacyReadinessProbes } from '../src/infrastructure/database/legacy-readiness.js';
 import {
   p07HistoryHeadMatches, P07_044_FUNCTIONS, P07_044_TABLES, P07_EXPECTED_MIGRATION_COUNT,
@@ -815,6 +816,34 @@ p07DatabaseIntegration('P07-ADAPTER-CORE migration 044', () => {
       'DELETE FROM foundation.channel_inbox WHERE id=$1', [fresh])))).toBe('42501');
   }, 60_000);
 
+  it('skips a builder being renewed while removing other expired builders', async () => {
+    const { connectionId } = await seedConnectionAndEndpoint('TG');
+    const renewingId = randomUUID();
+    const expiredId = randomUUID();
+    await fixture.basis((client) => client.query(`INSERT INTO foundation.channel_intake_builder_states
+      (id,connection_id,subject,step_code,key_id,wrapped_dek,nonce,ciphertext,auth_tag,aad_context,expires_at)
+      SELECT id,$3,subject,'CARD_1_APPLIANCE','kek-2026-01',decode(repeat('ab',32),'hex'),
+             decode(repeat('ac',12),'hex'),decode(repeat('ad',8),'hex'),decode(repeat('ae',16),'hex'),
+             'p07/channel-builder/v1',clock_timestamp()-interval '1 hour'
+        FROM (VALUES ($1::uuid,'renewing'),($2::uuid,'expired')) AS states(id,subject)`,
+    [renewingId, expiredId, connectionId]));
+
+    await asRuntime(async (writer) => {
+      await writer.query(`UPDATE foundation.channel_intake_builder_states
+        SET expires_at=clock_timestamp()+interval '1 hour',state_version=state_version+1
+        WHERE id=$1`, [renewingId]);
+      await asRuntime(async (retention) => {
+        await retention.query("SET LOCAL statement_timeout = '2s'");
+        await retention.query('SELECT * FROM foundation.channel_inbox_purge_retention()');
+      });
+    });
+
+    const { rows } = await fixture.migrator.query<{ id: string }>(
+      'SELECT id FROM foundation.channel_intake_builder_states WHERE connection_id=$1', [connectionId],
+    );
+    expect(rows).toEqual([{ id: renewingId }]);
+  });
+
   it('answers the city fault catalogue used by GET /api/v1/pricing/cities/{cityId}/faults', async () => {
     const catalog = await fixture.basis(async (client) => {
       const categoryId = randomUUID();
@@ -865,6 +894,9 @@ p07DatabaseIntegration('P07-ADAPTER-CORE migration 044', () => {
             AND column_name='express_threshold_minutes') AS express,
         to_regclass('foundation.channel_inbox')::text AS inbox`);
       expect(before).toEqual({ action: 0, fault_id: 0, express: 0, inbox: null });
+      expect(await p044Columns(upgrade.migrator)).toEqual({
+        estimateFaultId: false, policyExpressThresholdMinutes: false,
+      });
 
       // Rows written on the 043 schema: a 033 consent-change link and one policy version.
       const staffId = (await bootstrapFirstAdmin(upgrade.migrator, {
@@ -958,6 +990,9 @@ p07DatabaseIntegration('P07-ADAPTER-CORE migration 044', () => {
 
       const applied = await upgrade.continueChain();
       expect(applied).toEqual([P07_HEAD]);
+      expect(await p044Columns(upgrade.migrator)).toEqual({
+        estimateFaultId: true, policyExpressThresholdMinutes: true,
+      });
 
       // The 033 row was backfilled from its `consent_records.action`.
       const { rows: [after] } = await upgrade.migrator.query<{ action: string }>(
@@ -1023,6 +1058,16 @@ p07DatabaseIntegration('P07-ADAPTER-CORE migration 044', () => {
       const policy = await s3.asRuntime((client) => readManagement(client, 'policyGet',
         { cityId: s3.cityId, versionId: seeded.policyVersionId }, '', null)) as Record<string, unknown>;
       expect(policy['expressThresholdMinutes']).toBe(120);
+      const source = createPgEstimatePreviewSource(s3.runtime);
+      const active = await source.load({ cityId: s3.cityId, categoryId: seeded.categoryId, now: seeded.start });
+      expect(active.estimates).toHaveLength(1);
+      expect(active.estimates[0]?.faultId).toBeNull();
+      expect(active.policy?.expressThresholdMinutes).toBeNull();
+      expect(active.rules.map((rule) => rule.kind)).toEqual(['EXPRESS']);
+      const closed = await source.load({ cityId: s3.cityId, categoryId: seeded.categoryId, now: seeded.close });
+      expect(closed.estimates).toEqual([]);
+      expect(closed.policy).toBeNull();
+      expect(closed.rules).toEqual([]);
     } finally { await s3.close(); }
   }, 120_000);
 });
@@ -1034,9 +1079,10 @@ p07DatabaseIntegration('P07-ADAPTER-CORE migration 044', () => {
  * so the read under test is the real one and not a stub.
  */
 async function seedS3Pricing(fixture: P07Fixture): Promise<{
-  readonly seriesId: string; readonly policyVersionId: string;
+  readonly seriesId: string; readonly policyVersionId: string; readonly categoryId: string;
+  readonly start: Date; readonly close: Date;
 }> {
-  return fixture.basis(async (client) => {
+  const seeded = await fixture.basis(async (client) => {
     const categoryId = randomUUID();
     await client.query(`INSERT INTO foundation.catalog_directory_entries (id,kind,code)
       VALUES ($1,'CATEGORY',$2)`, [categoryId, `s3-cat-${categoryId.slice(0, 8)}`]);
@@ -1046,7 +1092,13 @@ async function seedS3Pricing(fixture: P07Fixture): Promise<{
     await client.query('UPDATE foundation.catalog_directory_entries SET current_version_id=$2 WHERE id=$1',
       [categoryId, categoryVersionId]);
 
-    const validFrom = new Date(Math.ceil((Date.now() + 3_600_000) / 1000) * 1000).toISOString();
+    const { rows } = await client.query<{ start: Date }>(
+      "SELECT date_trunc('milliseconds',clock_timestamp()) + interval '3 seconds' AS start",
+    );
+    const start = rows[0]?.start;
+    if (start === undefined) { throw new Error('Missing publishing boundary'); }
+    const close = new Date(start.getTime() + 3_600_000);
+    const validFrom = start.toISOString();
     const seriesId = randomUUID();
     await client.query(`INSERT INTO foundation.public_price_estimate_series (id,city_id,category_id,code)
       VALUES ($1,$2,$3,$4)`, [seriesId, fixture.cityId, categoryId, `s3-series-${seriesId.slice(0, 8)}`]);
@@ -1074,6 +1126,37 @@ async function seedS3Pricing(fixture: P07Fixture): Promise<{
     await client.query(`INSERT INTO foundation.pricing_policy_periods
       (version_id,series_id,city_id,valid_from) VALUES ($1,$2,$3,$4)`,
     [policyVersionId, policySeriesId, fixture.cityId, validFrom]);
-    return { seriesId, policyVersionId };
+    const ruleId = randomUUID();
+    const ruleSeriesId = randomUUID();
+    const ruleVersionId = randomUUID();
+    await client.query("INSERT INTO foundation.price_rules (id,code,kind) VALUES ($1,$2,'EXPRESS')",
+      [ruleId, `s3-express-${ruleId.slice(0, 8)}`]);
+    await client.query('INSERT INTO foundation.price_rule_series (id,city_id,rule_id) VALUES ($1,$2,$3)',
+      [ruleSeriesId, fixture.cityId, ruleId]);
+    await client.query(`INSERT INTO foundation.price_rule_versions
+      (id,series_id,city_id,city_version_id,version,source_ref,reviewed_by,valid_from,rule_id,kind,title,
+        method,base,currency,fixed_minor,scope_count)
+      VALUES ($1,$2,$3,$4,1,'review://synthetic/s3-fallback',$5,$6,$7,'EXPRESS','Express fixture',
+        'FIXED','ORDER_BASE','RUB',100,0)`,
+    [ruleVersionId, ruleSeriesId, fixture.cityId, fixture.cityVersionId, fixture.staffId, validFrom, ruleId]);
+    await client.query(`INSERT INTO foundation.price_rule_periods
+      (version_id,series_id,city_id,valid_from) VALUES ($1,$2,$3,$4)`,
+    [ruleVersionId, ruleSeriesId, fixture.cityId, validFrom]);
+
+    return { seriesId, estimateId, policyVersionId, ruleVersionId, categoryId, start, close };
   });
+  // P04 permits closure only once the published window is effective. Wait
+  // against the same database clock that enforces the publishing boundary.
+  await fixture.migrator.query(
+    'SELECT pg_sleep(greatest(0,extract(epoch FROM ($1::timestamptz - clock_timestamp()))))', [seeded.start],
+  );
+  await fixture.basis(async (client) => {
+    await client.query('UPDATE foundation.public_price_estimate_periods SET closed_effective_until=$2 WHERE version_id=$1',
+      [seeded.estimateId, seeded.close]);
+    await client.query('UPDATE foundation.pricing_policy_periods SET closed_effective_until=$2 WHERE version_id=$1',
+      [seeded.policyVersionId, seeded.close]);
+    await client.query('UPDATE foundation.price_rule_periods SET closed_effective_until=$2 WHERE version_id=$1',
+      [seeded.ruleVersionId, seeded.close]);
+  });
+  return seeded;
 }

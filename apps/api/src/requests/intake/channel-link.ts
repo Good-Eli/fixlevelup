@@ -498,8 +498,8 @@ export async function hasChannelIntakeBuilderStates(
  * Stores (or versions) the pending context of `A1_CLAIM` / `G1_INVITE` / `A3_BIND` — the
  * resolved link/invitation plus the sealed `P07ChannelProof` that must survive until
  * `applyChannelSubmit` (or the consent/binding step), because `D106` wipes `channel_inbox`
- * immediately. Returns `false` on a pre-`044` database, where the table does not exist and
- * the caller must not assume a durable context.
+ * immediately. Returns `false` when the table is unavailable or a live A2 wizard owns
+ * the actor's slot, including before the wizard opens a file draft.
  */
 export async function savePendingIntakeState(client: PoolClient, input: {
   readonly context: P07ChannelContext;
@@ -510,12 +510,13 @@ export async function savePendingIntakeState(client: PoolClient, input: {
 }): Promise<boolean> {
   if (!await hasChannelIntakeBuilderStates(client)) { return false; }
   const { rowCount } = await client.query(`
-    INSERT INTO foundation.channel_intake_builder_states
+    INSERT INTO foundation.channel_intake_builder_states AS builder
       (id,connection_id,subject,draft_id,step_code,key_id,wrapped_dek,nonce,ciphertext,auth_tag,aad_context,
        state_version,expires_at,updated_at)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,$12,pg_catalog.clock_timestamp())
     ON CONFLICT (connection_id, subject) WHERE submitted_at IS NULL DO UPDATE SET
-      draft_id=EXCLUDED.draft_id,
+      draft_id=CASE WHEN builder.expires_at <= pg_catalog.statement_timestamp() THEN EXCLUDED.draft_id
+               ELSE COALESCE(EXCLUDED.draft_id, builder.draft_id) END,
       step_code=EXCLUDED.step_code,
       key_id=EXCLUDED.key_id,
       wrapped_dek=EXCLUDED.wrapped_dek,
@@ -525,7 +526,9 @@ export async function savePendingIntakeState(client: PoolClient, input: {
       aad_context=EXCLUDED.aad_context,
       expires_at=EXCLUDED.expires_at,
       updated_at=pg_catalog.clock_timestamp(),
-      state_version=foundation.channel_intake_builder_states.state_version + 1`,
+      state_version=builder.state_version + 1
+    WHERE builder.expires_at <= pg_catalog.statement_timestamp()
+       OR builder.step_code IN ('A1_CLAIM','G1_INVITE','A3_BIND')`,
   [randomUUID(), input.context.connectionId, input.context.subject, input.draftId ?? null, input.stepCode,
     input.envelope.keyId, input.envelope.wrappedDek, input.envelope.nonce, input.envelope.ciphertext,
     input.envelope.authTag, input.envelope.aadContext, input.expiresAt]);
@@ -539,21 +542,25 @@ export async function readPendingIntakeState(client: PoolClient, input: {
   if (!await hasChannelIntakeBuilderStates(client)) { return undefined; }
   const { rows: [row] } = await client.query<{ id: string; step_code: string; draft_id: string | null;
     key_id: string | null; wrapped_dek: Buffer | null; nonce: Buffer | null; ciphertext: Buffer | null;
-    auth_tag: Buffer | null; aad_context: string | null; state_version: string; expires_at: string }>(`
+    auth_tag: Buffer | null; aad_context: string | null; state_version: string; expires_at: Date }>(`
     SELECT id,step_code,draft_id,key_id,wrapped_dek,nonce,ciphertext,auth_tag,aad_context,state_version,expires_at
       FROM foundation.channel_intake_builder_states
-     WHERE connection_id=$1::uuid AND subject=$2 AND submitted_at IS NULL`,
+     WHERE connection_id=$1::uuid AND subject=$2 AND submitted_at IS NULL
+       AND expires_at > pg_catalog.clock_timestamp()`,
   [input.context.connectionId, input.context.subject]);
   if (!row || row.key_id === null || row.wrapped_dek === null || row.nonce === null
     || row.ciphertext === null || row.auth_tag === null || row.aad_context === null) { return undefined; }
+  if (row.step_code !== 'A1_CLAIM' && row.step_code !== 'G1_INVITE' && row.step_code !== 'A3_BIND') {
+    return undefined;
+  }
   return {
     stateId: row.id,
-    stepCode: row.step_code as PendingIntakeStepCode,
+    stepCode: row.step_code,
     draftId: row.draft_id,
     envelope: { keyId: row.key_id, wrappedDek: row.wrapped_dek, nonce: row.nonce,
       ciphertext: row.ciphertext, authTag: row.auth_tag, aadContext: row.aad_context },
     stateVersion: Number(row.state_version),
-    expiresAt: row.expires_at,
+    expiresAt: row.expires_at.toISOString(),
   };
 }
 
@@ -563,13 +570,23 @@ export async function readPendingIntakeState(client: PoolClient, input: {
  */
 export async function clearPendingIntakeState(client: PoolClient, input: {
   readonly context: P07ChannelContext;
+  readonly expectedStateId: string;
   readonly expectedVersion: number;
   readonly mode?: 'SCRUB' | 'DELETE';
 }): Promise<boolean> {
   if (!await hasChannelIntakeBuilderStates(client)) { return false; }
   const { rows: [row] } = await client.query<{ cleared: boolean }>(
-    `SELECT foundation.channel_intake_builder_scrub_or_delete($1::uuid,$2::varchar,$3::bigint,$4::varchar) AS cleared`,
-    [input.context.connectionId, input.context.subject, input.expectedVersion, input.mode ?? 'SCRUB']);
+    `WITH expected AS MATERIALIZED (
+       SELECT id FROM foundation.channel_intake_builder_states
+        WHERE connection_id=$1::uuid AND subject=$2::varchar AND state_version=$3::bigint AND id=$5::uuid
+          AND submitted_at IS NULL AND step_code IN ('A1_CLAIM','G1_INVITE','A3_BIND')
+          AND expires_at > pg_catalog.clock_timestamp()
+        FOR UPDATE
+     )
+     SELECT CASE WHEN EXISTS (SELECT 1 FROM expected)
+       THEN foundation.channel_intake_builder_scrub_or_delete($1::uuid,$2::varchar,$3::bigint,$4::varchar)
+       ELSE false END AS cleared`,
+    [input.context.connectionId, input.context.subject, input.expectedVersion, input.mode ?? 'SCRUB', input.expectedStateId]);
   return row?.cleared === true;
 }
 

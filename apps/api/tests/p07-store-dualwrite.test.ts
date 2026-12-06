@@ -197,12 +197,13 @@ describe('contour 1 · RevocationJournalPort dual-write', () => {
     expect(h.state.objects.has('witness/gen-000003/revocation/000000000002-PREPARE.json')).toBe(true);
   });
 
-  it('keeps the local record PREPARED when the cloud commit fails, and forbids a later abort', async () => {
+  it('keeps the local COMMIT when cloud publication fails and prevents a later ABORT', async () => {
     const journal = new WitnessRevocationJournal(h.writer, new MemoryRevocationStore());
     await journal.prepare({ correlationId: 'c1', scopeKind: 'MEMBERSHIP', scopeId: 's1',
       fenceKind: 'REVOKED', fenceValue: 'v1' });
     h.state.failStatus = 503;
     await expect(journal.commit('c1', 'tx-1')).rejects.toMatchObject({ code: 'DEPENDENCY_UNAVAILABLE' });
+    expect(await journal.readAll(10)).toMatchObject([{ state: 'COMMITTED', localTxid: 'tx-1' }]);
     h.state.failStatus = undefined;
     // The entry is COMMITTED locally, so a post-commit abort is a no-op, never an ABORTED row.
     await journal.abort('c1');
@@ -218,6 +219,31 @@ describe('contour 1 · RevocationJournalPort dual-write', () => {
       fenceKind: 'REVOKED', fenceValue: 'v1' });
     await journal.commit('c1', 'tx-1');
     expect(await journal.confirmedHighWatermark()).toEqual({ highWatermark: 1, attestedAfterRestore: true });
+  });
+
+  it('durably records a later commit even when an earlier terminal publication is unavailable', async () => {
+    const store = new MemoryRevocationStore();
+    const journal = new WitnessRevocationJournal(h.writer, store);
+    await journal.prepare({ correlationId: 'c1', scopeKind: 'CONSENT', scopeId: 's1',
+      fenceKind: 'CONSENT_WITHDRAWN', fenceValue: 'v1' });
+    await journal.prepare({ correlationId: 'c2', scopeKind: 'CONSENT', scopeId: 's2',
+      fenceKind: 'CONSENT_WITHDRAWN', fenceValue: 'v2' });
+
+    h.state.failStatus = 503;
+    await expect(journal.commit('c1', 'tx-1')).rejects.toMatchObject({ code: 'DEPENDENCY_UNAVAILABLE' });
+    await expect(journal.commit('c2', 'tx-2')).rejects.toMatchObject({ code: 'DEPENDENCY_UNAVAILABLE' });
+    expect(await store.load()).toMatchObject([
+      { state: 'COMMITTED', localTxid: 'tx-1', decisionSynced: false },
+      { state: 'COMMITTED', localTxid: 'tx-2', decisionSynced: false },
+    ]);
+
+    h.state.failStatus = undefined;
+    const restarted = new WitnessRevocationJournal(h.writer, store);
+    expect(await restarted.confirmedHighWatermark()).toEqual({ highWatermark: 2, attestedAfterRestore: true });
+    expect([...h.state.objects.keys()].filter((key) => key.endsWith('-COMMIT.json'))).toEqual([
+      'witness/gen-000003/revocation/000000000001-c1-COMMIT.json',
+      'witness/gen-000003/revocation/000000000002-c2-COMMIT.json',
+    ]);
   });
 
   it('refuses every live write while the seed placeholder is active', async () => {
@@ -242,8 +268,12 @@ class FakeLedger implements FileLedger {
   private key(scope: LedgerScope): string { return `${scope.namespace}/${scope.incarnation}`; }
 
   append(graph: LedgerGraph): Promise<LedgerPosition> {
-    this.seq += 1n;
     const list = this.events.get(this.key(graph)) ?? [];
+    const existing = list.find((entry) => entry.graph.eventId === graph.eventId);
+    if (existing !== undefined) {
+      return Promise.resolve({ seq: existing.seq, hash: existing.hash });
+    }
+    this.seq += 1n;
     const previousHash = list.at(-1)?.hash ?? '0'.repeat(64);
     // LedgerGraph carries bigint fields, so the fake hashes a JSON-safe projection.
     const hash = canonicalSha256({ graph: JSON.parse(JSON.stringify(graph, (_key, value: unknown) =>
@@ -350,6 +380,41 @@ describe('contour 2 · FileLedger and DurableFloorStore dual-write', () => {
     expect(key).toContain('ep-000000000002-');
   });
 
+  it('does not republish a duplicate EVENT on idempotent append retry across a generation switch, and denies rolled-back getHead', async () => {
+    const local = new FakeLedger();
+    const ledger = new WitnessFileLedger(h.writer, local);
+    const first = await ledger.append(GRAPH);
+    h.setActive({ ...BINDING, generation: 4 });
+    // Retrying the same eventId after a generation switch returns the committed position without
+    // writing a second EVENT object into generation 4.
+    await expect(ledger.append(GRAPH)).resolves.toEqual(first);
+    const eventKeys = [...h.state.objects.keys()].filter((name) => name.endsWith('-EVENT.json'));
+    expect(eventKeys).toHaveLength(1);
+    const merged = {
+      contour: () => Promise.resolve([...h.state.objects.entries()].map(([fullKey, bytes]) => {
+        const key = fullKey.slice('fixlevelup-witness/'.length);
+        const value = JSON.parse(bytes.toString('utf8')) as { generation: number; sha256: string };
+        return { generation: value.generation, contour: 'file-ledger' as const, key, value, sha256: value.sha256 };
+      })),
+    };
+    const syncedReader = new WitnessFileLedger(h.writer, local, new MemoryPendingLedgerStore(), merged);
+    await expect(syncedReader.getHead(SCOPE, 'a'.repeat(64))).resolves.toMatchObject({ seq: 1n });
+    // A rolled-back local file_ledger (seq 0 < witnessed headSeq 1) must fail closed with LEDGER_DENIED.
+    const rolledBackReader = new WitnessFileLedger(h.writer, new FakeLedger(), new MemoryPendingLedgerStore(), merged);
+    await expect(rolledBackReader.getHead(SCOPE, 'a'.repeat(64))).rejects.toMatchObject({ code: 'LEDGER_DENIED' });
+    // An unconfirmed local tail (seq 2 > witnessed headSeq 1) must also fail closed with LEDGER_DENIED.
+    await local.append({ ...GRAPH, eventId: 'e-tail-2', intentId: 'i-tail-2' });
+    await expect(syncedReader.getHead(SCOPE, 'a'.repeat(64))).rejects.toMatchObject({ code: 'LEDGER_DENIED' });
+    await expect(syncedReader.getEvents(SCOPE, 0n, 2n)).rejects.toMatchObject({ code: 'LEDGER_DENIED' });
+    // A definite local rejection (LEDGER_CONFLICT) cleans up its write-ahead intent instead of wedging pending-ledger.jsonl.
+    const rejectingPending = new MemoryPendingLedgerStore();
+    const conflictLocal = new FakeLedger();
+    conflictLocal.fenceLedgerWriter = () => Promise.reject(new FileLedgerError('LEDGER_CONFLICT'));
+    const conflictLedger = new WitnessFileLedger(h.writer, conflictLocal, rejectingPending);
+    await expect(conflictLedger.fenceLedgerWriter(SCOPE, 2n, 'role')).rejects.toMatchObject({ code: 'LEDGER_CONFLICT' });
+    expect(await rejectingPending.load()).toEqual([]);
+  });
+
   it('writes the pinned floor on a successful compareAndPin', async () => {
     const expected: LedgerFloor = { ...FLOOR, seq: 0n, hash: '0'.repeat(64) };
     const next: LedgerFloor = { ...FLOOR, seq: 1n };
@@ -366,6 +431,27 @@ describe('contour 2 · FileLedger and DurableFloorStore dual-write', () => {
     expect(await witness.compareAndPin(FLOOR, { ...FLOOR, seq: 6n })).toBe(false);
     // The cloud object is still written, so a local floor ahead of the cloud chain catches up.
     expect([...h.state.objects.keys()].some((key) => key.includes('seq-000000000005'))).toBe(true);
+  });
+
+  it('refuses contradictory historical floor pins even when a higher pin was read first', async () => {
+    const genesis: LedgerFloor = { ...FLOOR, seq: 0n, hash: '0'.repeat(64), keySha256: 'a'.repeat(64) };
+    const first = { ...genesis, seq: 1n, hash: '1'.repeat(64) };
+    const latest = { ...genesis, seq: 2n, hash: '2'.repeat(64) };
+    const writer = new WitnessFloorStore(h.writer, new FakeFloor(genesis));
+    await writer.compareAndPin(genesis, first);
+    await writer.compareAndPin(first, latest);
+
+    h.setActive({ ...BINDING, generation: 4 });
+    const rolledBackWriter = new WitnessFloorStore(h.writer, new FakeFloor(genesis));
+    await rolledBackWriter.compareAndPin(genesis, { ...first, hash: '3'.repeat(64) });
+    const merged = {
+      contour: () => Promise.resolve([...h.state.objects.entries()].map(([key, bytes]) => {
+        const value = JSON.parse(bytes.toString('utf8')) as { generation: number; sha256: string };
+        return { generation: value.generation, contour: 'file-floor' as const, key, value, sha256: value.sha256 };
+      })),
+    };
+    const reader = new WitnessFloorStore(h.writer, new FakeFloor(genesis), new MemoryPendingLedgerStore(), merged);
+    await expect(reader.read(genesis.namespace)).rejects.toMatchObject({ code: 'LEDGER_DENIED' });
   });
 
   it('refuses the pin with LEDGER_UNAVAILABLE when the cloud fails', async () => {
@@ -412,6 +498,10 @@ describe('contour 3 · ClientFileLedgerPort dual-write', () => {
 
   it('writes the deletion event with a global seq and a chained previousHash', async () => {
     const ledger = new WitnessClientFileLedger(h.writer, new MemoryClientFileStore());
+    expect((await ledger.currentHead()).confirmedGeneration).toBe(1);
+    await expect(new WitnessRevocationJournal(h.writer, new MemoryRevocationStore()).prepare({
+      correlationId: 'bad/key', scopeKind: 'CONSENT', scopeId: 's1', fenceKind: 'CONSENT_WITHDRAWN', fenceValue: 'v1',
+    })).rejects.toBeInstanceOf(TypeError);
     const first = await ledger.appendDeletionEvent({ eventId: 'e1', intentId: 'i1',
       items: [{ attemptKind: 'RAW', attemptId: 'a1', objectKey: 'k1' }] });
     expect(first.seq).toBe(1);
@@ -460,7 +550,13 @@ describe('contour 3 · ClientFileLedgerPort dual-write', () => {
 
   it('returns the deletion events up to the requested sequence', async () => {
     const ledger = new WitnessClientFileLedger(h.writer, new MemoryClientFileStore());
-    await ledger.appendDeletionEvent({ eventId: 'e1', intentId: 'i1', items: [] });
+    const items = [{ attemptKind: 'RAW' as const, attemptId: 'a1', objectKey: 'k1' },
+      { attemptKind: 'SANITIZED' as const, attemptId: 'a2', objectKey: 'k2' }];
+    const first = await ledger.appendDeletionEvent({ eventId: 'e1', intentId: 'i1', items });
+    await expect(ledger.appendDeletionEvent({ eventId: 'e1', intentId: 'i1', items: [...items].reverse() }))
+      .resolves.toEqual(first);
+    await expect(ledger.appendDeletionEvent({ eventId: 'e1', intentId: 'i1', items: [] }))
+      .rejects.toMatchObject({ code: 'CLOUD_WITNESS_INTEGRITY_VIOLATION' });
     await ledger.appendDeletionEvent({ eventId: 'e2', intentId: 'i2', items: [] });
     const events = await ledger.readDeletionEvents(1);
     expect(events).toHaveLength(1);

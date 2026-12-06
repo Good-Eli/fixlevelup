@@ -585,7 +585,25 @@ export async function changeCrossChannelConsent(
      * §4.2 «Оставить только в MAX»: NO legal document and NO `consent_records` row are
      * required (`D19`). The mode change itself is the record, and the consent-scope gate
      * is deliberately not asked — there is no consent to resolve.
+     *
+     * `'DECLINED'` is strictly the pre-consent choice (`CONSENT_REQUIRED -> LOCAL_ONLY` or
+     * idempotent `LOCAL_ONLY -> LOCAL_ONLY`). Withdrawing an already-granted consent (`ALLOWED`
+     * or an unrevoked `GIVEN` row) must use `'REVOKED'` so revocation fences and the `REVOKED`
+     * `consent_records` edge are recorded.
      */
+    if (binding.mode === 'ALLOWED') { return deny('CONSENT_REQUIRED'); }
+    const { rows: [unrevoked] } = await client.query<{ present: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1 FROM foundation.consent_records consent
+         WHERE consent.channel_endpoint_id = $1
+           AND consent.purpose = 'CROSS_CHANNEL_IDENTITY'
+           AND consent.source = 'CHANNEL'
+           AND consent.action = 'GIVEN'
+           AND NOT EXISTS (
+             SELECT 1 FROM foundation.consent_records revoked WHERE revoked.supersedes_id = consent.id
+           )
+      ) AS present`, [endpointId]);
+    if (unrevoked?.present === true) { return deny('CONSENT_REQUIRED'); }
     nextMode = localOnly;
   }
 

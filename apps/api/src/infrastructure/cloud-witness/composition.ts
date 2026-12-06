@@ -159,26 +159,59 @@ export async function readWitnessDbSnapshot(client: Pick<PoolClient, 'query'>): 
       generations: Object.freeze([]),
     });
   }
-  const { rows: [state] } = await client.query<{ active_generation: string; active_profile_revision_id: string }>(
-    `SELECT active_generation::text AS active_generation, active_profile_revision_id
-       FROM foundation.cloud_witness_state WHERE singleton`);
   const { rows } = await client.query<{
-    generation: string; profile_revision_id: string; profile_code: CloudWitnessProfileCode;
-    endpoint: string; region: string; bucket: string; key_prefix: string; secret_ref: string;
-    configuration_digest: string; activated_at: Date;
-  }>(`SELECT g.generation::text AS generation, g.profile_revision_id, r.profile_code, r.endpoint,
-        r.region, r.bucket, r.key_prefix, r.secret_ref, r.configuration_digest, g.activated_at
-       FROM foundation.cloud_witness_generations g
-       JOIN foundation.cloud_witness_profile_revisions r ON r.id = g.profile_revision_id
-      ORDER BY g.generation`);
+    active_generation: string;
+    active_profile_revision_id: string;
+    generation: string | null;
+    profile_revision_id: string | null;
+    profile_code: CloudWitnessProfileCode | null;
+    endpoint: string | null;
+    region: string | null;
+    bucket: string | null;
+    key_prefix: string | null;
+    secret_ref: string | null;
+    configuration_digest: string | null;
+    activated_at: Date | null;
+  }>(`SELECT s.active_generation::text AS active_generation, s.active_profile_revision_id,
+        gen.generation::text AS generation, gen.profile_revision_id, gen.profile_code,
+        gen.endpoint, gen.region, gen.bucket, gen.key_prefix, gen.secret_ref,
+        gen.configuration_digest, gen.activated_at
+       FROM foundation.cloud_witness_state s
+       LEFT JOIN (
+         SELECT g.generation AS generation_num, g.generation, g.profile_revision_id, r.profile_code,
+                r.endpoint, r.region, r.bucket, r.key_prefix, r.secret_ref, r.configuration_digest,
+                g.activated_at
+           FROM foundation.cloud_witness_generations g
+           JOIN foundation.cloud_witness_profile_revisions r ON r.id = g.profile_revision_id
+       ) gen ON TRUE
+      WHERE s.singleton
+      ORDER BY gen.generation_num`);
+  const state = rows[0];
   return Object.freeze({
     activeGeneration: exactInteger(state?.active_generation ?? 1, 'generation'),
     activeProfileRevisionId: state?.active_profile_revision_id ?? '00000000-0000-4000-8000-000000000431',
-    generations: Object.freeze(rows.map((row) => Object.freeze({
-      generation: exactInteger(row.generation, 'generation'), profileRevisionId: row.profile_revision_id,
-      profileCode: row.profile_code, endpoint: row.endpoint, region: row.region, bucket: row.bucket,
-      keyPrefix: row.key_prefix, secretRef: row.secret_ref,
-      configurationDigest: row.configuration_digest, activatedAt: row.activated_at.toISOString(),
-    }))),
+    generations: Object.freeze(rows
+      .filter((row): row is {
+        active_generation: string;
+        active_profile_revision_id: string;
+        generation: string;
+        profile_revision_id: string;
+        profile_code: CloudWitnessProfileCode;
+        endpoint: string;
+        region: string;
+        bucket: string;
+        key_prefix: string;
+        secret_ref: string;
+        configuration_digest: string;
+        activated_at: Date;
+      } => row.generation !== null && row.profile_revision_id !== null && row.profile_code !== null
+        && row.endpoint !== null && row.region !== null && row.bucket !== null && row.key_prefix !== null
+        && row.secret_ref !== null && row.configuration_digest !== null && row.activated_at !== null)
+      .map((row) => Object.freeze({
+        generation: exactInteger(row.generation, 'generation'), profileRevisionId: row.profile_revision_id,
+        profileCode: row.profile_code, endpoint: row.endpoint, region: row.region, bucket: row.bucket,
+        keyPrefix: row.key_prefix, secretRef: row.secret_ref,
+        configurationDigest: row.configuration_digest, activatedAt: row.activated_at.toISOString(),
+      }))),
   });
 }

@@ -336,7 +336,7 @@ export const P07_EXPECTED_MIGRATION_COUNT = 24 + P07_MIGRATIONS.length;
 export const P07_04_HISTORY_MANIFEST_DIGEST = 'f087feabb50125ffa39c093aac0090689c775b89cf70fbeddd540ae87b4923f7';
 
 /** SHA-256 of the reviewed migration name:checksum entries, sorted by name and joined by LF. */
-export const P07_HISTORY_MANIFEST_DIGEST = '144188f92968887dc04f00972c4685b46535a38901796c3ae3924457d329b015';
+export const P07_HISTORY_MANIFEST_DIGEST = '2d1a1ae52a43d433b9c1132cfe94d113da06e4e23d0d1ccd6ab2a0bda7e9d31f';
 
 const P07_SQL = `WITH tables AS (
     SELECT * FROM pg_class WHERE relnamespace='foundation'::regnamespace AND relname=ANY($1::text[])
@@ -745,8 +745,8 @@ export const P07_04_PINS = Object.freeze({
  * granted to the two roles). An empty pin is a refusal, not a pass.
  */
 const P07_PINS = Object.freeze({
-  metadata: 'f1b6a213872f955c45ef40ba623a80305e3b425a39fe8e0f4980f1f4ebfd46ae',
-  enforcement: 'a9fab6bf3f243775126156d883f9b5319fbaf5fb3c9e883f976b1789871c71f3',
+  metadata: 'c3e866ee72785067c194a796eddb34d8b4031e5670838d15cd903c8542e1ff96',
+  enforcement: '32b449f722db4ebeea5d352567db22621b4452249e6699405fd78622078bb9f4',
 });
 
 export const P07_PHYSICAL_CONTRACT_DIGEST = createHash('sha256')

@@ -6,22 +6,65 @@
  * на техническом стенде `/`. Секретов здесь нет: `initData` — подписанная платформой
  * строка запуска, которую сервер проверяет сам.
  */
-import { readContactOutcome, type ContactOutcome, type SheetProvider } from './sheet-protocol.js';
+import { readContactOutcome, resolveSheetRoute, type ContactOutcome, type SheetProvider } from './sheet-protocol.js';
+
+const BRIDGE_SCRIPT: Readonly<Record<SheetProvider, string>> = {
+  telegram: 'https://telegram.org/js/telegram-web-app.js?65',
+  max: 'https://st.max.ru/js/max-web-app.js',
+};
+
+function appendBridgeScript(url: string): Promise<void> {
+  return new Promise((resolve) => {
+    const script = document.createElement('script');
+    const finish = (): void => {
+      clearTimeout(timeout);
+      script.onload = null;
+      script.onerror = null;
+      resolve();
+    };
+    const timeout = setTimeout(() => { script.remove(); finish(); }, 10_000);
+    script.src = url;
+    script.referrerPolicy = 'no-referrer';
+    script.onload = finish;
+    script.onerror = finish;
+    document.head.append(script);
+  });
+}
+
+let initialSheetLocation: { readonly pathname: string; readonly hash: string; readonly search: string } | null = null;
+
+function readWindowLocation(): { readonly pathname: string; readonly hash: string; readonly search: string } {
+  if (typeof window === 'undefined') { return { pathname: '/', hash: '', search: '' }; }
+  return { pathname: window.location.pathname, hash: window.location.hash, search: window.location.search };
+}
+
+/** Фиксирует исходный `#fragment` до загрузки внешнего SDK-скрипта. */
+export function captureInitialLocation(): { readonly pathname: string; readonly hash: string; readonly search: string } {
+  const captured = readWindowLocation();
+  initialSheetLocation = captured;
+  return captured;
+}
+
+/** Prepare the platform bridge before mounting a client sheet. */
+export async function loadSheetBridge(pathname: string,
+  install: (url: string) => Promise<void> = appendBridgeScript): Promise<void> {
+  const route = resolveSheetRoute(pathname);
+  if ((route.kind === 'FILES' || route.kind === 'REQUEST') && platformBridge(route.provider) === null) {
+    if (initialSheetLocation === null) { captureInitialLocation(); }
+    await install(BRIDGE_SCRIPT[route.provider]);
+  }
+}
 
 interface BridgeLike {
   readonly initData: unknown;
+  readonly ready: unknown;
   readonly requestContact: unknown;
   readonly close: unknown;
 }
 
 function bridgeOf(value: unknown): BridgeLike | null {
   if (value === null || typeof value !== 'object') { return null; }
-  const candidate = value as Record<string, unknown>;
-  return {
-    initData: candidate['initData'],
-    requestContact: candidate['requestContact'],
-    close: candidate['close'],
-  };
+  return value as BridgeLike;
 }
 
 function globalValue(name: string): unknown {
@@ -50,8 +93,24 @@ export function readInitData(provider: SheetProvider): string | null {
 
 /** Адрес и query текущего документа: fragment никогда не уходит на сервер. */
 export function readLocation(): { readonly pathname: string; readonly hash: string; readonly search: string } {
-  if (typeof window === 'undefined') { return { pathname: '/', hash: '', search: '' }; }
-  return { pathname: window.location.pathname, hash: window.location.hash, search: window.location.search };
+  const live = readWindowLocation();
+  if (initialSheetLocation !== null && live.pathname === initialSheetLocation.pathname
+    && live.hash === '' && initialSheetLocation.hash !== '') {
+    return { pathname: live.pathname, hash: initialSheetLocation.hash, search: live.search };
+  }
+  return live;
+}
+
+/** Сигнал готовности WebView платформенному мосту (`WebApp.ready()`). */
+export function readyPlatformSheet(provider: SheetProvider): boolean {
+  const bridge = platformBridge(provider);
+  if (bridge === null || typeof bridge.ready !== 'function') { return false; }
+  try {
+    (bridge.ready as (this: BridgeLike) => void).call(bridge);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** `requestContact()` платформы: результат нормализуется до трёх нейтральных исходов. */
@@ -59,10 +118,10 @@ export async function requestPlatformContact(provider: SheetProvider): Promise<C
   const bridge = platformBridge(provider);
   if (bridge === null || typeof bridge.requestContact !== 'function') { return { kind: 'UNSUPPORTED' }; }
   try {
-    const result: unknown = await Promise.resolve((bridge.requestContact as () => unknown)());
+    const result: unknown = await (bridge.requestContact as (this: BridgeLike) => unknown).call(bridge);
     return readContactOutcome(result);
-  } catch {
-    return { kind: 'UNSUPPORTED' };
+  } catch (failure) {
+    return readContactOutcome(failure);
   }
 }
 
@@ -70,6 +129,10 @@ export async function requestPlatformContact(provider: SheetProvider): Promise<C
 export function closePlatformSheet(provider: SheetProvider): boolean {
   const bridge = platformBridge(provider);
   if (bridge === null || typeof bridge.close !== 'function') { return false; }
-  (bridge.close as () => void)();
-  return true;
+  try {
+    (bridge.close as (this: BridgeLike) => void).call(bridge);
+    return true;
+  } catch {
+    return false;
+  }
 }

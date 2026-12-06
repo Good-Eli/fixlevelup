@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createCloudWitnessComposition, ManifestWriteGate, readWitnessDbSnapshot } from '../src/infrastructure/cloud-witness/composition.js';
 import { CloudWitnessConfigError, loadCloudWitnessConfigFromEnv } from '../src/infrastructure/cloud-witness/config.js';
+import { CloudWitnessOperationError } from '../src/infrastructure/cloud-witness/errors.js';
 import { CloudRevocationJournal, CloudWitnessRestoreSource } from '../src/infrastructure/cloud-witness/restore-composition.js';
 import { FileClientFileStore, FilePendingLedgerStore, FileRevocationStore } from '../src/infrastructure/cloud-witness/durable-store.js';
 import { WitnessClientFileLedger, WitnessContourWriter, WitnessRevocationJournal } from '../src/infrastructure/cloud-witness/adapters.js';
@@ -255,10 +256,15 @@ describe('cloud witness composition and restore seam', () => {
         const ledger = new WitnessClientFileLedger(writer('witness-clientfiles'), new FileClientFileStore(fresh));
         await ledger.appendDeletionEvent({ eventId: randomUUID(), intentId: randomUUID(), items: [] });
         const restarted = new WitnessClientFileLedger(writer('witness-clientfiles'), new FileClientFileStore(fresh));
-        const second = await restarted.appendDeletionEvent({ eventId: randomUUID(), intentId: randomUUID(), items: [] });
-        expect(second.seq).toBe(2);
+        stand.state.fail = true;
+        await expect(restarted.appendDeletionEvent({ eventId: randomUUID(), intentId: randomUUID(), items: [] }))
+          .rejects.toMatchObject({ code: 'DEPENDENCY_UNAVAILABLE' });
+        expect((await restarted.currentHead()).attestedAfterRestore).toBe(false);
+        stand.state.fail = false;
+        // `currentHead()` performs local-ahead S3 catch-up once S3 recovers, unblocking retention/restore.
+        const healed = await restarted.currentHead();
+        expect(healed).toMatchObject({ headSeq: 2, attestedAfterRestore: true });
         expect(await restarted.verifyLineage()).toMatchObject({ continuous: true, headSeq: 2 });
-        expect((await restarted.currentHead()).attestedAfterRestore).toBe(true);
       } finally { await rm(fresh, { recursive: true, force: true }); }
     });
 
@@ -303,6 +309,16 @@ describe('cloud witness composition and restore seam', () => {
         () => Promise.resolve({ activeGeneration: 2, activeProfileRevisionId: REVISION, generations: [
           { generation: 1, profileRevisionId: SEED_REVISION, configurationDigest: '0'.repeat(64) }] }));
       await expect(source.chain()).rejects.toMatchObject({ code: 'DEPENDENCY_UNAVAILABLE' });
+      const withRepair = { ...manifest, repairMirrors: () => Promise.reject(new Error('repair failed')) };
+      const repairFailingSource = new CloudWitnessRestoreSource(config, withRepair, [],
+        () => Promise.resolve({ activeGeneration: 2, activeProfileRevisionId: REVISION, generations: [
+          { generation: 1, profileRevisionId: SEED_REVISION, configurationDigest: '0'.repeat(64) }] }));
+      await expect(repairFailingSource.chain()).rejects.toBeInstanceOf(CloudWitnessOperationError);
+      await expect(repairFailingSource.chain()).rejects.toMatchObject({ code: 'DEPENDENCY_UNAVAILABLE' });
+      const dbFailingSource = new CloudWitnessRestoreSource(config, withRepair, [],
+        () => Promise.reject(new Error('pg down')));
+      await expect(dbFailingSource.chain()).rejects.toBeInstanceOf(CloudWitnessOperationError);
+      await expect(dbFailingSource.chain()).rejects.toMatchObject({ code: 'DEPENDENCY_UNAVAILABLE' });
     });
 
     it('builds the 1..MAX(G_db, G_manifest) chain from the signed manifest', async () => {
@@ -326,6 +342,18 @@ describe('cloud witness composition and restore seam', () => {
       expect(chain.headGeneration).toBe(2);
       expect(chain.generations.map((entry) => entry.generation)).toEqual([1, 2]);
       expect(chain.manifestAhead).toBe(false);
+      // Adding a 2nd bootstrap mirror whose manifest prefix is initially empty is repaired by `source.chain()`.
+      const dualManifest = manifestOf(new MirroredManifestStore(config, [
+        { profileCode: 'YANDEX_CLOUD', bucket: BUCKET, keyPrefix: KEY_PREFIX, client },
+        { profileCode: 'YANDEX_OBJECT_STORAGE', bucket: `${BUCKET}-mirror`, keyPrefix: KEY_PREFIX, client },
+      ]));
+      const dualSource = new CloudWitnessRestoreSource(config, dualManifest, [
+        { profileCode: 'YANDEX_CLOUD', bucket: BUCKET, keyPrefix: KEY_PREFIX, client },
+        { profileCode: 'YANDEX_OBJECT_STORAGE', bucket: `${BUCKET}-mirror`, keyPrefix: KEY_PREFIX, client },
+      ], () => Promise.resolve({ activeGeneration: 2, activeProfileRevisionId: REVISION, generations: [
+        { generation: 1, profileRevisionId: SEED_REVISION, configurationDigest: DIGEST },
+        { generation: 2, profileRevisionId: REVISION, configurationDigest: DIGEST }] }));
+      expect((await dualSource.chain()).headGeneration).toBe(2);
     });
 
     it('presents the revocation contour as a read-only journal', async () => {

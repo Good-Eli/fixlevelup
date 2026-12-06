@@ -17,12 +17,14 @@ function absent044ArtifactsSql(): string {
   const parts: string[] = [...new Set(P07_044_TABLES)]
     .map((table) => `to_regclass('foundation.${table}') IS NULL`);
   parts.push(...[...new Set(P07_044_FUNCTIONS)]
-    .map((fn) => `to_regprocedure('foundation.${fn}()') IS NULL`));
+    .map((fn) => `to_regprocedure('foundation.${fn}()') IS NULL
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE pronamespace = 'foundation'::regnamespace AND proname = '${fn}')`));
   // The `044` column deltas belong to the same generation: a schema that already carries
   // them is not the historical snapshot even if a table was dropped again.
   for (const [table, column] of [
     ['channel_binding_consent_changes', 'action'],
     ['public_price_estimate_series', 'fault_id'],
+    ['public_price_estimate_series', 'fault_kind'],
     ['pricing_policy_versions', 'express_threshold_minutes'],
   ] as const) {
     parts.push(`NOT EXISTS (SELECT 1 FROM pg_attribute
@@ -45,7 +47,8 @@ function absentArtifactsSql(): string {
   const parts: string[] = [
     ...new Set(tables),
   ].map((table) => `to_regclass('foundation.${table}') IS NULL`);
-  parts.push(...[...new Set(functions)].map((fn) => `to_regprocedure('foundation.${fn}()') IS NULL`));
+  parts.push(...[...new Set(functions)].map((fn) => `to_regprocedure('foundation.${fn}()') IS NULL
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE pronamespace = 'foundation'::regnamespace AND proname = '${fn}')`));
   // §7.1: the contract names the predicate EXACTLY as `code LIKE 'cloud.witness.%'`, not as an
   // enumeration of the two seeded codes. The prefix form is strictly wider and therefore
   // fail-closed: a partially applied `043` that already inserted any future `cloud.witness.*`

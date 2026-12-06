@@ -23,12 +23,12 @@ import {
   type ChannelsFetch,
 } from '../../web/app/channels/channels.js';
 import {
-  ClaimRegistry, bootstrapFiles, claimFile, contentRequest, releaseClaim, releaseTrackedClaims,
-  type SheetFetch, type SheetRequestInit,
+  ClaimRegistry, acquirePhotoClaim, bootstrapFiles, claimFile, contentRequest, releaseClaim, releaseTrackedClaims,
+  type SheetFetch, type SheetRequestInit, type SheetResponse,
 } from '../../miniapp/src/sheet-client.js';
 import {
   FORBIDDEN_QUERY_KEYS, PHOTO_MIMES, SHEET_FRAGMENT_LIMIT, SHEET_TEXT,
-  bootstrapUrl, buildSheetFragment, decodeBootstrap, parseContactFragment, parseSheetFragment,
+  bootstrapUrl, buildSheetFragment, decodeBootstrap, decodeClaim, parseContactFragment, parseSheetFragment,
   photoFiles, releaseBody, resolveSheetRoute, sheetHeaders,
 } from '../../miniapp/src/sheet-protocol.js';
 
@@ -189,11 +189,20 @@ describe('D113 · канонический транспорт OPEN_MINIAPP_SHEET
     expect(SHEET_FRAGMENT_LIMIT).toBe(80);
     const longToken = 'A'.repeat(64);
     expect(parseSheetFragment(buildSheetFragment(longToken, CONNECTION_ID))).toEqual({ ok: false, reason: 'FRAGMENT_TOO_LONG' });
+    // Граница 80 символов с ведущим `#`: `#ui=<37>&c=<36>` -> length 80 -> FRAGMENT_TOO_LONG.
+    const exact80 = buildSheetFragment('A'.repeat(37), CONNECTION_ID);
+    expect(exact80).toHaveLength(80);
+    expect(parseSheetFragment(exact80)).toEqual({ ok: false, reason: 'FRAGMENT_TOO_LONG' });
+    const ok79 = buildSheetFragment('A'.repeat(36), CONNECTION_ID);
+    expect(ok79).toHaveLength(79);
+    expect(parseSheetFragment(ok79).ok).toBe(true);
   });
 
-  it('безопасно отказывает при requestHandle/requestId в query-строке', () => {
+  it('безопасно отказывает при requestHandle/requestId в query-строке (без учёта регистра)', () => {
     for (const key of FORBIDDEN_QUERY_KEYS) {
       expect(parseSheetFragment(`#ui=${ACTION_TOKEN}&c=${CONNECTION_ID}`, `?${key}=x`))
+        .toEqual({ ok: false, reason: 'FORBIDDEN_QUERY' });
+      expect(parseSheetFragment(`#ui=${ACTION_TOKEN}&c=${CONNECTION_ID}`, `?${key.toUpperCase()}=x`))
         .toEqual({ ok: false, reason: 'FORBIDDEN_QUERY' });
     }
     expect(parseSheetFragment('', '?requestId=' + TG_OPTION_ID)).toEqual({ ok: false, reason: 'FORBIDDEN_QUERY' });
@@ -207,9 +216,10 @@ describe('D113 · канонический транспорт OPEN_MINIAPP_SHEET
     // before the duplicate key is rejected, so the padding is explicit.
     expect(parseSheetFragment(`#ui=${'a'.repeat(40)}&c=${CONNECTION_ID}&ui=duplicate`))
       .toEqual({ ok: false, reason: 'FRAGMENT_TOO_LONG' });
-    expect(parseSheetFragment(`#ui=aaaaaaaa&c=${CONNECTION_ID}&ui=aaaaaaaa`))
+    expect(parseSheetFragment(`#ui=aaaaaaaaaaaaaaaa&c=${CONNECTION_ID}&ui=aaaaaaaa`))
       .toEqual({ ok: false, reason: 'FRAGMENT_MALFORMED' });
     expect(parseSheetFragment(`#ui=${ACTION_TOKEN}&c=not-a-uuid`)).toEqual({ ok: false, reason: 'FRAGMENT_MALFORMED' });
+    expect(parseSheetFragment(`#ui=${'a'.repeat(15)}&c=${CONNECTION_ID}`)).toEqual({ ok: false, reason: 'FRAGMENT_MALFORMED' });
     expect(parseSheetFragment(`#ui=short&c=${CONNECTION_ID}`)).toEqual({ ok: false, reason: 'FRAGMENT_MALFORMED' });
   });
 
@@ -303,12 +313,51 @@ describe('D113 · 5-й bootstrap-маршрут и photo-only галерея', (
       'handle-1234567890', FILE_ID, claim);
     expect(content.url).toBe(`/api/v1/channels/max/miniapp/files/${FILE_ID}/claims/${CLAIM_ID}/content`);
     expect(content.url).not.toContain('?');
+    expect(content.init.headers['Accept']).toBe('image/jpeg, image/png, image/webp');
     expect(content.init.headers['X-File-Claim-Secret']).toBe(CLAIM_SECRET);
     expect(JSON.stringify(content.init)).not.toContain('claimSecret=');
+    expect(() => decodeClaim({ data: { ...claimBody, claimSecret: 'too-short' } })).toThrow();
+    expect(() => decodeClaim({ data: { ...claimBody, issueGeneration: 0 } })).toThrow();
   });
 });
 
 describe('D113 · освобождение claim через keepalive', () => {
+  it('освобождает грант, ответ на создание которого пришёл после сворачивания шторки', async () => {
+    const registry = new ClaimRegistry();
+    const calls: RecordedCall[] = [];
+    let finishClaim: (response: SheetResponse) => void = () => { throw new Error('Claim request not started'); };
+    const claimResponse = new Promise<SheetResponse>((resolveClaim) => { finishClaim = resolveClaim; });
+    const network: SheetFetch = (url, init) => {
+      calls.push({ url, init });
+      return init.keepalive === true
+        ? Promise.resolve({ ok: true, status: 204, json: () => Promise.reject(new Error('empty')) })
+        : claimResponse;
+    };
+    const result = acquirePhotoClaim(network, 'max',
+      { initData: 'init-data-max-1234567890', connectionId: CONNECTION_ID }, 'handle-1234567890', FILE_ID, registry);
+    expect(registry.drain()).toEqual([]);
+    expect(calls[0]?.init.signal?.aborted).toBe(false);
+    finishClaim({ ok: true, status: 200, json: () => Promise.resolve(claimBody) });
+    await expect(result).resolves.toBeNull();
+    expect(registry.size).toBe(0);
+    expect(calls[1]?.init).toMatchObject({ keepalive: true,
+      body: JSON.stringify({ issueGeneration: 3, reason: 'CLOSED' }) });
+  });
+
+  it('учитывает только подтверждённые или успешно принятые release-запросы', async () => {
+    const claim = { claimId: CLAIM_ID, claimSecret: CLAIM_SECRET, issueGeneration: 3,
+      expiresAt: '2026-12-05T09:10:00.000Z' };
+    const { calls, fetchImpl } = sheetFetch([
+      { status: 503 }, { status: 200, body: { data: { released: false } } },
+      { status: 200, body: { released: true } },
+    ]);
+    const result = await releaseTrackedClaims(fetchImpl, 'max',
+      { initData: 'init-data-max-1234567890', connectionId: CONNECTION_ID }, 'handle-1234567890',
+      [FILE_ID, MAX_OPTION_ID, CATALOG_ID].map(fileId => ({ fileId, claim })), 'CLOSED');
+    expect(calls).toHaveLength(3);
+    expect(result).toBe(1);
+  });
+
   it('вызывает POST .../claims/:claimId/release с { issueGeneration, reason } и keepalive', async () => {
     const { calls, fetchImpl } = sheetFetch([{ body: { data: claimBody } }, { body: {} }]);
     const context = { initData: 'init-data-telegram-123456', connectionId: CONNECTION_ID };

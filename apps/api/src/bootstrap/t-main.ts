@@ -34,6 +34,7 @@ import { RevocationReconciler, RevocationRuntimeGate } from '../history/revocati
 import {
   cloudWitnessModule, createCloudWitnessRuntime, createDeferredCloudWitnessAuthorization,
 } from '../infrastructure/cloud-witness/t-composition.js';
+import { CloudWitnessOperationError } from '../infrastructure/cloud-witness/errors.js';
 import type { WitnessCredential } from '../infrastructure/cloud-witness/composition.js';
 import { CLOUD_WITNESS_PROFILE_CODES } from '../infrastructure/cloud-witness/config.js';
 import type { DatabaseConfig } from '../infrastructure/database/runtime-database.js';
@@ -215,30 +216,22 @@ try {
   // provisioning state, and every live writer refuses on its own until Register + Probe +
   // Switch have completed, so a seed database can still be bootstrapped without admitting a
   // single live write.
+  if (typeof runtime.composition.manifest.repairMirrors === 'function') {
+    try {
+      await runtime.composition.manifest.serialize(() =>
+        runtime.generationLock(async () => { await runtime.composition.manifest.repairMirrors?.(); }));
+    } catch (error) {
+      if (error instanceof CloudWitnessOperationError && error.code === 'CLOUD_WITNESS_INTEGRITY_VIOLATION') {
+        logger.event('cloud_witness_integrity_violation');
+        throw new Error('Cloud witness parity check failed', { cause: error });
+      }
+    }
+  }
   const verdict = await runtime.gate.verdict();
   if (verdict.blocked && verdict.reason !== 'SEED_PLACEHOLDER') {
     logger.event(verdict.reason === 'SIGNATURE_INVALID' || verdict.reason === 'PARITY_MISMATCH'
       ? 'cloud_witness_integrity_violation' : 'cloud_witness_unavailable');
     throw new Error('Cloud witness parity check failed');
-  }
-  if (!verdict.blocked) {
-    // §5(3): the merged cloud history is APPLIED at boot, not merely validated. The reconciler
-    // replays the witness-backed local journal together with the VERIFIED cloud journal, so a
-    // rollback that happened while this process was down cannot leave a revoked resource
-    // readable; a broken chain or an unapplied fence aborts the start.
-    const mergedHistory = await runtime.restore.mergedHistory();
-    await new RevocationReconciler().reconcile(pool, runtime.revocationJournal,
-      new RevocationRuntimeGate(), {
-        witness: {
-          chain: () => runtime.restore.chain(),
-          journal: () => Promise.resolve(mergedHistory.revocationJournal),
-        },
-      });
-    // The client-file deletion chain is part of the same merged history: a chain that did not
-    // verify must block the boot instead of surfacing later as an unapplied deletion.
-    if (!mergedHistory.clientFileHistory.attestedAfterRestore) {
-      throw new Error('Cloud witness client-file history is not attested');
-    }
   }
   // The local durable client-file ledger is the other half of the same contour: a broken chain
   // is a startup failure, and an unattested head keeps every deletion operation fail-closed
@@ -254,6 +247,29 @@ try {
     // and the next `appendDeletionEvent` performs the idempotent catch-up that repairs it.
     logger.event('cloud_witness_unavailable');
   }
+  if (!verdict.blocked) {
+    const mergedHistory = await runtime.restore.mergedHistory();
+    const witnessed = mergedHistory.clientFileHistory;
+    const local = await runtime.clientFileLedger.readDeletionEvents(witnessed.headSeq);
+    if (!witnessed.attestedAfterRestore || local.length !== witnessed.events.length
+      || (clientFileHead.attestedAfterRestore && clientFileHead.headSeq !== witnessed.headSeq)
+      || witnessed.events.some((event, index) => {
+        const counterpart = local[index];
+        return counterpart === undefined || counterpart.seq !== event.seq || counterpart.hash !== event.hash
+          || counterpart.eventId !== event.eventId || counterpart.intentId !== event.intentId;
+      })) {
+      throw new Error('Cloud witness client-file history disagrees with durable state');
+    }
+    // Validate the deletion ledger before reconciliation marks runtime ready. A local-ahead
+    // publication remains retryable, while a missing or divergent local prefix requires restore.
+    await new RevocationReconciler().reconcile(pool, runtime.revocationJournal,
+      new RevocationRuntimeGate(), {
+        witness: {
+          chain: () => runtime.restore.chain(),
+          journal: () => Promise.resolve(mergedHistory.revocationJournal),
+        },
+      });
+  }
   const witness = cloudWitnessModule(runtime, {
     authorizationService: witnessAuthorization, webAuthConfig: webAuth,
   });
@@ -262,14 +278,29 @@ try {
   // is the root-module provider that owns it; resolving the provider (not a fresh instance) keeps
   // ONE authorization pool and ONE `withCloudWitness` policy for the whole process.
   witnessAuthorization.bind(app.get(AuthorizationResources).service);
-  registerShutdown(app, config, logger);
-  // The pools this process OWNS are released on shutdown: neither the witness runtime nor the
-  // Nest container created them, so their lifetime is this bootstrap's.
+  // The pools this process OWNS are released on shutdown AFTER `app.close()` drains HTTP:
+  // neither the witness runtime nor the Nest container created them, so their lifetime is this
+  // bootstrap's.
+  let closedOwned = false;
   const closeOwned = async (): Promise<void> => {
+    if (closedOwned) { return; }
+    closedOwned = true;
     await Promise.allSettled([runtime.close(), pool.end(), operatorPool.end()]);
   };
-  process.once('SIGINT', () => { void closeOwned(); });
-  process.once('SIGTERM', () => { void closeOwned(); });
+  let notifyAppClosed = (): void => undefined;
+  const appClosed = new Promise<void>((resolve) => { notifyAppClosed = resolve; });
+  const rawAppClose = app.close.bind(app);
+  app.close = async (): Promise<void> => {
+    try {
+      await rawAppClose();
+    } finally {
+      notifyAppClosed();
+      await closeOwned();
+    }
+  };
+  registerShutdown(app, config, logger);
+  process.once('SIGINT', () => { void appClosed.then(closeOwned); });
+  process.once('SIGTERM', () => { void appClosed.then(closeOwned); });
   logger.event('started');
 } catch (error) {
   if (error !== STAGE_DONE) { logger.event('startup_failed'); }

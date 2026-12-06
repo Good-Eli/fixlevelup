@@ -250,7 +250,8 @@ function EstimateStream({ io, cityId, manage, selected }: Scope & { selected: P0
       setIdentity(undefined); setMismatch(false);
       io.read('estimateGet', { params }, detail => {
         if (detail.id !== selected.id || detail.cityId !== cityId || detail.version !== selected.version || detail.archivedAt !== selected.archivedAt
-            || detail.code !== selected.code || detail.categoryId !== selected.categoryId) { setMismatch(true); return; }
+            || detail.code !== selected.code || detail.categoryId !== selected.categoryId
+            || (detail.faultId ?? null) !== (selected.faultId ?? null)) { setMismatch(true); return; }
         setIdentity(detail);
       });
     }}>Загрузить точный диапазон</button>

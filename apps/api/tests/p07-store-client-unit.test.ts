@@ -10,6 +10,7 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { generateKeyPairSync } from 'node:crypto';
+import { PassThrough, Readable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   CLOUD_WITNESS_ENDPOINT, CLOUD_WITNESS_MAX_RESPONSE_BODY_BYTES, CLOUD_WITNESS_REGION,
@@ -24,6 +25,7 @@ import {
   createWitnessS3Client, operationSignal, transportTarget, witnessTransportAgent,
 } from '../src/infrastructure/cloud-witness/s3-client.js';
 import type { TechnicalEvent } from '../src/runtime/safe-logger.js';
+import { installResponseBodyCap } from '../src/files/storage/response-limiter.js';
 
 // ---------------------------------------------------------------------------
 // The in-process S3 stand: the exact subset the witness client uses.
@@ -196,6 +198,26 @@ function client(endpoint: string): ReturnType<typeof createWitnessS3Client> {
   return createWitnessS3Client(cfg, transportTarget(cfg, CLOUD_WITNESS_ENDPOINT, CLOUD_WITNESS_REGION,
     'stand-key', 'stand-secret'));
 }
+
+it('cancels the capped witness body when cancellation arrives after response headers', async () => {
+  const source = new PassThrough();
+  const client: Parameters<typeof installResponseBodyCap>[0] = { config: { requestHandler: {
+    handle: () => Promise.resolve({
+      response: { statusCode: 200, headers: {}, body: source },
+    }),
+  } } };
+  const caller = new AbortController();
+  installResponseBodyCap(client, 1024,
+    { capSuccessfulGet: true, cancelBodyOnAbort: true });
+  const { response } = await client.config.requestHandler.handle({ method: 'GET' }, { abortSignal: caller.signal });
+  if (!(response.body instanceof Readable)) { throw new Error('Expected a readable response'); }
+  expect(response.body).not.toBe(source);
+  const read = response.body.toArray();
+  caller.abort();
+  expect(response.body.destroyed).toBe(true);
+  await expect(read).rejects.toMatchObject({ name: 'AbortError' });
+  expect(source.destroyed).toBe(true);
+});
 
 // ---------------------------------------------------------------------------
 // §3.2 · closed configuration

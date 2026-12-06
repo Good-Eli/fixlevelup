@@ -17,10 +17,8 @@ const ESTIMATE_FAULT_ID = 'public_price_estimate_series.fault_id';
 const POLICY_EXPRESS_THRESHOLD = 'pricing_policy_versions.express_threshold_minutes';
 const COLUMNS: readonly string[] = Object.freeze([ESTIMATE_FAULT_ID, POLICY_EXPRESS_THRESHOLD]);
 
-// Presence is a property of the database behind a pool, not of a request. The probe is
-// executed at most once per physical pool connection and kept as a promise in a WeakMap:
-// a released connection is collected with its entry (no leak), and a failed probe is
-// evicted so the next call retries instead of caching an error forever.
+// Reuse in-flight probes per client or pool. Cache confirmed presence; an older schema
+// can acquire the columns while the same client or pool is still active.
 const cache = new WeakMap<object, Promise<P044Columns>>();
 
 // `pg_attribute` rather than `information_schema.columns`: the answer must not depend on
@@ -43,13 +41,18 @@ async function probe(client: CatalogClient): Promise<P044Columns> {
   });
 }
 
-/** Cached (per pool connection) availability of the `044` pricing columns. */
+/** Availability of the `044` pricing columns for the supplied client or pool. */
 export async function p044Columns(client: CatalogClient): Promise<P044Columns> {
   const key: object = client;
   const cached = cache.get(key);
   if (cached !== undefined) { return cached; }
   const pending = probe(client);
   cache.set(key, pending);
-  pending.catch(() => { cache.delete(key); });
+  void pending.then(
+    (columns) => {
+      if (!columns.estimateFaultId || !columns.policyExpressThresholdMinutes) { cache.delete(key); }
+    },
+    () => { cache.delete(key); },
+  );
   return pending;
 }

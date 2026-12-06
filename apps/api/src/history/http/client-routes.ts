@@ -7,7 +7,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { All, Catch, Controller, Inject, Req, Res } from '@nestjs/common';
+import { All, Catch, Controller, HttpException, Inject, Req, Res } from '@nestjs/common';
 import type { ArgumentsHost, ExceptionFilter } from '@nestjs/common';
 import { P05_PROBLEM_STATUS, P05DecodeError, p05DecodeStatus } from '@fixlevelup/p03-contracts/p05';
 import type { P05ProblemCode } from '@fixlevelup/p03-contracts/p05';
@@ -447,6 +447,29 @@ export function sendClientProblem(res: ServerResponse, error: unknown): void {
         if (Object.hasOwn(P05_PROBLEM_STATUS, error.code)) {
           code = error.code;
         }
+        break;
+    }
+  } else if (error instanceof HttpException) {
+    switch (error.getStatus()) {
+      case 400:
+        code = 'MALFORMED';
+        break;
+      case 401:
+        code = 'UNAUTHORIZED';
+        break;
+      case 403:
+        code = 'FORBIDDEN';
+        break;
+      case 404:
+        code = 'NOT_FOUND';
+        break;
+      case 413:
+        code = 'BODY_TOO_LARGE';
+        break;
+      case 415:
+        code = 'UNSUPPORTED_MEDIA_TYPE';
+        break;
+      default:
         break;
     }
   }
@@ -1062,7 +1085,12 @@ export async function dispatchClientHttpRequest(
               bindingVersion: rec['bindingVersion'],
               changedAt: rec['changedAt'],
             }
-          : {}),
+          : rec['replaced'] === false
+            ? {
+                replaced: false,
+                ...(rec['maxNewProfileHint'] === true ? { maxNewProfileHint: true } : {}),
+              }
+            : {}),
       });
     } else {
       sendJson(res, 200, data);

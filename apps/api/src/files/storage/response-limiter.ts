@@ -43,7 +43,7 @@
  * `client.destroy()` keep working.
  */
 import { IncomingMessage } from 'node:http';
-import { Readable, Transform } from 'node:stream';
+import { addAbortSignal, Readable, Transform } from 'node:stream';
 
 /**
  * The single failure this module produces. It is deliberately not a
@@ -83,6 +83,10 @@ type RawHandler = {
 /** The client surface this module needs: the resolved config and nothing else. */
 interface ClientWithHandler {
   config: { requestHandler: RawHandler };
+}
+
+function responseSocket(body: IncomingMessage): IncomingMessage['socket'] | null {
+  return body.socket;
 }
 
 /** Track the handler and raw body, not just SDK send(). */
@@ -126,7 +130,7 @@ export class ProbeTransport {
       this.markUncertain();
       return;
     }
-    const socket = body.socket;
+    const socket = responseSocket(body);
     const cancel = (): void => { destroySource(body); };
     this.track(new Promise<void>((resolve) => {
       const finished = (): void => {
@@ -136,7 +140,7 @@ export class ProbeTransport {
         resolve();
       };
       const closed = (): void => {
-        if (socket.closed) {
+        if (socket === null || socket.closed) {
           finished();
         } else {
           // A prematurely destroyed IncomingMessage may have finished emitting
@@ -316,8 +320,9 @@ function isServiceBody(request: RawRequest, statusCode: number, capSuccessfulGet
  * and config extensions keep seeing a normal handler.
  */
 export function installResponseBodyCap(client: ClientWithHandler, maxResponseBodyBytes: number,
-  options?: { readonly capSuccessfulGet?: boolean }): void {
+  options?: { readonly capSuccessfulGet?: boolean; readonly cancelBodyOnAbort?: boolean }): void {
   const capSuccessfulGet = options?.capSuccessfulGet === true;
+  const cancelBodyOnAbort = options?.cancelBodyOnAbort === true;
   const original = client.config.requestHandler;
   const capped: RawHandler = {
     metadata: original.metadata,
@@ -363,7 +368,13 @@ export function installResponseBodyCap(client: ClientWithHandler, maxResponseBod
         destroySource(response.body);
         throw new ResponseBodyLimitError();
       }
-      response.body = boundBody(response.body, maxResponseBodyBytes);
+      const body = boundBody(response.body, maxResponseBodyBytes);
+      // The SDK can stop observing its signal after it returns response headers.
+      // Witness operations also need the deadline to cover consumption of the body.
+      if (cancelBodyOnAbort && signal instanceof AbortSignal && body instanceof Readable) {
+        addAbortSignal(signal, body);
+      }
+      response.body = body;
       return { response };
     },
   };

@@ -19,8 +19,10 @@
  *      `min_delta..max_delta` начисляются ОТДЕЛЬНО на обе границы вилки;
  *   5. обязательный `disclaimer` из P04 всегда возвращается вместе с числом.
  */
-import type { P07VisitWindow } from '@fixlevelup/p03-contracts/p07';
+import { P07_MAX_VISIT_WINDOWS, P07_MAX_WINDOW_MS, type P07VisitWindow } from '@fixlevelup/p03-contracts/p07';
 import type { Pool, PoolClient } from 'pg';
+import { p044Columns } from '../../pricing/repository/columns.js';
+import { containsAt, effectiveEnd } from '../../pricing/repository/read-support.js';
 
 export type ActiveTariffBadge = 'EXPRESS' | 'EVENING' | 'NIGHT';
 
@@ -36,6 +38,9 @@ export const EXPRESS_THRESHOLD_MIN_MINUTES = 15;
 export const EXPRESS_THRESHOLD_MAX_MINUTES = 1440;
 
 export type RoundingMode = 'HALF_UP' | 'DOWN';
+/** Small amounts retain their numeric representation. Wider values use exact decimal strings. */
+type MinorAmount = number | string;
+const BASIS_POINTS = 10_000n;
 
 export type EstimatePreviewErrorCode = 'INVALID_INPUT';
 
@@ -57,8 +62,8 @@ export interface PublicEstimateRecord {
   readonly publishedAt: string;
   readonly validFrom: string;
   readonly validUntil: string | null;
-  readonly minMinor: number;
-  readonly maxMinor: number;
+  readonly minMinor: MinorAmount;
+  readonly maxMinor: MinorAmount;
   readonly currency: string;
   readonly disclaimer: string;
 }
@@ -84,13 +89,13 @@ export interface PriceRuleRecord {
   readonly currency: string;
   readonly validFrom: string;
   readonly validUntil: string | null;
-  readonly fixedMinor: number | null;
+  readonly fixedMinor: MinorAmount | null;
   /** Ставка в базисных пунктах (`RATE`), 1..10000. */
   readonly rateBps: number | null;
-  readonly minBase: number | null;
-  readonly maxBase: number | null;
-  readonly minDelta: number | null;
-  readonly maxDelta: number | null;
+  readonly minBase: MinorAmount | null;
+  readonly maxBase: MinorAmount | null;
+  readonly minDelta: MinorAmount | null;
+  readonly maxDelta: MinorAmount | null;
   readonly startMinute: number | null;
   readonly endMinute: number | null;
   readonly wrapsMidnight: boolean | null;
@@ -132,8 +137,8 @@ export interface EstimatePreviewInput {
 
 export interface EstimatePreviewResult {
   readonly available: boolean;
-  readonly minMinor: number | null;
-  readonly maxMinor: number | null;
+  readonly minMinor: MinorAmount | null;
+  readonly maxMinor: MinorAmount | null;
   readonly currency: string | null;
   /** Готовая строка карточки Превью (числовая либо нейтральная). */
   readonly label: string;
@@ -144,92 +149,53 @@ export interface EstimatePreviewResult {
   readonly roundingMode: RoundingMode;
   readonly appliedRuleIds: readonly string[];
   /** Начисленная надбавка на нижнюю/верхнюю границу (минорные единицы). */
-  readonly surcharge: { readonly minMinor: number; readonly maxMinor: number };
+  readonly surcharge: { readonly minMinor: MinorAmount; readonly maxMinor: MinorAmount };
 }
 
 // ---------------------------------------------------------------------------
 // Календарь города: локальная минута суток (UTC-независимо от хоста).
 // ---------------------------------------------------------------------------
 
-interface LocalStamp {
-  readonly year: number;
-  readonly month: number;
-  readonly day: number;
-  readonly minuteOfDay: number;
-}
-
-const localFormatterCache = new Map<string, Intl.DateTimeFormat>();
-
 function localFormatter(timeZone: string): Intl.DateTimeFormat {
-  const cached = localFormatterCache.get(timeZone);
-  if (cached !== undefined) { return cached; }
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    hourCycle: 'h23',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-  localFormatterCache.set(timeZone, formatter);
-  return formatter;
-}
-
-function localStamp(instant: Date, timeZone: string): LocalStamp {
-  const values = new Map<string, number>();
-  for (const part of localFormatter(timeZone).formatToParts(instant)) {
-    if (part.type === 'literal') { continue; }
-    values.set(part.type, Number.parseInt(part.value, 10));
-  }
-  const year = values.get('year');
-  const month = values.get('month');
-  const day = values.get('day');
-  const hour = values.get('hour');
-  const minute = values.get('minute');
-  if (year === undefined || month === undefined || day === undefined || hour === undefined || minute === undefined) {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hourCycle: 'h23',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
     throw new EstimatePreviewError('INVALID_INPUT');
   }
-  return { year, month, day, minuteOfDay: hour * 60 + minute };
 }
 
-function dayIndex(stamp: LocalStamp): number {
-  return Date.UTC(stamp.year, stamp.month - 1, stamp.day) / 86_400_000;
-}
-
-/** Минутные сегменты `[start, end)` в локальных сутках города. */
-type MinuteSegment = readonly [number, number];
-
-function windowSegments(window: P07VisitWindow, timeZone: string): readonly MinuteSegment[] {
-  const from = new Date(window.from);
-  const to = new Date(window.to);
-  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || to.getTime() <= from.getTime()) {
-    throw new EstimatePreviewError('INVALID_INPUT');
+/** Local minutes actually reached by the half-open UTC intervals. DST gaps stay empty. */
+function visitLocalMinutes(windows: readonly P07VisitWindow[], formatter: Intl.DateTimeFormat): ReadonlySet<number> {
+  if (windows.length > P07_MAX_VISIT_WINDOWS) { throw new EstimatePreviewError('INVALID_INPUT'); }
+  const minutes = new Set<number>();
+  for (const { from, to } of windows) {
+    const fromMs = Date.parse(from);
+    const toMs = Date.parse(to);
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs || toMs - fromMs > P07_MAX_WINDOW_MS) {
+      throw new EstimatePreviewError('INVALID_INPUT');
+    }
+    for (let cursor = Math.floor(fromMs / 60_000) * 60_000; cursor < toMs; cursor += 60_000) {
+      const parts = formatter.formatToParts(cursor);
+      const hour = Number(parts.find((part) => part.type === 'hour')?.value);
+      const minute = Number(parts.find((part) => part.type === 'minute')?.value);
+      minutes.add(hour * 60 + minute);
+    }
   }
-  const fromStamp = localStamp(from, timeZone);
-  const toStamp = localStamp(to, timeZone);
-  const dayDelta = dayIndex(toStamp) - dayIndex(fromStamp);
-  if (dayDelta <= 0) {
-    return [[fromStamp.minuteOfDay, toStamp.minuteOfDay]];
-  }
-  const segments: MinuteSegment[] = [[fromStamp.minuteOfDay, 1440]];
-  for (let day = 1; day < dayDelta; day += 1) { segments.push([0, 1440]); }
-  if (toStamp.minuteOfDay > 0) { segments.push([0, toStamp.minuteOfDay]); }
-  return segments;
+  return minutes;
 }
 
-function ruleSegments(rule: PriceRuleRecord): readonly MinuteSegment[] {
-  if (rule.startMinute === null || rule.endMinute === null) { return []; }
-  if (rule.wrapsMidnight === true || rule.startMinute > rule.endMinute) {
-    return [[rule.startMinute, 1440], [0, rule.endMinute]];
-  }
-  return [[rule.startMinute, rule.endMinute]];
-}
-
-function intersects(left: readonly MinuteSegment[], right: readonly MinuteSegment[]): boolean {
-  for (const [leftStart, leftEnd] of left) {
-    for (const [rightStart, rightEnd] of right) {
-      if (Math.max(leftStart, rightStart) < Math.min(leftEnd, rightEnd)) { return true; }
+function tariffIntersects(rule: PriceRuleRecord, minutes: ReadonlySet<number>): boolean {
+  const { startMinute, endMinute } = rule;
+  if (startMinute === null || endMinute === null) { return false; }
+  const wrapsMidnight = rule.wrapsMidnight === true || startMinute > endMinute;
+  for (const minute of minutes) {
+    if (wrapsMidnight ? minute >= startMinute || minute < endMinute : minute >= startMinute && minute < endMinute) {
+      return true;
     }
   }
   return false;
@@ -257,10 +223,9 @@ function pickBaseEstimate(input: EstimatePreviewInput, now: Date): PublicEstimat
   let best: PublicEstimateRecord | null = null;
   for (const estimate of pool) {
     if (best === null) { best = estimate; continue; }
-    if (estimate.maxMinor > best.maxMinor
-      || (estimate.maxMinor === best.maxMinor && estimate.minMinor > best.minMinor)
-      || (estimate.maxMinor === best.maxMinor && estimate.minMinor === best.minMinor
-        && estimate.seriesId < best.seriesId)) {
+    const maxDiff = exactMinor(estimate.maxMinor) - exactMinor(best.maxMinor);
+    const minDiff = exactMinor(estimate.minMinor) - exactMinor(best.minMinor);
+    if (maxDiff > 0n || (maxDiff === 0n && (minDiff > 0n || (minDiff === 0n && estimate.seriesId < best.seriesId)))) {
       best = estimate;
     }
   }
@@ -309,37 +274,66 @@ function badgeForKind(kind: PriceRuleRecord['kind']): ActiveTariffBadge | null {
   }
 }
 
-function badgeActive(input: EstimatePreviewInput, badge: ActiveTariffBadge, rule: PriceRuleRecord,
-  now: Date, thresholdMinutes: number): boolean {
-  if (badge === 'EXPRESS') {
-    if (input.asSoonAsPossible) { return true; }
-    const limit = now.getTime() + thresholdMinutes * 60_000;
-    return input.visitWindows.some((window) => {
-      const start = Date.parse(window.from);
-      return !Number.isNaN(start) && start <= limit;
-    });
+function expressActive(input: EstimatePreviewInput, now: Date, thresholdMinutes: number): boolean {
+  const limit = now.getTime() + thresholdMinutes * 60_000;
+  return input.asSoonAsPossible || input.visitWindows.some((window) => Date.parse(window.from) <= limit);
+}
+
+function signedMinor(value: MinorAmount): bigint {
+  if (typeof value === 'number' ? !Number.isSafeInteger(value) : !/^-?\d+$/u.test(value)) {
+    throw new EstimatePreviewError('INVALID_INPUT');
   }
-  const segments = input.visitWindows.flatMap((window) => windowSegments(window, input.cityTimeZone));
-  if (segments.length < 1) { return false; }
-  return intersects(segments, ruleSegments(rule));
+  return BigInt(value);
 }
 
-function roundMinor(value: number, mode: RoundingMode): number {
-  if (mode === 'HALF_UP') { return Math.floor(value + 0.5); }
-  return Math.floor(value);
+function exactMinor(value: MinorAmount): bigint {
+  const parsed = signedMinor(value);
+  if (parsed < 0n) { throw new EstimatePreviewError('INVALID_INPUT'); }
+  return parsed;
 }
 
-/** Надбавка одного правила на одну границу вилки (минорные единицы, не округлена). */
-function surchargeOn(bound: number, rule: PriceRuleRecord): number {
-  let basis = bound;
-  if (rule.minBase !== null) { basis = Math.max(basis, rule.minBase); }
-  if (rule.maxBase !== null) { basis = Math.min(basis, rule.maxBase); }
-  let delta = rule.method === 'FIXED'
-    ? (rule.fixedMinor ?? 0)
-    : (basis * (rule.rateBps ?? 0)) / 10_000;
-  if (rule.minDelta !== null) { delta = Math.max(delta, rule.minDelta); }
-  if (rule.maxDelta !== null) { delta = Math.min(delta, rule.maxDelta); }
-  return delta;
+function minorAmount(value: bigint): MinorAmount {
+  const numeric = Number(value);
+  return Number.isSafeInteger(numeric) ? numeric : value.toString();
+}
+
+function clamp(value: bigint, lower: bigint | null, upper: bigint | null): bigint {
+  if (lower !== null && upper !== null && lower > upper) {
+    throw new EstimatePreviewError('INVALID_INPUT');
+  }
+  if (lower !== null && value < lower) { return lower; }
+  if (upper !== null && value > upper) { return upper; }
+  return value;
+}
+
+function scaledMinor(value: MinorAmount | null, scale = 1n): bigint | null {
+  return value === null ? null : exactMinor(value) * scale;
+}
+
+function roundMinor(numerator: bigint, mode: RoundingMode): bigint {
+  return (numerator + (mode === 'HALF_UP' ? BASIS_POINTS / 2n : 0n)) / BASIS_POINTS;
+}
+
+/** Per-rule rounded & clamped surcharge in minor units; enforces P04 minBase/maxBase eligibility. */
+function surchargeMinorOn(bound: bigint, rule: PriceRuleRecord, mode: RoundingMode): bigint {
+  const minBase = scaledMinor(rule.minBase);
+  const maxBase = scaledMinor(rule.maxBase);
+  if (minBase !== null && maxBase !== null && minBase > maxBase) {
+    throw new EstimatePreviewError('INVALID_INPUT');
+  }
+  if ((minBase !== null && bound < minBase) || (maxBase !== null && bound > maxBase)) {
+    return 0n;
+  }
+  if (rule.method !== 'FIXED') {
+    const bps = rule.rateBps ?? 0;
+    if (!Number.isSafeInteger(bps) || bps < 0) {
+      throw new EstimatePreviewError('INVALID_INPUT');
+    }
+  }
+  const rounded = rule.method === 'FIXED'
+    ? exactMinor(rule.fixedMinor ?? 0)
+    : roundMinor(bound * BigInt(rule.rateBps ?? 0), mode);
+  return clamp(rounded, scaledMinor(rule.minDelta), scaledMinor(rule.maxDelta));
 }
 
 function compatibilityKey(left: string, right: string): string {
@@ -349,19 +343,23 @@ function compatibilityKey(left: string, right: string): string {
 /**
  * Выбирает активные совместимые правила: по одному на плашку, в порядке
  * приоритета (`price_rule_priorities`, большее значение — раньше), с проверкой
- * матрицы `price_rule_compatibilities` (пустая матрица = ограничений нет).
+ * матрицы `price_rule_compatibilities`.
  */
 function selectRules(input: EstimatePreviewInput, now: Date, thresholdMinutes: number,
-  currency: string): { readonly badges: readonly ActiveTariffBadge[]; readonly rules: readonly PriceRuleRecord[] } {
+  currency: string, formatter: Intl.DateTimeFormat): { readonly badges: readonly ActiveTariffBadge[]; readonly rules: readonly PriceRuleRecord[] } {
   const compatible = new Set(input.compatibilities.map((pair) => compatibilityKey(pair.leftRuleId, pair.rightRuleId)));
   const priorityOf = new Map(input.priorities.map((entry) => [entry.ruleId, entry.priority]));
+  const express = expressActive(input, now, thresholdMinutes);
+  let localMinutes: ReadonlySet<number> | undefined;
   const candidates: { readonly rule: PriceRuleRecord; readonly badge: ActiveTariffBadge; readonly priority: number }[] = [];
   for (const rule of input.rules) {
     if (!isActiveAt(rule, now) || rule.currency !== currency) { continue; }
     const badge = badgeForKind(rule.kind);
     if (badge === null) { continue; }
     if (!ruleAllowsCategory(rule, input.categoryId, input.scopes)) { continue; }
-    if (!badgeActive(input, badge, rule, now, thresholdMinutes)) { continue; }
+    if (badge === 'EXPRESS') {
+      if (!express) { continue; }
+    } else if (!tariffIntersects(rule, localMinutes ??= visitLocalMinutes(input.visitWindows, formatter))) { continue; }
     candidates.push({ rule, badge, priority: priorityOf.get(rule.ruleId) ?? 0 });
   }
   candidates.sort((left, right) => (right.priority !== left.priority ? right.priority - left.priority
@@ -369,10 +367,8 @@ function selectRules(input: EstimatePreviewInput, now: Date, thresholdMinutes: n
   const chosen: { readonly rule: PriceRuleRecord; readonly badge: ActiveTariffBadge }[] = [];
   for (const candidate of candidates) {
     if (chosen.some((entry) => entry.badge === candidate.badge)) { continue; }
-    if (compatible.size > 0) {
-      const clash = chosen.some((entry) => !compatible.has(compatibilityKey(entry.rule.ruleId, candidate.rule.ruleId)));
-      if (clash) { continue; }
-    }
+    const clash = chosen.some((entry) => !compatible.has(compatibilityKey(entry.rule.ruleId, candidate.rule.ruleId)));
+    if (clash) { continue; }
     chosen.push({ rule: candidate.rule, badge: candidate.badge });
   }
   const order: readonly ActiveTariffBadge[] = ['EXPRESS', 'EVENING', 'NIGHT'];
@@ -381,10 +377,10 @@ function selectRules(input: EstimatePreviewInput, now: Date, thresholdMinutes: n
 }
 
 /** Форматирование минорных единиц в «1 500 ₽» (детерминированно, без локали хоста). */
-export function formatRubMinor(minor: number): string {
-  const whole = Math.trunc(minor / 100);
-  const sign = whole < 0 ? '-' : '';
-  const digits = String(Math.abs(whole));
+export function formatRubMinor(minor: MinorAmount): string {
+  const whole = signedMinor(minor) / 100n;
+  const sign = whole < 0n ? '-' : '';
+  const digits = String(whole < 0n ? -whole : whole);
   let grouped = '';
   for (let index = 0; index < digits.length; index += 1) {
     const position = digits.length - index;
@@ -421,22 +417,44 @@ export function calculateIntakeEstimatePreview(input: EstimatePreviewInput): Est
     || input.categoryId.length < 1 || input.cityTimeZone.length < 1) {
     throw new EstimatePreviewError('INVALID_INPUT');
   }
+  const formatter = localFormatter(input.cityTimeZone);
   const now = input.now;
   const base = pickBaseEstimate(input, now);
   if (base === null) { return neutralResult(input, now); }
   const policy = activePolicy(input, now);
   const thresholdMinutes = expressThreshold(policy);
   const roundingMode: RoundingMode = policy?.roundingMode ?? 'HALF_UP';
-  const selection = selectRules(input, now, thresholdMinutes, base.currency);
+  const selection = selectRules(input, now, thresholdMinutes, base.currency, formatter);
 
-  let minSurcharge = 0;
-  let maxSurcharge = 0;
+  const baseMin = exactMinor(base.minMinor);
+  const baseMax = exactMinor(base.maxMinor);
+  if (baseMax < baseMin) { throw new EstimatePreviewError('INVALID_INPUT'); }
+  const surchargeAt = (bound: bigint): bigint => {
+    let sum = 0n;
+    for (const rule of selection.rules) {
+      sum += surchargeMinorOn(bound, rule, roundingMode);
+    }
+    return sum;
+  };
+  const points = new Set<bigint>([baseMin, baseMax]);
   for (const rule of selection.rules) {
-    minSurcharge += surchargeOn(base.minMinor, rule);
-    maxSurcharge += surchargeOn(base.maxMinor, rule);
+    const minBase = scaledMinor(rule.minBase);
+    const maxBase = scaledMinor(rule.maxBase);
+    for (const candidate of [minBase === null ? null : minBase - 1n, minBase, maxBase, maxBase === null ? null : maxBase + 1n]) {
+      if (candidate !== null && candidate >= baseMin && candidate <= baseMax) { points.add(candidate); }
+    }
   }
-  const minMinor = roundMinor(base.minMinor + minSurcharge, roundingMode);
-  const maxMinor = roundMinor(base.maxMinor + maxSurcharge, roundingMode);
+  let minTotal: bigint | null = null;
+  let maxTotal: bigint | null = null;
+  for (const point of points) {
+    const total = point + surchargeAt(point);
+    if (minTotal === null || total < minTotal) { minTotal = total; }
+    if (maxTotal === null || total > maxTotal) { maxTotal = total; }
+  }
+  const minSurcharge = surchargeAt(baseMin);
+  const maxSurcharge = surchargeAt(baseMax);
+  const minMinor = minorAmount(minTotal ?? baseMin + minSurcharge);
+  const maxMinor = minorAmount(maxTotal ?? baseMax + maxSurcharge);
   return {
     available: true,
     minMinor,
@@ -450,8 +468,8 @@ export function calculateIntakeEstimatePreview(input: EstimatePreviewInput): Est
     roundingMode,
     appliedRuleIds: selection.rules.map((rule) => rule.id),
     surcharge: {
-      minMinor: roundMinor(minSurcharge, roundingMode),
-      maxMinor: roundMinor(maxSurcharge, roundingMode),
+      minMinor: minorAmount(minSurcharge),
+      maxMinor: minorAmount(maxSurcharge),
     },
   };
 }
@@ -495,7 +513,7 @@ function isoOf(value: Date | null): string | null {
 
 /**
  * Read-only загрузчик снимка P04. Колонки дельты `044` (`fault_id`,
- * `express_threshold_minutes`) проверяются через `information_schema` и на
+ * `express_threshold_minutes`) проверяются общим кэшируемым probe P04 и на
  * pre-`044` БД деградируют до `fault_id = NULL` / порога `120` (совместимость
  * с `S0`/`S3`), как и в остальном контуре P04.
  */
@@ -503,51 +521,50 @@ export function createPgEstimatePreviewSource(pool: Pick<Pool, 'connect'>): Esti
   return {
     async load(input): Promise<EstimatePreviewSnapshot> {
       const client: PoolClient = await pool.connect();
+      let discard = false;
       try {
-        const columns = await client.query<{ series_fault: boolean; policy_threshold: boolean }>(
-          `SELECT EXISTS (SELECT 1 FROM information_schema.columns
-                            WHERE table_schema = 'foundation' AND table_name = 'public_price_estimate_series'
-                              AND column_name = 'fault_id') AS series_fault,
-                  EXISTS (SELECT 1 FROM information_schema.columns
-                            WHERE table_schema = 'foundation' AND table_name = 'pricing_policy_versions'
-                              AND column_name = 'express_threshold_minutes') AS policy_threshold`,
-        );
-        const flags = columns.rows[0];
-        const hasFault = flags?.series_fault === true;
-        const hasThreshold = flags?.policy_threshold === true;
+        await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        const { estimateFaultId, policyExpressThresholdMinutes } = await p044Columns(client);
         const nowIso = input.now.toISOString();
         const estimates = await client.query<EstimateRow>(
           `SELECT s.id AS series_id, s.city_id, s.category_id,
-                  ${hasFault ? 's.fault_id' : 'NULL::uuid'} AS fault_id,
-                  e.version, e.published_at, e.valid_from, e.valid_until,
+                  ${estimateFaultId ? 's.fault_id' : 'NULL::uuid'} AS fault_id,
+                  e.version, e.published_at, p.valid_from, ${effectiveEnd('p')} AS valid_until,
                   e.min_minor::text AS min_minor, e.max_minor::text AS max_minor, e.currency, e.disclaimer
              FROM foundation.public_price_estimate_series s
-             JOIN foundation.public_price_estimates e ON e.series_id = s.id AND e.city_id = s.city_id
+             JOIN foundation.service_cities c
+               ON c.id = s.city_id AND c.lifecycle = 'ACTIVE' AND c.current_version_id IS NOT NULL
+             JOIN foundation.catalog_directory_entries cat
+               ON cat.id = s.category_id AND cat.kind = 'CATEGORY'
+              AND cat.archived_at IS NULL AND cat.current_version_id IS NOT NULL
+             ${estimateFaultId ? `LEFT JOIN foundation.catalog_directory_entries flt
+               ON flt.id = s.fault_id AND flt.kind = 'FAULT'` : ''}
+             JOIN foundation.public_price_estimate_periods p ON (p.series_id, p.city_id) = (s.id, s.city_id)
+             JOIN foundation.public_price_estimates e ON (e.id, e.series_id, e.city_id) = (p.version_id, p.series_id, p.city_id)
             WHERE s.city_id = $1::uuid AND s.category_id = $2::uuid AND s.archived_at IS NULL
-              AND e.valid_from <= $3::timestamptz
-              AND (e.valid_until IS NULL OR e.valid_until > $3::timestamptz)`,
+              ${estimateFaultId ? 'AND (s.fault_id IS NULL OR (flt.id IS NOT NULL AND flt.archived_at IS NULL AND flt.current_version_id IS NOT NULL))' : ''}
+              AND ${containsAt('p', '$3::timestamptz')}`,
           [input.cityId, input.categoryId, nowIso],
         );
         const policy = await client.query<PolicyRow>(
-          `SELECT p.id, p.city_id, p.version, p.valid_from, p.valid_until,
-                  ${hasThreshold ? 'p.express_threshold_minutes' : 'NULL::integer'} AS express_threshold_minutes,
-                  p.rounding_mode
-             FROM foundation.pricing_policy_versions p
-             JOIN foundation.pricing_policy_series ps ON ps.id = p.series_id
-            WHERE p.city_id = $1::uuid AND p.valid_from <= $2::timestamptz
-              AND (p.valid_until IS NULL OR p.valid_until > $2::timestamptz)
-            ORDER BY p.version DESC
-            LIMIT 1`,
+          `SELECT v.id, v.city_id, v.version, p.valid_from, ${effectiveEnd('p')} AS valid_until,
+                  ${policyExpressThresholdMinutes ? 'v.express_threshold_minutes' : 'NULL::integer'} AS express_threshold_minutes,
+                  v.rounding_mode
+             FROM foundation.pricing_policy_periods p
+             JOIN foundation.pricing_policy_versions v ON (v.id, v.series_id, v.city_id) = (p.version_id, p.series_id, p.city_id)
+            WHERE p.city_id = $1::uuid AND ${containsAt('p', '$2::timestamptz')}`,
           [input.cityId, nowIso],
         );
         const rules = await client.query<RuleRow>(
-          `SELECT r.id, r.rule_id, r.kind, r.method, r.currency, r.valid_from, r.valid_until,
+          `SELECT r.id, r.rule_id, r.kind, r.method, r.currency, p.valid_from, ${effectiveEnd('p')} AS valid_until,
                   r.fixed_minor::text AS fixed_minor, r.rate_bps, r.min_base::text AS min_base,
                   r.max_base::text AS max_base, r.min_delta::text AS min_delta, r.max_delta::text AS max_delta,
                   r.start_minute, r.end_minute, r.wraps_midnight
-             FROM foundation.price_rule_versions r
-            WHERE r.city_id = $1::uuid AND r.valid_from <= $2::timestamptz
-              AND (r.valid_until IS NULL OR r.valid_until > $2::timestamptz)`,
+             FROM foundation.price_rule_periods p
+             JOIN foundation.price_rule_versions r ON (r.id, r.series_id, r.city_id) = (p.version_id, p.series_id, p.city_id)
+             JOIN foundation.price_rules d ON d.id = r.rule_id AND d.archived_at IS NULL
+            WHERE p.city_id = $1::uuid AND r.kind IN ('EXPRESS', 'EVENING', 'NIGHT')
+              AND ${containsAt('p', '$2::timestamptz')}`,
           [input.cityId, nowIso],
         );
         const ruleIds = rules.rows.map((row) => row.id);
@@ -570,6 +587,7 @@ export function createPgEstimatePreviewSource(pool: Pick<Pool, 'connect'>): Esti
             [policy.rows[0].id],
           )).rows;
         const policyRow = policy.rows[0];
+        await client.query('COMMIT');
         return {
           estimates: estimates.rows.map((row) => ({
             seriesId: row.series_id,
@@ -580,8 +598,8 @@ export function createPgEstimatePreviewSource(pool: Pick<Pool, 'connect'>): Esti
             publishedAt: row.published_at.toISOString(),
             validFrom: row.valid_from.toISOString(),
             validUntil: isoOf(row.valid_until),
-            minMinor: Number.parseInt(row.min_minor, 10),
-            maxMinor: Number.parseInt(row.max_minor, 10),
+            minMinor: minorAmount(BigInt(row.min_minor)),
+            maxMinor: minorAmount(BigInt(row.max_minor)),
             currency: row.currency,
             disclaimer: row.disclaimer,
           })),
@@ -602,12 +620,12 @@ export function createPgEstimatePreviewSource(pool: Pick<Pool, 'connect'>): Esti
             currency: row.currency,
             validFrom: row.valid_from.toISOString(),
             validUntil: isoOf(row.valid_until),
-            fixedMinor: row.fixed_minor === null ? null : Number.parseInt(row.fixed_minor, 10),
+            fixedMinor: row.fixed_minor,
             rateBps: row.rate_bps,
-            minBase: row.min_base === null ? null : Number.parseInt(row.min_base, 10),
-            maxBase: row.max_base === null ? null : Number.parseInt(row.max_base, 10),
-            minDelta: row.min_delta === null ? null : Number.parseInt(row.min_delta, 10),
-            maxDelta: row.max_delta === null ? null : Number.parseInt(row.max_delta, 10),
+            minBase: row.min_base,
+            maxBase: row.max_base,
+            minDelta: row.min_delta,
+            maxDelta: row.max_delta,
             startMinute: row.start_minute,
             endMinute: row.end_minute,
             wrapsMidnight: row.wraps_midnight,
@@ -619,8 +637,12 @@ export function createPgEstimatePreviewSource(pool: Pick<Pool, 'connect'>): Esti
             rightRuleId: row.right_rule_id,
           })),
         };
+      } catch (error) {
+        discard = true;
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
       } finally {
-        client.release();
+        client.release(discard);
       }
     },
   };

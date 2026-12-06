@@ -17,14 +17,15 @@ import type { CloudWitnessManifestPort } from './manifest-store.js';
 import type { CloudWitnessDbSnapshot, GenerationMirror, RestoreChain, WitnessObjectRecord } from './multi-profile-reader.js';
 import { contourPayload, readChainContour, restoreChain } from './multi-profile-reader.js';
 import type { WitnessContour } from './codec.js';
+import { padded } from './codec.js';
 import type { RevocationJournalEntry, RevocationJournalPort, RevocationWatermark } from '../../history/revocation/port.js';
 import { RevocationReconciler, RevocationRuntimeGate } from '../../history/revocation/reconciler.js';
 import type { WitnessClientFileDeletion, WitnessClientFileHistory,
   WitnessMergedHistory } from '../../files/file-restore/p07-client-restore.js';
 import type { WitnessRevocationApplication, WitnessRevocationReadPort } from '../../files/file-restore/rescrub.js';
 import type { Pool } from 'pg';
-import { verifyRevocationContour } from './adapters.js';
-import { CloudWitnessOperationError, witnessFailure } from './errors.js';
+import { stableDigest, verifyRevocationContour } from './adapters.js';
+import { CloudWitnessOperationError, isCloudWitnessOperationError, witnessFailure } from './errors.js';
 
 /** A `sha256` digest as the witness codec writes it: lowercase hex, never a prefix. */
 const HEX_DIGEST = /^[0-9a-f]{64}$/;
@@ -51,8 +52,38 @@ export class CloudWitnessRestoreSource implements WitnessRestoreSource {
     private readonly mirrors: readonly GenerationMirror[],
     private readonly db: WitnessRestoreDbSnapshot) {}
 
+  private async readSnapshot(): Promise<CloudWitnessDbSnapshot> {
+    try {
+      return await this.db();
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof RangeError
+        || error instanceof SyntaxError || error instanceof ReferenceError
+        || isCloudWitnessOperationError(error)) {
+        throw error;
+      }
+      return witnessFailure('DEPENDENCY_UNAVAILABLE');
+    }
+  }
+
   async chain(): Promise<RestoreChain> {
-    return restoreChain(this.manifest, await this.db());
+    const snapshot = await this.readSnapshot();
+    try {
+      return await restoreChain(this.manifest, snapshot);
+    } catch (error) {
+      if (this.manifest.repairMirrors === undefined
+        || (isCloudWitnessOperationError(error) && error.code === 'CLOUD_WITNESS_INTEGRITY_VIOLATION')) {
+        throw error;
+      }
+      try {
+        await this.manifest.repairMirrors();
+      } catch (repairError) {
+        if (isCloudWitnessOperationError(repairError) && repairError.code === 'CLOUD_WITNESS_INTEGRITY_VIOLATION') {
+          throw repairError;
+        }
+        throw error;
+      }
+      return restoreChain(this.manifest, await this.readSnapshot());
+    }
   }
 
   async contour(contour: WitnessContour): Promise<readonly WitnessObjectRecord[]> {
@@ -158,14 +189,20 @@ export class CloudClientFileLedger {
       const intentId = stringField(fields, 'intentId');
       const hash = stringField(fields, 'hash');
       const previousHash = fields['previousHash'];
+      const items = fields['items'];
+      const confirmedGeneration = numberField(fields, 'confirmedGeneration');
       if (seq === undefined || eventId === null || eventId.length === 0
         || intentId === null || intentId.length === 0 || hash === null || !HEX_DIGEST.test(hash)
+        || !Array.isArray(items) || confirmedGeneration === undefined || confirmedGeneration > record.generation
         || (previousHash !== null && (typeof previousHash !== 'string' || !HEX_DIGEST.test(previousHash)))) {
         return witnessFailure('CLOUD_WITNESS_INTEGRITY_VIOLATION');
       }
       // The envelope headers carry a SECOND copy of the chain facts (the key sequence and the
       // predecessor): disagreement between the copies is a rewrite, never a skip.
-      if (payload.sequence !== seq || payload.previousHash !== previousHash) {
+      const leaf = `${padded(confirmedGeneration, 6)}-seq-${padded(seq, 12)}.json`;
+      if (payload.sequence !== seq || payload.previousHash !== previousHash
+        || fields['profileGeneration'] !== record.generation || !record.key.endsWith(`/client-files/${leaf}`)
+        || hash !== stableDigest({ seq, eventId, intentId, items, previousHash })) {
         return witnessFailure('CLOUD_WITNESS_INTEGRITY_VIOLATION');
       }
       parsed.push({ seq, hash, eventId, intentId,

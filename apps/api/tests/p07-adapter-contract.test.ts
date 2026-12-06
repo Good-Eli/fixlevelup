@@ -32,6 +32,7 @@ import type {
 import type { Adapter } from '../src/notifications/ports.js';
 import { loadKeyring } from '../src/requests/crypto/keyring.js';
 import type { KeyringConfig } from '../src/requests/crypto/keyring.js';
+import { savePendingIntakeState, readPendingIntakeState } from '../src/requests/intake/channel-link.js';
 import {
   LIVING_CARD_SCREEN_KINDS,
   MAX_CAPABILITIES,
@@ -589,6 +590,13 @@ p07DatabaseIntegration('P07-ADAPTER-CORE §2.5/§2.7 · SQL-часть на из
     const result = await db.asRuntime(async (client) => {
       const connection = await createConnection(client);
       const endpoint = await ensureChannelEndpoint(client, { connectionId: connection.id, subject: '9000000002' });
+      await expect(recordEndpointPermissionEvent(client, {
+        connectionId: connection.id,
+        endpointId: endpoint.endpointId,
+        subject: 'other-subject',
+        permissionState: 'ALLOWED',
+        sourceKind: 'WEBHOOK_ALLOW',
+      })).rejects.toMatchObject({ code: 'ENDPOINT_UNAVAILABLE' });
       const allowed = await recordEndpointPermissionEvent(client, {
         connectionId: connection.id,
         endpointId: endpoint.endpointId,
@@ -602,6 +610,8 @@ p07DatabaseIntegration('P07-ADAPTER-CORE §2.5/§2.7 · SQL-часть на из
         subject: '9000000002',
         permissionState: 'DENIED',
         sourceKind: 'SEND_BLOCKED_403',
+        sourceEpochMs: 1n,
+        occurredAt: new Date(1),
       });
       const stale = await recordEndpointPermissionEvent(client, {
         connectionId: connection.id,
@@ -625,6 +635,7 @@ p07DatabaseIntegration('P07-ADAPTER-CORE §2.5/§2.7 · SQL-часть на из
     expect(result.denied.rowVersion).toBe(2n);
     // SEND_BLOCKED_403 строго вытесняет предыдущий WEBHOOK_ALLOW.
     expect(result.denied.sourceEpochMs > result.allowed.sourceEpochMs).toBe(true);
+    expect(Date.parse(result.denied.occurredAt)).toBeGreaterThanOrEqual(Date.parse(result.allowed.occurredAt));
     expect(result.stale).toBeInstanceOf(ChannelEndpointError);
     expect((result.stale as ChannelEndpointError).code).toBe('STALE_OR_DUPLICATE_EVENT');
     expect(result.projection?.permission_state).toBe('DENIED');
@@ -639,7 +650,7 @@ p07DatabaseIntegration('P07-ADAPTER-CORE §2.5/§2.7 · SQL-часть на из
     // Подключение фиксируется отдельной транзакцией: каждый шаг протокола — своя
     // короткая транзакция на своём соединении пула (внешний вызов между ними).
     const connectionId = await db.asRuntime(async (client) => (await createConnection(client)).id);
-    const store = createPgLivingCardStateStore(db.runtime);
+    const store = createPgLivingCardStateStore(db.runtime, { readCommitted: true });
     const first = await store.commitCard({
       connectionId,
       chatAddress: '9000000003',
@@ -682,25 +693,70 @@ p07DatabaseIntegration('P07-ADAPTER-CORE §2.5/§2.7 · SQL-часть на из
     const connectionId = await db.asRuntime(async (client) => (await createConnection(client)).id);
     const cipher = createChannelInlineCipher(RING);
     const store = createIntakeBuilderStore(db.runtime, cipher, {
-      now: () => new Date('2026-12-05T09:00:00.000Z'),
+      now: () => new Date('2020-01-01T00:00:00.000Z'),
     });
+    const liveStore = createIntakeBuilderStore(db.runtime, cipher);
     let state = createIntakeBuilderDraftState({ connectionId, subject: '9000000004' });
-    state = advanceIntakeWizard(state, { type: 'SELECT_CATEGORY', categoryId: 'cat-1' }).state;
+    const categoryId = '018f0000-0000-7000-8000-0000000000c2';
+    state = advanceIntakeWizard(state, { type: 'SELECT_CATEGORY', categoryId }).state;
     const version = await store.save(state);
     const loaded = await store.load(connectionId, '9000000004');
+    if (loaded === null) { throw new Error('builder missing'); }
+    expect(loaded.state.stateVersion).toBe(version);
+    const edits = await Promise.allSettled([
+      store.save(advanceIntakeWizard(loaded.state, { type: 'SET_MODEL_TEXT', modelText: 'model-a' }).state,
+        { expected: loaded }),
+      store.save(advanceIntakeWizard(loaded.state, { type: 'SET_MODEL_TEXT', modelText: 'model-b' }).state,
+        { expected: loaded }),
+    ]);
+    expect(edits.filter((edit) => edit.status === 'fulfilled')).toEqual([{ status: 'fulfilled', value: 2 }]);
+    const rejected = edits.filter((edit) => edit.status === 'rejected');
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]?.reason).toMatchObject({ code: 'STALE_VERSION' });
     const raw = await db.asRuntime(async (client) => (await client.query<{
       key_id: string | null; ciphertext: Buffer | null;
     }>(`SELECT key_id, ciphertext FROM foundation.channel_intake_builder_states
          WHERE connection_id = $1 AND subject = '9000000004'`, [connectionId])).rows[0]);
     const scrubbed = await store.scrubOrDelete({
-      connectionId, subject: '9000000004', expectedVersion: version, mode: 'SCRUB',
+      connectionId, subject: '9000000004', expectedId: loaded.id, expectedVersion: 2, mode: 'SCRUB',
     });
     const after = await store.load(connectionId, '9000000004');
     expect(version).toBe(1);
-    expect(loaded?.state.appliance.categoryId).toBe('cat-1');
+    expect(loaded.state.appliance.categoryId).toBe(categoryId);
     expect(raw?.key_id).not.toBeNull();
     expect(raw?.ciphertext).not.toBeNull();
     expect(scrubbed).toBe(true);
     expect(after).toBeNull();
+    await expect(store.save(state, { expected: loaded })).rejects.toMatchObject({ code: 'STALE_VERSION' });
+    expect(await store.load(connectionId, '9000000004')).toBeNull();
+    // Default PostgreSQL clock_timestamp() path without custom `now` option:
+    const liveVersion = await liveStore.save(createIntakeBuilderDraftState({ connectionId, subject: '9000000005' }));
+    const liveLoaded = await liveStore.load(connectionId, '9000000005');
+    expect(liveVersion).toBe(1);
+    expect(liveLoaded?.stateVersion).toBe(1);
+
+    // Coexistence of A1_CLAIM (`savePendingIntakeState`) and A2 (`createIntakeBuilderStore`) on the shared table:
+    const pendingSubject = '9000000006';
+    const pendingEnvelope = cipher.sealJson('p07/channel-builder/v1', `${connectionId}:pending`, { flow: 'A1' });
+    const savedPending = await db.asRuntime((client) => savePendingIntakeState(client, {
+      context: { provider: 'TG', connectionId, subject: pendingSubject, environment: 'SYNTHETIC' },
+      stepCode: 'A1_CLAIM',
+      envelope: pendingEnvelope,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    }));
+    expect(savedPending).toBe(true);
+    // Starting A2 cannot overwrite a live pending flow without its version.
+    expect(await liveStore.load(connectionId, pendingSubject)).toBeNull();
+    const pendingContext = { provider: 'TG', connectionId,
+      subject: pendingSubject, environment: 'SYNTHETIC' } as const;
+    const pending = await db.asRuntime((client) => readPendingIntakeState(client, { context: pendingContext }));
+    if (pending === undefined) { throw new Error('Pending flow missing'); }
+    const newState = createIntakeBuilderDraftState({ connectionId, subject: pendingSubject });
+    await expect(liveStore.save(newState)).rejects.toMatchObject({ code: 'STALE_VERSION' });
+    const supersededVersion = await liveStore.save(newState, {
+      expected: { id: pending.stateId, stateVersion: pending.stateVersion },
+    });
+    expect(supersededVersion).toBe(2);
+    expect(await db.asRuntime((client) => readPendingIntakeState(client, { context: pendingContext }))).toBeUndefined();
   });
 });

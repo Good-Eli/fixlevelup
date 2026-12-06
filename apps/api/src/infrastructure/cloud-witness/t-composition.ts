@@ -28,10 +28,12 @@ import { createCloudWitnessComposition, internalConfigOf, ManifestWriteGate, rea
 import type { CloudWitnessComposition, WitnessCredential } from './composition.js';
 import { CloudWitnessRestoreSource } from './restore-composition.js';
 import {
-  CLOUD_WITNESS_ENDPOINT, CLOUD_WITNESS_REGION, loadCloudWitnessConfigFromEnv, secretFingerprint,
+  CLOUD_WITNESS_ENDPOINT, CLOUD_WITNESS_REGION,
+  loadCloudWitnessConfigFromEnv, secretFingerprint,
 } from './config.js';
 import type { CloudWitnessConfig, CloudWitnessSecretFingerprint } from './config.js';
 import { createWitnessS3Client, transportTarget } from './s3-client.js';
+import { CLOUD_WITNESS_SEED_REVISION_ID } from './types.js';
 import type { CloudWitnessProfileCode, WitnessGenerationBinding } from './types.js';
 import { exactInteger } from './codec.js';
 import { WitnessClientFileLedger, WitnessContourWriter, WitnessFileLedger, WitnessFloorStore,
@@ -40,9 +42,10 @@ import type { ActiveBindingSource, WitnessWriteGate } from './adapters.js';
 import { createWitnessLedgerVerification } from './ledger-verification.js';
 import type { WitnessLedgerVerification } from './ledger-verification.js';
 import { contourPrefixesEmpty } from './multi-profile-reader.js';
-import { FileClientFileStore, FilePendingLedgerStore, FileRevocationStore } from './durable-store.js';
+import { createGenerationLock, FileClientFileStore, FilePendingLedgerStore, FileRevocationStore } from './durable-store.js';
 import type { KeyObject } from 'node:crypto';
 import type { DurableFloorStore, FileLedger, LedgerLimits } from '../../files/file-ledger/contract.js';
+import { FileLedgerError } from '../../files/file-ledger/contract.js';
 import type { WitnessLogger } from './witness-store.js';
 import { CloudWitnessFailure } from './errors.js';
 import type {
@@ -228,6 +231,7 @@ export interface CloudWitnessRuntime {
   readonly composition: CloudWitnessComposition;
   readonly admin: CloudWitnessAdminService;
   readonly deps: CloudWitnessControllerDeps;
+  readonly generationLock: ReturnType<typeof createGenerationLock>;
   /** The writer gate a real writer MUST consult before allocating (§5(2)). */
   readonly gate: ManifestWriteGate;
   /** The restore source the three recovery procedures consume (§5(3)). */
@@ -242,6 +246,8 @@ export interface CloudWitnessRuntime {
   readonly ledgerVerification: WitnessLedgerVerification;
   /** The witness-aware file ledger the verification reads through. */
   readonly fileLedger: WitnessFileLedger;
+  /** The live witness-aware floor store gated by `ManifestWriteGate`. */
+  readonly fileFloor: WitnessFloorStore;
   /**
    * §2.1–2.4: the REVOCATION contour — the journal a restore MUST replay, not just the
    * database copy it was handed. Built from the same live-writer gate, so a contour write is
@@ -301,13 +307,15 @@ export function createCloudWitnessRuntime(env: NodeJS.ProcessEnv,
     ...(logger === undefined ? {} : { logger }),
   });
   const resolver = new ConfiguredClientResolver(config, options.credentials);
-  const admin = new CloudWitnessAdminService(config, composition.manifest, resolver, logger);
+  const generationLock = createGenerationLock(options.stateDirectory.pending);
+  const admin = new CloudWitnessAdminService(config, composition.manifest, resolver, logger, generationLock);
   const gate = new ManifestWriteGate(composition.manifest,
     () => withClient(pool, readWitnessDbSnapshot), logger);
   const restore = new CloudWitnessRestoreSource(config, composition.manifest,
     composition.generationMirrors, () => withClient(pool, readWitnessDbSnapshot));
   const deps: CloudWitnessControllerDeps = Object.freeze({
     generationInDb: (generation: number) => withTransaction(pool, async (client) => {
+      await client.query('SELECT singleton FROM foundation.cloud_witness_state WHERE singleton FOR SHARE');
       const { rows } = await client.query<{ profile_revision_id: string; configuration_digest: string }>(
         `SELECT g.profile_revision_id, r.configuration_digest
            FROM foundation.cloud_witness_generations g
@@ -327,7 +335,7 @@ export function createCloudWitnessRuntime(env: NodeJS.ProcessEnv,
   });
   // The witness-aware file ledger: a REAL `FileLedger` and floor behind the contour writer, so
   // the verification authenticates actual merged-cloud evidence rather than a test double.
-  const writer = contourWriter(composition, gate, logger);
+  const writer = contourWriter(composition, gate, generationLock, logger);
   // The four durable local stores, one DIRECTORY each: a `.jsonl` file path here made the
   // store append `pending-ledger.jsonl` to the path instead of writing the configured file.
   const stores = createStateStores(options.stateDirectory);
@@ -341,11 +349,41 @@ export function createCloudWitnessRuntime(env: NodeJS.ProcessEnv,
   // against the verified cloud chain and refuse a lagging or forked snapshot.
   const fileLedger = new WitnessFileLedger(writer, options.fileLedger.ledger,
     stores.pending, composition.restore);
-  const floor = new WitnessFloorStore(writer, options.fileLedger.floor,
+  const liveFloor = new WitnessFloorStore(writer, options.fileLedger.floor,
     stores.floor, composition.restore);
-  const ledgerVerification = createWitnessLedgerVerification({ ledger: fileLedger, floor,
-    signerPublicKey: options.fileLedger.signerPublicKey, limits: options.fileLedger.limits,
-    ...(logger === undefined ? {} : { logger }) });
+  const restoreGate: WitnessWriteGate = {
+    verdict: async () => {
+      await composition.restore.chain();
+      return { blocked: false };
+    },
+  };
+  const restoreWriter = contourWriter(composition, restoreGate, generationLock, logger);
+  const floor = new WitnessFloorStore(restoreWriter, options.fileLedger.floor,
+    stores.floor, composition.restore);
+  const restoreFloor: DurableFloorStore = {
+    read: (namespace) => floor.read(namespace),
+    compareAndPin: async (expected, next) => {
+      let chain;
+      try {
+        chain = await composition.restore.chain();
+      } catch {
+        throw new FileLedgerError('LEDGER_UNAVAILABLE');
+      }
+      const head = chain.generations.at(-1);
+      if (head === undefined || head.profileRevisionId === CLOUD_WITNESS_SEED_REVISION_ID) {
+        return options.fileLedger.floor.compareAndPin(expected, next);
+      }
+      return floor.compareAndPin(expected, next);
+    },
+  };
+  const ledgerVerification = createWitnessLedgerVerification({
+    ledger: fileLedger,
+    floor: liveFloor,
+    lineageFloor: restoreFloor,
+    signerPublicKey: options.fileLedger.signerPublicKey,
+    limits: options.fileLedger.limits,
+    ...(logger === undefined ? {} : { logger }),
+  });
   // §2.1–2.4: the two OTHER contours the restore path must apply. They share the SAME live
   // writer (and therefore the same gate) as the file ledger, so all three contours confirm a
   // success only after both the PostgreSQL row and the immutable cloud object exist, and a
@@ -353,8 +391,8 @@ export function createCloudWitnessRuntime(env: NodeJS.ProcessEnv,
   const revocationJournal = new WitnessRevocationJournal(writer, stores.revocation);
   const clientFileLedger = new WitnessClientFileLedger(writer, stores.clientFiles);
   return {
-    composition, admin, deps, gate, restore, ledgerVerification, fileLedger,
-    revocationJournal, clientFileLedger,
+    composition, admin, deps, gate, generationLock, restore, ledgerVerification, fileLedger,
+    fileFloor: liveFloor, revocationJournal, clientFileLedger,
     ...(logger === undefined ? {} : { logger }),
     // The runtime owns no pool: the caller (t-main) created it and closes it on shutdown, so
     // closing it here would end a pool the caller may still be using. `close()` exists for the
@@ -363,9 +401,9 @@ export function createCloudWitnessRuntime(env: NodeJS.ProcessEnv,
   };
 }
 
-/** The contour writer bound to the live gate and the merged-history binding source. */
-function contourWriter(composition: CloudWitnessComposition, gate: ManifestWriteGate,
-  logger?: WitnessLogger): WitnessContourWriter {
+/** The contour writer bound to the gate and the merged-history binding source. */
+function contourWriter(composition: CloudWitnessComposition, gate: WitnessWriteGate,
+  generationLock: ReturnType<typeof createGenerationLock>, logger?: WitnessLogger): WitnessContourWriter {
   return new WitnessContourWriter(internalConfigOf(composition), {
     active: async () => {
       const chain = await composition.restore.chain();
@@ -375,7 +413,7 @@ function contourWriter(composition: CloudWitnessComposition, gate: ManifestWrite
         profileCode: head.profileCode, bucket: head.bucket, keyPrefix: head.keyPrefix };
     },
   }, (binding) => composition.generationMirrors
-    .find((mirror) => mirror.profileCode === binding.profileCode)?.client, logger, gate);
+    .find((mirror) => mirror.profileCode === binding.profileCode)?.client, logger, gate, generationLock);
 }
 
 /**
@@ -432,6 +470,7 @@ export interface WitnessContourWriterOptions {
   readonly clients: (binding: WitnessGenerationBinding) => S3Client | undefined;
   readonly gate: WitnessWriteGate;
   readonly logger?: WitnessLogger;
+  readonly generationLock?: ReturnType<typeof createGenerationLock>;
 }
 
 /**
@@ -445,29 +484,12 @@ export interface WitnessContourWriterOptions {
  */
 export function createWitnessContourWriter(options: WitnessContourWriterOptions): WitnessContourWriter {
   return new WitnessContourWriter(options.config, options.source, options.clients,
-    options.logger, options.gate);
+    options.logger, options.gate, options.generationLock);
 }
 
 /** The `WitnessContourWriter` the adapters need, bound to the live gate and the runtime logger. */
 export function witnessContourWriter(runtime: CloudWitnessRuntime): WitnessContourWriter {
-  return createWitnessContourWriter({
-    config: internalConfigOf(runtime.composition),
-    source: {
-      active: async () => {
-        const snapshot = await runtime.composition.restore.chain();
-        const head = snapshot.generations.at(-1);
-        if (head === undefined) { throw new Error('No active witness generation'); }
-        return { generation: head.generation, profileRevisionId: head.profileRevisionId,
-          profileCode: head.profileCode, bucket: head.bucket, keyPrefix: head.keyPrefix };
-      },
-    },
-    clients: (binding) => runtime.composition.generationMirrors
-      .find((mirror) => mirror.profileCode === binding.profileCode)?.client,
-    // The runtime logger and gate are forwarded explicitly: a live writer built without them
-    // would skip the parity verdict and emit no SafeLogger event.
-    gate: runtime.gate,
-    ...(runtime.logger === undefined ? {} : { logger: runtime.logger }),
-  });
+  return contourWriter(runtime.composition, runtime.gate, runtime.generationLock, runtime.logger);
 }
 
 /** Reads the exact `G_db` generation of the state singleton (used by diagnostics). */

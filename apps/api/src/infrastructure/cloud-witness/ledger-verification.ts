@@ -23,12 +23,12 @@
  * The probe cannot be replaced by inspecting the thrown error, because the standard verifier
  * intentionally discards it: re-deriving the reason would mean duplicating its proof.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { createFileLedgerVerifier } from '../../files/file-ledger/verifier.js';
-import type { FileLedgerVerifier, LedgerEvent, LedgerGraph, LedgerHead, LedgerLimits, LedgerMembership,
-  LedgerScope } from '../../files/file-ledger/contract.js';
+import type { DurableFloorStore, FileLedgerVerifier, LedgerEvent, LedgerGraph, LedgerHead, LedgerLimits,
+  LedgerMembership, LedgerReadPort, LedgerScope } from '../../files/file-ledger/contract.js';
 import { FileLedgerError } from '../../files/file-ledger/contract.js';
-import type { WitnessFileLedger, WitnessFloorStore } from './adapters.js';
 import { WitnessFileLedgerVerifier } from './adapters.js';
 import type { WitnessLogger } from './witness-store.js';
 
@@ -82,25 +82,50 @@ export interface WitnessLedgerVerification {
  * though the standard verifier collapses them.
  */
 class DependencyAwareLedgerVerifier implements FileLedgerVerifier {
-  constructor(private readonly inner: FileLedgerVerifier,
-    private readonly probe: (scope: LedgerScope) => Promise<void>) {}
+  constructor(private readonly membershipInner: FileLedgerVerifier,
+    private readonly lineageInner: FileLedgerVerifier,
+    private readonly membershipProbe: (scope: LedgerScope) => Promise<void>,
+    private readonly lineageProbe: (scope: LedgerScope) => Promise<void>,
+    private readonly context: AsyncLocalStorage<{ failed: boolean }>,
+    private readonly logger?: WitnessLogger) {}
 
-  verifyMembership(graph: LedgerGraph, seq: bigint, currentScope?: LedgerScope): Promise<LedgerMembership> {
-    return this.inner.verifyMembership(graph, seq, currentScope);
+  async verifyMembership(graph: LedgerGraph, seq: bigint, currentScope?: LedgerScope): Promise<LedgerMembership> {
+    const scope = currentScope ?? { namespace: graph.namespace, incarnation: graph.incarnation,
+      writerEpoch: graph.writerEpoch };
+    await this.membershipProbe(scope);
+    const state = { failed: false };
+    try {
+      return await this.context.run(state, () => this.membershipInner.verifyMembership(graph, seq, currentScope));
+    } catch (error) {
+      if (!(error instanceof FileLedgerError) || error.code === 'LEDGER_DENIED') {
+        await this.membershipProbe(scope);
+        if (state.failed) {
+          this.logger?.event('cloud_witness_unavailable');
+          throw new FileLedgerError('LEDGER_UNAVAILABLE');
+        }
+        throw new FileLedgerError('LEDGER_DENIED');
+      }
+      throw error;
+    }
   }
 
   async verifyLineage(scope: LedgerScope,
     base: LedgerHead): Promise<{ readonly head: LedgerHead; readonly events: readonly LedgerEvent[] }> {
     // Availability FIRST: an unreachable merged history is never an authority denial.
-    await this.probe(scope);
+    await this.lineageProbe(scope);
+    const state = { failed: false };
     try {
-      return await this.inner.verifyLineage(scope, base);
+      return await this.context.run(state, () => this.lineageInner.verifyLineage(scope, base));
     } catch (error) {
       // The standard verifier answers `LEDGER_DENIED` for every failure, including a transport
-      // failure it swallowed. Ask the dependency again: if it is gone NOW, this is a dependency
-      // failure and must stay `LEDGER_UNAVAILABLE` for the `'RESTORE_LEDGER'` stage.
+      // failure it swallowed. Ask the dependency again: if it is gone NOW, or a mid-proof
+      // dependency failure (e.g. `getEvents` or `compareAndPin`) occurred, keep `LEDGER_UNAVAILABLE`.
       if (!(error instanceof FileLedgerError) || error.code === 'LEDGER_DENIED') {
-        await this.probe(scope);
+        await this.lineageProbe(scope);
+        if (state.failed) {
+          this.logger?.event('cloud_witness_unavailable');
+          throw new FileLedgerError('LEDGER_UNAVAILABLE');
+        }
         throw new FileLedgerError('LEDGER_DENIED');
       }
       throw error;
@@ -113,25 +138,49 @@ class DependencyAwareLedgerVerifier implements FileLedgerVerifier {
  *
  * `signerPublicKey` is the file-ledger signer's PUBLIC key: it is the only key the verifier may
  * accept, so a manifest forged with the witness key can never authenticate a ledger head.
+ * Optional `lineageFloor` separates operator-restore `verifyLineage` from live `verifyMembership`
+ * so live deletions always pass through `ManifestWriteGate` and refuse the seed placeholder.
  */
 export function createWitnessLedgerVerification(options: {
-  readonly ledger: WitnessFileLedger;
-  readonly floor: WitnessFloorStore;
+  readonly ledger: LedgerReadPort;
+  readonly floor: DurableFloorStore;
+  readonly lineageFloor?: DurableFloorStore;
   readonly signerPublicKey: import('node:crypto').KeyObject;
   readonly limits: LedgerLimits;
   readonly logger?: WitnessLogger;
 }): WitnessLedgerVerification {
-  const standard = createFileLedgerVerifier({ ledger: options.ledger, signerPublicKey: options.signerPublicKey,
-    floor: options.floor, limits: options.limits });
-  // Non-`FileLedgerError` values from the standard verifier are already translated by this
-  // wrapper (they can only come from the transport), so the outer stage always sees one
-  // vocabulary.
-  const witnessAware = new WitnessFileLedgerVerifier(standard);
-  const probe = async (scope: LedgerScope): Promise<void> => {
+  const context = new AsyncLocalStorage<{ failed: boolean }>();
+  const track = <T>(promise: Promise<T>): Promise<T> => promise.catch((error: unknown) => {
+    if (isDependencyFailure(error)) {
+      const store = context.getStore();
+      if (store !== undefined) { store.failed = true; }
+    }
+    throw error;
+  });
+  const trackedLedger: LedgerReadPort = {
+    getHead: (scope, challenge) => track(options.ledger.getHead(scope, challenge)),
+    getEvents: (scope, afterSeq, throughSeq) => track(options.ledger.getEvents(scope, afterSeq, throughSeq)),
+  };
+  const trackedFloorOf = (target: DurableFloorStore): DurableFloorStore => ({
+    read: (namespace) => track(target.read(namespace)),
+    compareAndPin: (expected, next) => track(target.compareAndPin(expected, next)),
+  });
+  const membershipVerifier = new WitnessFileLedgerVerifier(createFileLedgerVerifier({
+    ledger: trackedLedger, signerPublicKey: options.signerPublicKey,
+    floor: trackedFloorOf(options.floor), limits: options.limits,
+  }));
+  const lineageTarget = options.lineageFloor ?? options.floor;
+  const lineageVerifier = lineageTarget === options.floor
+    ? membershipVerifier
+    : new WitnessFileLedgerVerifier(createFileLedgerVerifier({
+      ledger: trackedLedger, signerPublicKey: options.signerPublicKey,
+      floor: trackedFloorOf(lineageTarget), limits: options.limits,
+    }));
+  const probeWith = (targetFloor: DurableFloorStore) => async (scope: LedgerScope): Promise<void> => {
     try {
       // Both reads go through the witness transport, so a failure here is a DEPENDENCY
       // failure by construction — the standard verifier has not run yet.
-      await options.floor.read(scope.namespace);
+      await targetFloor.read(scope.namespace);
       const challenge = probeChallenge();
       const head = await options.ledger.getHead(scope, challenge);
       // A port that answers a DIFFERENT challenge is reachable but refused the probe: an
@@ -143,9 +192,13 @@ export function createWitnessLedgerVerification(options: {
       throw new FileLedgerError('LEDGER_UNAVAILABLE');
     }
   };
+  const membershipProbe = probeWith(options.floor);
+  const lineageProbe = lineageTarget === options.floor ? membershipProbe : probeWith(lineageTarget);
+  const wrapper = new DependencyAwareLedgerVerifier(membershipVerifier, lineageVerifier,
+    membershipProbe, lineageProbe, context, options.logger);
   return Object.freeze({
-    verifier: new DependencyAwareLedgerVerifier(witnessAware, probe),
-    checkDependencies: probe,
+    verifier: wrapper,
+    checkDependencies: lineageProbe,
   });
 }
 

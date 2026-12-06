@@ -17,7 +17,9 @@ export const CHANNELS_URL = `/api/v1/public/customer-channels?purpose=${CHANNELS
 export interface ChannelsRequestInit {
   readonly cache: 'no-store';
   readonly credentials: 'same-origin';
+  readonly redirect: 'error';
   readonly headers: { readonly Accept: string };
+  readonly signal?: AbortSignal;
 }
 
 export interface ChannelsRequest {
@@ -30,6 +32,7 @@ export const CHANNELS_REQUEST: ChannelsRequest = {
   init: {
     cache: 'no-store',
     credentials: 'same-origin',
+    redirect: 'error',
     headers: { Accept: 'application/json' },
   },
 };
@@ -58,44 +61,38 @@ const ACTION_LABELS: Readonly<Record<ChannelAction, string>> = {
 const PROVIDER_PRESENTATION: Readonly<Record<ChannelProvider, { readonly title: string; readonly hint: string }>> = {
   TG: {
     title: 'Telegram',
-    hint: 'Продолжим в чате: подтверждение визита, перенос и отмена — в одно касание.',
+    hint: 'Продолжим в чате Telegram.',
   },
   MAX: {
     title: 'MAX',
-    hint: 'Продолжим в чате: подтверждение визита, перенос и отмена — в одно касание.',
+    hint: 'Продолжим в чате MAX.',
   },
   VK: {
     title: 'ВКонтакте',
-    hint: 'Продолжим в переписке сообщества: подтверждение визита, перенос и отмена.',
+    hint: 'Продолжим в переписке сообщества ВКонтакте.',
   },
 };
 
 export const CHANNELS_HEADING = 'Выберите удобный способ связи';
-export const CHANNELS_INTRO = 'Мы на связи в мессенджере, на сайте и по телефону — как вам удобнее.';
+export const CHANNELS_INTRO = 'Здесь собраны доступные способы связи по заявке.';
 
 /** Спокойный нейтральный fallback: без кодов, статусов и технических подробностей. */
 export const CHANNELS_FALLBACK =
-  'Сейчас мессенджеры для подтверждения заявок ещё не подключены. Оформите заявку на сайте '
-  + 'или позвоните в диспетчерскую — мы обязательно поможем.';
+  'Сейчас мессенджеры для подтверждения заявок недоступны.';
 
 export const CHANNELS_LOADING = 'Проверяем доступные способы связи…';
 
-/**
- * Переход к веб-форме ремонта: публичная форма сайта (F-сессия P05) монтируется
- * отдельным срезом, поэтому ориентир ведёт на действующую главную страницу сайта,
- * а не на несуществующий маршрут.
- */
+/** Публичную форму сайта подключает P08. */
 export const REPAIR_FORM = {
-  href: '/',
+  href: null,
   label: 'Оформить заявку на сайте',
-  hint: 'Опишите поломку в форме — перезвоним и согласуем удобное время визита.',
+  hint: 'Веб-форма пока недоступна.',
 } as const;
 
-/** Ориентир телефонного обращения: номер и часы берутся из контактов сайта, не выдумываются. */
+/** Ориентир для клиентов, у которых уже есть номер диспетчерской. */
 export const PHONE_ORIENTATION = {
   title: 'Позвонить в диспетчерскую',
-  text: 'Если удобнее голосом — позвоните в диспетчерскую. Телефон и часы работы указаны '
-    + 'в разделе контактов на сайте.',
+  text: 'Если у вас есть номер диспетчерской, позвоните, чтобы согласовать визит.',
 } as const;
 
 export interface ChannelCard {
@@ -119,7 +116,7 @@ export interface ChannelsView {
   readonly status: 'loading' | 'ready' | 'fallback';
   readonly notice: string | null;
   readonly cards: readonly ChannelCard[];
-  readonly form: { readonly href: string; readonly label: string; readonly hint: string };
+  readonly form: { readonly href: string | null; readonly label: string; readonly hint: string };
   readonly phone: { readonly title: string; readonly text: string };
 }
 
@@ -194,6 +191,10 @@ function actions(value: unknown): readonly string[] {
 function card(value: unknown): ChannelCard {
   const item = record(value);
   exactKeys(item, ['optionVersionId', 'provider', 'label', 'displayOrder', 'supportedActions']);
+  const displayOrder = item['displayOrder'];
+  if (typeof displayOrder !== 'number' || !Number.isSafeInteger(displayOrder)) {
+    throw new ChannelsDecodeError('displayOrder expected');
+  }
   const kind = provider(item['provider']);
   const presentation = PROVIDER_PRESENTATION[kind];
   return {
@@ -228,9 +229,10 @@ export function decodePublicCustomerChannels(value: unknown): readonly ChannelCa
  * endpoint, не-2xx ответ, дрейф проекции, пустой список — превращается в один и
  * тот же нейтральный fallback: технические коды на страницу не попадают.
  */
-export async function loadCustomerChannels(fetchImpl: ChannelsFetch): Promise<ChannelsState> {
+export async function loadCustomerChannels(fetchImpl: ChannelsFetch, signal?: AbortSignal): Promise<ChannelsState> {
   try {
-    const response = await fetchImpl(CHANNELS_REQUEST.url, CHANNELS_REQUEST.init);
+    const init: ChannelsRequestInit = signal === undefined ? CHANNELS_REQUEST.init : { ...CHANNELS_REQUEST.init, signal };
+    const response = await fetchImpl(CHANNELS_REQUEST.url, init);
     if (!response.ok) { return { kind: 'FALLBACK' }; }
     const envelope = record(await response.json());
     const cards = decodePublicCustomerChannels(envelope['data']);
@@ -241,11 +243,13 @@ export async function loadCustomerChannels(fetchImpl: ChannelsFetch): Promise<Ch
 }
 
 /** Чистое представление состояния страницы: рендерится и в React, и в статических тестах. */
-export function channelsView(state: ChannelsState): ChannelsView {
+export function channelsView(state: ChannelsState, repairFormHref?: string): ChannelsView {
   const base = {
     heading: CHANNELS_HEADING,
     intro: CHANNELS_INTRO,
-    form: { href: REPAIR_FORM.href, label: REPAIR_FORM.label, hint: REPAIR_FORM.hint },
+    form: repairFormHref === undefined ? REPAIR_FORM : {
+      href: repairFormHref, label: REPAIR_FORM.label, hint: 'Опишите поломку и оставьте номер для согласования визита.',
+    },
     phone: { title: PHONE_ORIENTATION.title, text: PHONE_ORIENTATION.text },
   } as const;
   switch (state.kind) {
@@ -257,5 +261,5 @@ export function channelsView(state: ChannelsState): ChannelsView {
 
 /** Адаптер браузерного `fetch` к структурному контракту модуля. */
 export function browserChannelsFetch(fetchImpl: typeof globalThis.fetch): ChannelsFetch {
-  return (url, init) => fetchImpl(url, init);
+  return (url, init) => fetchImpl.call(globalThis, url, init);
 }

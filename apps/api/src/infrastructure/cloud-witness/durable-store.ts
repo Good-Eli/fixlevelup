@@ -188,19 +188,7 @@ class JsonLinesStore<T> {
    * a second process can never allocate from the same snapshot.
    */
   exclusive<R>(fn: () => Promise<R>): Promise<R> {
-    return this.lockQueue.run(async () => {
-      try {
-        await mkdir(dirname(this.path), { recursive: true });
-      } catch (error) {
-        throw durableFailure(error);
-      }
-      const lease = await acquireLock(this.lock);
-      try { return await fn(); } finally {
-        // Releasing is best-effort: the mutation's own result (or its refusal) must not be
-        // replaced by a failure to remove an already-released lock file.
-        await lease.release().catch(() => undefined);
-      }
-    });
+    return this.lockQueue.run(() => withFileLease(this.lock, fn));
   }
 
   get filePath(): string { return this.path; }
@@ -492,6 +480,21 @@ async function acquireLock(path: string): Promise<LockLease> {
     if (Date.now() - started > LOCK_WAIT_MS) { throw new DurableStoreError('LOCKED'); }
     await new Promise<void>((resolve) => { setTimeout(resolve, 10); });
   }
+}
+
+async function withFileLease<T>(path: string, fn: () => Promise<T>): Promise<T> {
+  try { await mkdir(dirname(path), { recursive: true }); }
+  catch (error) { throw durableFailure(error); }
+  const lease = await acquireLock(path);
+  try { return await fn(); }
+  finally { await lease.release().catch(() => undefined); }
+}
+
+/** Serializes profile activation against new allocations across processes sharing the state. */
+export function createGenerationLock(directory: string): <T>(fn: () => Promise<T>) => Promise<T> {
+  const queue = new FileQueue();
+  const path = join(directory, 'generation.lock');
+  return (fn) => queue.run(() => withFileLease(path, fn));
 }
 
 /** A durable `LocalRevocationStore` over one JSON-lines file. */

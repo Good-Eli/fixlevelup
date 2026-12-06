@@ -3,6 +3,7 @@ import { App } from './App.js';
 import { FilesSheet } from './files-sheet.js';
 import { RequestSheet } from './request-sheet.js';
 import { resolveSheetRoute, SHEET_TEXT } from './sheet-protocol.js';
+import { readyPlatformSheet } from './webapp.js';
 
 /**
  * D113: оболочка Mini App. Технический стенд P01 (`App`) рендерится **только** на `/`
@@ -12,11 +13,14 @@ import { resolveSheetRoute, SHEET_TEXT } from './sheet-protocol.js';
  */
 export function MiniAppShell({ pathname }: { readonly pathname?: string }) {
   const route = resolveSheetRoute(pathname ?? currentPath());
+  const routeKind = route.kind;
+  const routeProvider = route.kind === 'FILES' || route.kind === 'REQUEST' ? route.provider : null;
 
   useEffect(() => {
-    if (route.kind === 'FILES') { document.title = SHEET_TEXT.filesTitle; }
-    if (route.kind === 'REQUEST') { document.title = SHEET_TEXT.requestTitle; }
-  }, [route.kind]);
+    if (routeKind === 'FILES') { document.title = SHEET_TEXT.filesTitle; }
+    if (routeKind === 'REQUEST') { document.title = SHEET_TEXT.requestTitle; }
+    if (routeProvider !== null) { readyPlatformSheet(routeProvider); }
+  }, [routeKind, routeProvider]);
 
   switch (route.kind) {
     case 'FOUNDATION': return <App />;

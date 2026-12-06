@@ -15,7 +15,7 @@ export interface SheetLifecycleOptions {
   readonly documentTarget: LifecycleTarget;
   /** `document.visibilityState === 'hidden'`; вне браузера — `true` (fail-safe). */
   readonly hidden: () => boolean;
-  /** Освобождение активных claim-ов: вызывается не более одного раза. */
+  /** Освобождение активных claim-ов один раз на каждый цикл скрытия. */
   readonly onHide: () => void;
 }
 
@@ -24,15 +24,16 @@ export interface SheetLifecycleOptions {
  * события (`pagehide` + `visibilitychange`) не дублируют освобождение грантов.
  */
 export function installSheetLifecycle(options: SheetLifecycleOptions): () => void {
-  let done = false;
+  let closed = false;
   const close = (): void => {
-    if (done) { return; }
-    done = true;
+    if (closed) { return; }
+    closed = true;
     options.onHide();
   };
   const onPageHide = (): void => { close(); };
   const onVisibilityChange = (): void => {
     if (options.hidden()) { close(); }
+    else { closed = false; }
   };
   options.windowTarget.addEventListener('pagehide', onPageHide);
   options.documentTarget.addEventListener('visibilitychange', onVisibilityChange);

@@ -172,7 +172,7 @@ describe('P2-N1 · the reason bound is counted in code points', () => {
   });
 
   it('still refuses an empty or whitespace-only reason', () => {
-    for (const empty of ['', '   ', '\t\n ', ' \u00a0 ']) {
+    for (const empty of ['', '   ', '\t\n ', ' \u00a0 ', '\u0085', 'rotate\u0000key', 'bad\uD800surrogate']) {
       expect(() => cloudWitnessReason(empty)).toThrow(FormError);
     }
   });

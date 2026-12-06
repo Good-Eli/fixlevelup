@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { submitMaxContact, type SheetFetch } from './sheet-client.js';
 import { parseContactFragment, SHEET_TEXT, type ContactOutcome } from './sheet-protocol.js';
 import { closePlatformSheet, readInitData, readLocation, requestPlatformContact } from './webapp.js';
@@ -25,45 +25,78 @@ type RequestState =
   | { readonly kind: 'UNSUPPORTED' };
 
 const IDLE: RequestState = { kind: 'IDLE' };
+const defaultSheetFetch: SheetFetch = (url, init) => globalThis.fetch(url, init);
 
 export function RequestSheet({ fetchImpl, location, initData, requestContact, closeSheet }: RequestSheetProps) {
-  const network: SheetFetch = fetchImpl ?? globalThis.fetch;
+  const network: SheetFetch = fetchImpl ?? defaultSheetFetch;
   const place = location ?? readLocation();
   const fragment = parseContactFragment(place.hash, place.search);
+  const fragmentOk = fragment.ok;
+  const connectionId = fragment.ok ? fragment.connectionId : '';
   const launch = initData === undefined ? readInitData('max') : initData;
   const [state, setState] = useState<RequestState>(IDLE);
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const confirm = useCallback(async () => {
-    if (!fragment.ok || launch === null) {
+    if (inFlightRef.current) { return; }
+    if (!fragmentOk || launch === null) {
       setState({ kind: 'UNSUPPORTED' });
       return;
     }
+    inFlightRef.current = true;
     setState({ kind: 'SENDING' });
-    const context = { initData: launch, connectionId: fragment.connectionId };
-    const ask = requestContact ?? (() => requestPlatformContact('max'));
-    const outcome = await ask();
-    if (outcome.kind === 'REFUSED') {
-      setState({ kind: 'REFUSED' });
-      return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const isMounted = (): boolean => mountedRef.current;
+    try {
+      const context = { initData: launch, connectionId };
+      const ask = requestContact ?? (() => requestPlatformContact('max'));
+      const outcome = await ask();
+      if (!isMounted()) { return; }
+      if (outcome.kind === 'REFUSED') {
+        setState({ kind: 'REFUSED' });
+        return;
+      }
+      if (outcome.kind === 'FAILED') {
+        setState({ kind: 'FAILED' });
+        return;
+      }
+      if (outcome.kind === 'UNSUPPORTED') {
+        setState({ kind: 'UNSUPPORTED' });
+        return;
+      }
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+      const result = await submitMaxContact(network, context, outcome.payload, signal);
+      if (!isMounted()) { return; }
+      if (result.kind === 'SENT') {
+        setState({ kind: 'SENT' });
+        // Автозакрытие шторки после успешной отправки контакта.
+        if (closeSheet === undefined) { closePlatformSheet('max'); } else { closeSheet(); }
+        return;
+      }
+      setState(result.kind === 'REFUSED' ? { kind: 'REFUSED' } : { kind: 'FAILED' });
+    } catch {
+      if (isMounted()) { setState({ kind: 'FAILED' }); }
+    } finally {
+      if (abortRef.current === controller) { abortRef.current = null; }
+      inFlightRef.current = false;
     }
-    if (outcome.kind === 'UNSUPPORTED') {
-      setState({ kind: 'UNSUPPORTED' });
-      return;
-    }
-    const result = await submitMaxContact(network, context, outcome.payload);
-    if (result.kind === 'SENT') {
-      setState({ kind: 'SENT' });
-      // Автозакрытие шторки после успешной отправки контакта.
-      if (closeSheet === undefined) { closePlatformSheet('max'); } else { closeSheet(); }
-      return;
-    }
-    setState(result.kind === 'REFUSED' ? { kind: 'REFUSED' } : { kind: 'FAILED' });
-  }, [closeSheet, fragment, launch, network, requestContact]);
+  }, [closeSheet, connectionId, fragmentOk, launch, network, requestContact]);
 
   const notice = ((): string | null => {
     switch (state.kind) {
       case 'IDLE': return null;
-      case 'SENDING': return SHEET_TEXT.loading;
+      case 'SENDING': return SHEET_TEXT.requestSending;
       case 'SENT': return SHEET_TEXT.requestSent;
       case 'REFUSED': return SHEET_TEXT.requestRefused;
       case 'FAILED': return SHEET_TEXT.requestFailed;

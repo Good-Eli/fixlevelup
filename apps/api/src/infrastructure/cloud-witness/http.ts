@@ -219,7 +219,7 @@ export class CloudWitnessController {
     noQuery(req);
     const token = sessionToken(req);
     requireMutation(req, token, this.webConfig);
-    return this.authz.withCloudWitness({ kind: 'staff-web', token }, [capability], fn);
+    return this.authz.withCloudWitness({ kind: 'staff-web', token }, [capability], fn, 'write');
   }
 
   /** `GET /settings` — `cloud.witness.read`, exact `Origin`, `ETag`. */
@@ -413,9 +413,18 @@ function match(record: Record<string, unknown>, key: string, expression: RegExp,
   return value;
 }
 
-/** `reason`: 1..500 characters, never whitespace-only. */
+/** `reason`: 1..500 characters, never whitespace-only, control-char, or lone-surrogate. */
+function hasDisallowedReasonChar(value: string): boolean {
+  for (const ch of value) {
+    if (ch === '\t' || ch === '\n' || ch === '\r') { continue; }
+    if (/[\p{Cc}\p{Cs}]/u.test(ch)) { return true; }
+  }
+  return false;
+}
 function reason(value: unknown): string {
-  if (typeof value !== 'string') { return refuse('CLOUD_WITNESS_INVALID'); }
+  if (typeof value !== 'string' || hasDisallowedReasonChar(value) || !/\P{White_Space}/u.test(value)) {
+    return refuse('CLOUD_WITNESS_INVALID');
+  }
   const trimmed = value.trim();
   if (trimmed.length === 0 || Array.from(value).length > 500) { return refuse('CLOUD_WITNESS_INVALID'); }
   return value;

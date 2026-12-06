@@ -20,9 +20,11 @@
  * No database and no network are required: the wiring is exercised through its explicit seams.
  */
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { EventEmitter, once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Client } from 'pg';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -32,6 +34,7 @@ import {
 import type { CloudWitnessStateDirectory } from '../src/infrastructure/cloud-witness/t-composition.js';
 import { loadCloudWitnessConfigFromEnv, secretFingerprint } from '../src/infrastructure/cloud-witness/config.js';
 import { CloudWitnessFailure } from '../src/infrastructure/cloud-witness/errors.js';
+import { createGenerationLock } from '../src/infrastructure/cloud-witness/durable-store.js';
 import type { ActiveBindingSource, PendingLedgerRecord, WitnessWriteGate } from '../src/infrastructure/cloud-witness/adapters.js';
 import type { WitnessLogger } from '../src/infrastructure/cloud-witness/witness-store.js';
 import type { CloudWitnessRuntimeVerdict, WitnessGenerationBinding } from '../src/infrastructure/cloud-witness/types.js';
@@ -193,10 +196,9 @@ describe('H3 · a writer built by the T wiring carries the runtime SafeLogger', 
     // select.
     const source = await readFile(join(API_ROOT, 'src/infrastructure/cloud-witness/t-composition.ts'), 'utf8');
     const wrapper = source.slice(source.indexOf('export function witnessContourWriter('));
-    expect(wrapper).toContain('gate: runtime.gate,');
-    expect(wrapper).toContain('logger: runtime.logger');
-    // The live file-ledger writer is built with the same logger, not with `undefined`.
-    expect(source).toContain('const writer = contourWriter(composition, gate, logger);');
+    expect(wrapper).toContain('contourWriter(runtime.composition, runtime.gate, runtime.generationLock, runtime.logger)');
+    expect(source).toContain('const writer = contourWriter(composition, gate, generationLock, logger);');
+    expect(source).toContain('new CloudWitnessAdminService(config, composition.manifest, resolver, logger, generationLock)');
   });
 });
 
@@ -268,6 +270,34 @@ describe('I2 · the witness pool is admitted and the owned pools are closed', ()
 });
 
 describe('I3 · the local state values are directories, not .jsonl file paths', () => {
+  it('orders activation after an in-flight allocation across two runtime lock instances', async () => {
+    const root = await temporaryDirectory();
+    const lockAllocation = createGenerationLock(root);
+    const lockActivation = createGenerationLock(root);
+    const lifecycle = new EventEmitter();
+    const entered = once(lifecycle, 'entered');
+    const order: string[] = [];
+    const allocation = lockAllocation(async () => {
+      const finish = once(lifecycle, 'finish');
+      lifecycle.emit('entered');
+      await finish;
+      order.push('published');
+    });
+    await entered;
+    const activation = lockActivation(() => {
+      order.push('activated');
+      return Promise.resolve();
+    });
+    try {
+      await delay(50);
+      expect(order).toEqual([]);
+    } finally {
+      lifecycle.emit('finish');
+      await Promise.all([allocation, activation]);
+    }
+    expect(order).toEqual(['published', 'activated']);
+  });
+
   it('writes each store file INSIDE its configured directory', async () => {
     const root = await temporaryDirectory();
     const directory: CloudWitnessStateDirectory = {
@@ -316,6 +346,10 @@ describe('I3 · the local state values are directories, not .jsonl file paths', 
     expect(source).toContain('stores.floor, composition.restore);');
     expect(source).toContain('new WitnessRevocationJournal(writer, stores.revocation);');
     expect(source).toContain('new WitnessClientFileLedger(writer, stores.clientFiles);');
+    const main = await readFile(join(API_ROOT, 'src/bootstrap/t-main.ts'), 'utf8');
+    const historyCheck = main.indexOf('if (!witnessed.attestedAfterRestore || local.length !== witnessed.events.length');
+    expect(historyCheck).toBeGreaterThan(0);
+    expect(main.indexOf('new RevocationReconciler().reconcile')).toBeGreaterThan(historyCheck);
   });
 });
 

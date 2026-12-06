@@ -2,10 +2,15 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { ESLint } from 'eslint';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App.js';
 import { MiniAppShell } from '../src/shell.js';
-import { resolveSheetRoute } from '../src/sheet-protocol.js';
+import {
+  SHEET_TEXT, decodeContactResult, parseContactFragment, parseSheetFragment, readContactOutcome, resolveSheetRoute,
+} from '../src/sheet-protocol.js';
+import { loadSheetBridge, readyPlatformSheet } from '../src/webapp.js';
+import { installSheetLifecycle } from '../src/sheet-events.js';
+import { fetchPhoto, submitMaxContact } from '../src/sheet-client.js';
 
 const root = resolve(import.meta.dirname, '../../..');
 const appRoot = resolve(root, 'apps/miniapp');
@@ -25,6 +30,81 @@ function source(path: string): string {
 const INTERACTIVE = /<(?:form|input|textarea|select|button|a)\b/giu;
 
 describe('Mini App foundation', () => {
+  it('uses the SDK of the mounted sheet and leaves P01 independent of platform scripts', async () => {
+    const install = vi.fn<(url: string) => Promise<void>>().mockResolvedValue();
+    await loadSheetBridge('/', install);
+    await loadSheetBridge('/other', install);
+    expect(install).not.toHaveBeenCalled();
+    await loadSheetBridge('/tg/files', install);
+    await loadSheetBridge('/max/request', install);
+    expect(install.mock.calls).toEqual([
+      ['https://telegram.org/js/telegram-web-app.js?65'], ['https://st.max.ru/js/max-web-app.js'],
+    ]);
+  });
+
+  it('decodes the direct contact returned by MAX Bridge and submits contact safely', async () => {
+    const payload = { authDate: '1796450000', phone: '+70000000001', hash: '0'.repeat(64) };
+    expect(readContactOutcome(payload)).toEqual({ kind: 'CONFIRMED', payload });
+    expect(readContactOutcome({ error: { code: 'client.request_phone.user_refused_provide_phone_number' } }))
+      .toEqual({ kind: 'REFUSED' });
+    expect(readContactOutcome({ code: 'client.request_phone.user_refused_provide_phone_number' }))
+      .toEqual({ kind: 'REFUSED' });
+    expect(readContactOutcome({ error: { code: 'client.request_phone.request_error' } }))
+      .toEqual({ kind: 'FAILED' });
+    expect(readyPlatformSheet('max')).toBe(false);
+    expect(SHEET_TEXT.requestSending).toBe('Отправляем номер…');
+    expect(decodeContactResult({}, 200)).toEqual({ kind: 'SENT' });
+    expect(decodeContactResult({ code: 'CONTACT_REFUSED' }, 422)).toEqual({ kind: 'REFUSED' });
+    expect(decodeContactResult({ code: 'OTHER' }, 500)).toEqual({ kind: 'FAILED' });
+    const connectionId = '44444444-4444-4444-8444-444444444444';
+    const okFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await expect(submitMaxContact(okFetch, { connectionId, initData: 'synthetic-max-init' }, payload))
+      .resolves.toEqual({ kind: 'SENT' });
+    expect(okFetch.mock.calls[0]?.[0]).toBe(`/api/v1/channels/max/miniapp/contact/${connectionId}`);
+    expect(source('src/files-sheet.tsx')).not.toContain('fetchImpl ?? globalThis.fetch');
+    expect(source('src/request-sheet.tsx')).not.toContain('fetchImpl ?? globalThis.fetch');
+  });
+
+  it('releases claims after each hide cycle even when the mini app remains open', () => {
+    const windowTarget = new EventTarget();
+    const documentTarget = new EventTarget();
+    const onHide = vi.fn();
+    let hidden = true;
+    const unsubscribe = installSheetLifecycle({ windowTarget, documentTarget, hidden: () => hidden, onHide });
+    documentTarget.dispatchEvent(new Event('visibilitychange'));
+    windowTarget.dispatchEvent(new Event('pagehide'));
+    hidden = false;
+    documentTarget.dispatchEvent(new Event('visibilitychange'));
+    hidden = true;
+    documentTarget.dispatchEvent(new Event('visibilitychange'));
+    expect(onHide).toHaveBeenCalledTimes(2);
+    unsubscribe();
+  });
+
+  it('uses the sheet parameters alongside the fragment parameters added by the native clients', () => {
+    const connectionId = '44444444-4444-4444-8444-444444444444';
+    const actionToken = 'sheet-action-token-01';
+    const telegramLaunch = `tgWebAppData=${'fixture'.repeat(20)}&tgWebAppVersion=9.1`;
+    const maxLaunch = `WebAppData=${'fixture'.repeat(20)}&WebAppPlatform=android`;
+    expect(parseSheetFragment(`#ui=${actionToken}&c=${connectionId}&${telegramLaunch}`, '', 'telegram'))
+      .toEqual({ ok: true, connectionId, actionToken });
+    expect(parseContactFragment(`#c=${connectionId}&${maxLaunch}`)).toEqual({ ok: true, connectionId });
+  });
+
+  it('fetches the claimed photo through the sheet client and validates its metadata', async () => {
+    const connectionId = '44444444-4444-4444-8444-444444444444';
+    const file = { id: '55555555-5555-4555-8555-555555555555', mime: 'image/png', bytes: 3 } as const;
+    const claim = { claimId: '66666666-6666-4666-8666-666666666666', claimSecret: 'opaque-fixture-value',
+      issueGeneration: 1, expiresAt: '2026-12-06T15:00:00.000Z' };
+    const context = { connectionId, initData: 'synthetic-init-data' };
+    const body = new Blob(['png'], { type: 'image/png' });
+    const network = vi.fn().mockResolvedValueOnce(new Response(body))
+      .mockResolvedValueOnce(new Response(new Blob(['pdf'], { type: 'application/pdf' })));
+    await expect(fetchPhoto(network, 'max', context, 'fixture-handle', file, claim)).resolves.toEqual(body);
+    expect(network.mock.calls[0]?.[0]).toContain(`/${claim.claimId}/content`);
+    await expect(fetchPhoto(network, 'max', context, 'fixture-handle', file, claim)).rejects.toMatchObject({ kind: 'DECODE' });
+  });
+
   it('renders technical React markup, not staff business functionality', () => {
     const html = renderToStaticMarkup(<App />);
     expect(html).toContain('miniapp-foundation-ok');

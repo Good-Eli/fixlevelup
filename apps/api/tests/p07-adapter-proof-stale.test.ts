@@ -219,6 +219,12 @@ p07DatabaseIntegration('P07-ADAPTER-CORE §8.2 · identity delta', () => {
       .resolves.toEqual({ replayed: false });
     expect(await bindingOf(state.endpointId)).toMatchObject({
       binding_version: 2, cross_channel_mode: 'ALLOWED', cross_channel_basis: 'CUSTOMER_CONSENT' });
+    // `'DECLINED'` cannot bypass `'REVOKED'` fences while an `ALLOWED` binding / unrevoked `GIVEN` consent is live.
+    await expect(fixture.asRuntime((client) => changeCrossChannelConsent(client, ports, { action: 'DECLINED',
+      context: channel, expectedBindingVersion: 2, evidenceRef: randomUUID(), key: randomUUID() })))
+      .rejects.toMatchObject({ code: 'CONSENT_REQUIRED' });
+    expect(await bindingOf(state.endpointId)).toMatchObject({
+      binding_version: 2, cross_channel_mode: 'ALLOWED', cross_channel_basis: 'CUSTOMER_CONSENT' });
     // The exemption is scoped to version 1: on the NEXT version a delayed proof (issued
     // before that binding was created) is a genuine stale proof again.
     await fixture.asRuntime((client) => changeCrossChannelConsent(client, ports, { action: 'REVOKED',

@@ -341,7 +341,7 @@ p07DatabaseIntegration('P07-ADAPTER-CORE inbox scrub and A2 context', () => {
     if (live === undefined) { throw new Error('Missing pending intake state'); }
     // The SCRUB mode wipes the envelope and stamps `submitted_at`, keeping the row for retention.
     expect(await asRuntime((client) => clearPendingIntakeState(client, {
-      context, expectedVersion: live.stateVersion, mode: 'SCRUB',
+      context, expectedStateId: live.stateId, expectedVersion: live.stateVersion, mode: 'SCRUB',
     }))).toBe(true);
     expect(await asRuntime((client) => readPendingIntakeState(client, { context }))).toBeUndefined();
     const { rows: [scrubbed] } = await fixture.migrator.query<{ key_id: string | null;
@@ -352,7 +352,7 @@ p07DatabaseIntegration('P07-ADAPTER-CORE inbox scrub and A2 context', () => {
     expect(scrubbed?.submitted_at).not.toBeNull();
     // A stale expected version is refused: the procedure is a CAS.
     expect(await asRuntime((client) => clearPendingIntakeState(client, {
-      context, expectedVersion: live.stateVersion, mode: 'SCRUB',
+      context, expectedStateId: live.stateId, expectedVersion: live.stateVersion, mode: 'SCRUB',
     }))).toBe(false);
 
     // A fresh draft may be opened after the scrub (the partial unique index frees the actor key).
@@ -364,7 +364,10 @@ p07DatabaseIntegration('P07-ADAPTER-CORE inbox scrub and A2 context', () => {
     expect(reopenedState?.draftId).toBeNull();
     if (reopenedState === undefined) { throw new Error('Missing reopened state'); }
     expect(await asRuntime((client) => clearPendingIntakeState(client, {
-      context, expectedVersion: reopenedState.stateVersion, mode: 'DELETE',
+      context, expectedStateId: live.stateId, expectedVersion: reopenedState.stateVersion, mode: 'DELETE',
+    }))).toBe(false);
+    expect(await asRuntime((client) => clearPendingIntakeState(client, {
+      context, expectedStateId: reopenedState.stateId, expectedVersion: reopenedState.stateVersion, mode: 'DELETE',
     }))).toBe(true);
     // The DELETE mode removes the live row entirely (the runtime holds no table-level DELETE).
     // The previously SCRUBBED row is retained by design (`submitted_at` is set), so only the
@@ -376,6 +379,46 @@ p07DatabaseIntegration('P07-ADAPTER-CORE inbox scrub and A2 context', () => {
     expect(remaining).toHaveLength(1);
     expect(remaining[0]?.submitted_at).not.toBeNull();
   }, 60_000);
+
+  it('returns only live pending-flow state and represents its expiry as an ISO timestamp', async () => {
+    const context: P07ChannelContext = {
+      provider: 'TG', connectionId, subject: `expiry-${randomUUID()}`, environment: 'SYNTHETIC',
+    };
+    const cipher = createChannelInlineCipher(createTestKeyring());
+    const envelope = cipher.sealJson('p07/channel-builder/v1', 'A1_CLAIM', { pending: true });
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
+    expect(await asRuntime((client) => savePendingIntakeState(client, {
+      context, stepCode: 'A1_CLAIM', envelope, expiresAt,
+    }))).toBe(true);
+    expect(await asRuntime((client) => readPendingIntakeState(client, { context })))
+      .toMatchObject({ expiresAt });
+
+    await fixture.migrator.query(`UPDATE foundation.channel_intake_builder_states
+      SET step_code='CARD_1_APPLIANCE', state_version=state_version+1
+      WHERE connection_id=$1 AND subject=$2`, [connectionId, context.subject]);
+    expect(await asRuntime((client) => readPendingIntakeState(client, { context }))).toBeUndefined();
+    expect(await asRuntime((client) => savePendingIntakeState(client, {
+      context, stepCode: 'G1_INVITE', envelope, expiresAt,
+    }))).toBe(false);
+
+    await fixture.migrator.query(`UPDATE foundation.channel_intake_builder_states
+      SET expires_at=clock_timestamp()-interval '1 second', state_version=state_version+1
+      WHERE connection_id=$1 AND subject=$2`, [connectionId, context.subject]);
+    expect(await asRuntime((client) => savePendingIntakeState(client, {
+      context, stepCode: 'G1_INVITE', envelope, expiresAt,
+    }))).toBe(true);
+    expect(await asRuntime((client) => readPendingIntakeState(client, { context })))
+      .toMatchObject({ stepCode: 'G1_INVITE', expiresAt });
+
+    await fixture.migrator.query(`UPDATE foundation.channel_intake_builder_states
+      SET expires_at=clock_timestamp()-interval '1 second', state_version=state_version+1
+      WHERE connection_id=$1 AND subject=$2`, [connectionId, context.subject]);
+    expect(await asRuntime((client) => readPendingIntakeState(client, { context }))).toBeUndefined();
+    await asRuntime((client) => client.query('SELECT foundation.channel_inbox_purge_retention()'));
+    const { rowCount } = await fixture.migrator.query(`SELECT id FROM foundation.channel_intake_builder_states
+      WHERE connection_id=$1 AND subject=$2`, [connectionId, context.subject]);
+    expect(rowCount).toBe(0);
+  });
 
   it('exposes the inbox scrub through the SECURITY DEFINER retention procedure only', async () => {
     // The runtime cannot DELETE the inbox directly; the procedure is the single write path.

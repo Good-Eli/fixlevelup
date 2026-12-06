@@ -222,7 +222,7 @@ export function CloudWitnessRegisterForm({ manage, busy, onSubmit }: {
       {' '}<code>{'{schemaVersion: 2, profileCode, endpoint, region, bucket, keyPrefix, secretRef, secretFingerprint}'}</code>,
       где <code>secretFingerprint</code> — SHA-256 материала ключа. Браузер не получает сырые ключи,
       поэтому значение готовит инструмент оператора и вставляется сюда.</small>
-    <Text name="reason" label="Причина регистрации" max={500}/>
+    <Text name="reason" label="Причина регистрации" max={1000}/>
     <button disabled={!manage || busy}>Зарегистрировать ревизию</button>
     <small>Сырые ключи доступа в интерфейсе не вводятся и не передаются: хранится только внешняя ссылка на секрет.</small>
   </fieldset></form>;
@@ -265,7 +265,8 @@ export function CloudWitnessSwitchDialog({ profile, etag, eligibility, busy, man
 }) {
   const [reason, setReason] = useState('');
   const [error, setError] = useState('');
-  const valid = reason.trim().length > 0 && reason.length <= 500;
+  const trimmed = reason.trim();
+  const valid = trimmed.length > 0 && Array.from(trimmed).length <= 500;
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     setError('');
@@ -282,7 +283,7 @@ export function CloudWitnessSwitchDialog({ profile, etag, eligibility, busy, man
     {eligibility.allowed ? null : <p className="notice" role="alert">{eligibility.reason}</p>}
     <form onSubmit={submit}>
       {error === '' ? null : <p role="alert" className="notice">{error}</p>}
-      <label>Причина переключения<input name="reason" value={reason} maxLength={500} required
+      <label>Причина переключения<input name="reason" value={reason} maxLength={1000} required
         onChange={event => { setReason(event.target.value); }}/></label>
       <button disabled={!manage || busy || !eligibility.allowed || !valid || etag === null}>Переключить профиль</button>
       <button type="button" disabled={busy} onClick={onCancel}>Отмена</button>
@@ -361,7 +362,7 @@ export function createCloudWitnessController(io: CloudWitnessIO,
       // Invalidate the confirmation before re-reading: the rejected ETag must not
       // authorize a second submit, and the refreshed snapshot becomes the only source
       // of the next `If-Match`. The rejected mutation itself is never re-sent.
-      update({ switching: null, note: conflictNotice(failure) });
+      update({ snapshot: null, switching: null, note: conflictNotice(failure) });
       await refresh('Не удалось перечитать состояние после конфликта.');
     } finally { update({ busy: false }); }
   }

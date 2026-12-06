@@ -176,7 +176,10 @@ export async function recordEndpointPermissionEvent(
   input: EndpointPermissionEventInput,
 ): Promise<EndpointPermissionEventResult> {
   const connectionId = assertUuid(input.connectionId);
-  if (!CHANNEL_PERMISSION_SOURCE_KINDS.includes(input.sourceKind)) {
+  const sendBlocked = input.sourceKind === 'SEND_BLOCKED_403';
+  if (!CHANNEL_PERMISSION_SOURCE_KINDS.includes(input.sourceKind)
+    || (input.sourceKind === 'WEBHOOK_ALLOW' && input.permissionState !== 'ALLOWED')
+    || ((input.sourceKind === 'WEBHOOK_DENY' || sendBlocked) && input.permissionState !== 'DENIED')) {
     throw new ChannelEndpointError('INVALID_INPUT');
   }
   const inboxId = input.inboxId === undefined || input.inboxId === null ? null : assertUuid(input.inboxId);
@@ -187,6 +190,11 @@ export async function recordEndpointPermissionEvent(
     // §5.1 п.2b: блокировка пространства endpoint берётся ПЕРЕД upsert прав, даже
     // когда строка endpoint уже известна вызывающему.
     await client.query(ENDPOINT_LOCK_SQL, [connectionId, subject]);
+    const endpoint = await client.query(
+      'SELECT id FROM foundation.channel_endpoints WHERE id = $1::uuid AND connection_id = $2::uuid AND subject = $3::text',
+      [endpointId, connectionId, subject],
+    );
+    if (endpoint.rows.length !== 1) { throw new ChannelEndpointError('ENDPOINT_UNAVAILABLE'); }
   } else {
     endpointId = (await ensureChannelEndpoint(client, { connectionId, subject })).endpointId;
   }
@@ -211,13 +219,11 @@ export async function recordEndpointPermissionEvent(
   );
   const currentRow = current.rows[0];
 
-  const sourceEpochMs = input.sourceEpochMs !== undefined
-    ? input.sourceEpochMs
-    : input.sourceKind === 'SEND_BLOCKED_403'
-      ? sendBlockedSourceEpoch(currentRow === undefined ? null : BigInt(currentRow.source_epoch), nowMs)
-      : nowMs;
+  const sourceEpochMs = sendBlocked
+    ? sendBlockedSourceEpoch(currentRow === undefined ? null : BigInt(currentRow.source_epoch), nowMs)
+    : input.sourceEpochMs ?? nowMs;
   if (sourceEpochMs < 0n) { throw new ChannelEndpointError('INVALID_INPUT'); }
-  const occurredAt = input.occurredAt ?? nowRow.occurred_at;
+  const occurredAt = sendBlocked ? nowRow.occurred_at : input.occurredAt ?? nowRow.occurred_at;
   if (Number.isNaN(occurredAt.getTime())) { throw new ChannelEndpointError('INVALID_INPUT'); }
 
   const stale = isStaleOrDuplicatePermissionEvent(

@@ -3737,9 +3737,8 @@ model CloudWitnessCommandResult {
 // the durable webhook inbox with its retention/scrub, the reversible permission
 // events and their current projection, the single Living Card, the opaque button
 // tokens and the A2 intake-builder state. Every table is guarded by a row trigger,
-// a TRUNCATE trigger and a strictly per-column runtime ACL — the runtime holds no
-// table-level privilege, which is why the partial and predicate indexes live in the
-// migration SQL only and are not expressible as Prisma indexes.
+// a TRUNCATE trigger and a strictly per-column runtime ACL. The migration SQL also
+// owns the partial indexes.
 // ---------------------------------------------------------------------------
 
 model ChannelInbox {
@@ -3781,6 +3780,7 @@ model ChannelInbox {
   proofAdmission          ChannelProofAdmissionRecord?  @relation(fields: [proofAdmissionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_inbox_proof_admission_fkey")
 
   @@unique([connectionId, dedupeKey], map: "channel_inbox_dedupe_key")
+  @@index([receivedAt], map: "channel_inbox_retention_delete_idx")
   @@map("channel_inbox")
   @@schema("foundation")
 }
@@ -3797,6 +3797,7 @@ model ChannelPermissionEvent {
   recordedAt         DateTime  @default(dbgenerated("clock_timestamp()")) @map("recorded_at") @db.Timestamptz(6)
   connection         ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_perm_events_connection_fkey")
   endpoint           ChannelEndpoint   @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_perm_events_endpoint_fkey")
+  projections        ChannelEndpointPermission[]
 
   @@unique([id, endpointId, connectionId, permissionState, sourceEpoch, occurredAt], map: "channel_perm_events_composite_key")
   @@index([endpointId, sourceEpoch(sort: Desc), occurredAt(sort: Desc)], map: "channel_perm_events_endpoint_idx")
@@ -3815,6 +3816,7 @@ model ChannelEndpointPermission {
   updatedAt       DateTime @default(dbgenerated("clock_timestamp()")) @map("updated_at") @db.Timestamptz(6)
   endpoint        ChannelEndpoint   @relation(fields: [endpointId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_ep_perm_endpoint_fkey")
   connection      ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_ep_perm_connection_fkey")
+  lastEvent       ChannelPermissionEvent @relation(fields: [lastEventId, endpointId, connectionId, permissionState, sourceEpoch, occurredAt], references: [id, endpointId, connectionId, permissionState, sourceEpoch, occurredAt], onDelete: Restrict, onUpdate: Restrict, map: "channel_ep_perm_event_fkey")
 
   @@map("channel_endpoint_permissions")
   @@schema("foundation")
@@ -3850,6 +3852,7 @@ model ChannelUiAction {
   createdAt    DateTime  @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(6)
   connection   ChannelConnection @relation(fields: [connectionId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "channel_ui_actions_connection_fkey")
 
+  @@index([expiresAt], map: "channel_ui_actions_expiry_idx")
   @@map("channel_ui_actions")
   @@schema("foundation")
 }

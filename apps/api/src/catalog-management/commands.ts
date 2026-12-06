@@ -26,7 +26,8 @@ const optionalNulls: Partial<Record<P04MutationOperation, readonly string[]>> = 
   faultPublish: ['description'], itemPublish: ['description'], fixedPublish: ['validUntil', 'zeroBasis'], fixedReplace: ['validUntil', 'zeroBasis'],
   ruleVersionPublish: ['validUntil', 'fixedMinor', 'rateBps', 'minBase', 'maxBase', 'minDelta', 'maxDelta', 'startMinute', 'endMinute', 'wrapsMidnight'],
   ruleVersionReplace: ['validUntil', 'fixedMinor', 'rateBps', 'minBase', 'maxBase', 'minDelta', 'maxDelta', 'startMinute', 'endMinute', 'wrapsMidnight'],
-  policyPublish: ['validUntil'], policyReplace: ['validUntil'], estimatePublish: ['validUntil', 'conditions'], estimateReplace: ['validUntil', 'conditions'],
+  policyPublish: ['validUntil'], policyReplace: ['validUntil'],
+  estimateCreate: ['faultId'], estimatePublish: ['validUntil', 'conditions'], estimateReplace: ['validUntil', 'conditions'],
 });
 
 function field(p: Params, key: string): string {
@@ -86,6 +87,7 @@ function copyBody(operation: P04MutationOperation, input: Record<string, unknown
     copy['compatibilities'] = config.compatibilities.map(({ leftRuleId, rightRuleId }) => leftRuleId < rightRuleId
       ? { leftRuleId, rightRuleId } : { leftRuleId: rightRuleId, rightRuleId: leftRuleId })
       .sort((a, b) => a.leftRuleId < b.leftRuleId ? -1 : a.leftRuleId > b.leftRuleId ? 1 : a.rightRuleId < b.rightRuleId ? -1 : a.rightRuleId > b.rightRuleId ? 1 : 0);
+    copy['expressThresholdMinutes'] ??= 120;
   }
   return copy;
 }

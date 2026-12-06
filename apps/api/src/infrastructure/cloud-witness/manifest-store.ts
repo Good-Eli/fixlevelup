@@ -34,7 +34,7 @@ import type {
   CloudWitnessProfileCode,
 } from './types.js';
 import type { CloudWitnessConfig } from './config.js';
-import { refuse } from './errors.js';
+import { CloudWitnessFailure, refuse } from './errors.js';
 import { CloudWitnessOperationError, witnessFailure } from './errors.js';
 import type { WitnessLogger } from './witness-store.js';
 import { putImmutableWitnessObject, readWitnessObject } from './witness-store.js';
@@ -509,9 +509,18 @@ export class MirroredManifestStore implements CloudWitnessManifestPort {
     const slots = await this.listedSlots();
     for (const slot of slots) {
       if (slot.active) { return this.requireManifest(slot.generation, 'ACTIVE'); }
-      if (slot.phases.has('ABORTED')) { continue; }
+      const attempt = slot.attempt === 1 ? undefined : slot.attempt;
+      if (slot.phases.has('ABORTED')) {
+        const aborted = await this.requireManifest(slot.generation, 'ABORTED', attempt);
+        const pending = await this.requireManifest(slot.generation, 'PENDING', attempt);
+        if (canonicalSha256(aborted.payload.generations) !== canonicalSha256(pending.payload.generations)) {
+          this.logger?.event('cloud_witness_integrity_violation');
+          return witnessFailure('CLOUD_WITNESS_INTEGRITY_VIOLATION');
+        }
+        continue;
+      }
       if (slot.phases.has('PENDING')) {
-        return this.requireManifest(slot.generation, 'PENDING', slot.attempt === 1 ? undefined : slot.attempt);
+        return this.requireManifest(slot.generation, 'PENDING', attempt);
       }
     }
     return undefined;
@@ -543,7 +552,10 @@ export class MirroredManifestStore implements CloudWitnessManifestPort {
       if (object === undefined) { continue; }
       present += 1;
       const manifest = verifyManifest(this.config, parseJson(object.bytes));
-      if (manifest === undefined) { return refuse('CLOUD_WITNESS_UNAVAILABLE'); }
+      if (manifest === undefined) {
+        this.logger?.event('cloud_witness_integrity_violation');
+        throw Object.assign(new CloudWitnessFailure('CLOUD_WITNESS_UNAVAILABLE'), { signatureInvalid: true as const });
+      }
       assertManifestMatchesKey(manifest.payload, generation, phase, attempt);
       if (agreed === undefined) { agreed = manifest; continue; }
       if (canonicalSha256(agreed) !== canonicalSha256(manifest)) {

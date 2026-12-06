@@ -2117,6 +2117,36 @@ p07DatabaseIntegration('P07-04b · Client projection HTTP, pagination, Q04-6, Q0
     for (const forbiddenKey of ['identityId', 'oldNumberId', 'newNumberId', 'bindingId']) {
       expect(forbiddenKey in filteredData).toBe(false);
     }
+
+    const baseNotifications = must(mockedDeps.clientNotifications, 'clientNotifications');
+    const maxHintDeps = {
+      ...mockedDeps,
+      clientNotifications: {
+        ...baseNotifications,
+        confirmNumberPrompt: () => Promise.resolve({
+          promptId: mockedPromptId,
+          state: 'DISMISSED',
+          replaced: false,
+          replayed: false,
+          maxNewProfileHint: true,
+        }),
+      },
+    };
+    const maxHintRes = await callClientHttp(maxHintDeps, {
+      method: 'POST',
+      url: `/api/v1/client/number-prompts/${encodeURIComponent(mockedPromptId)}/confirm`,
+      context: ep2Context,
+      headers: { 'idempotency-key': randomUUID() },
+      body: { proof: makeChannelProof(ep2Context, phone3) },
+    });
+    expect(maxHintRes.status).toBe(200);
+    expect((maxHintRes.body as { data: Record<string, unknown> }).data).toEqual({
+      promptId: mockedPromptId,
+      state: 'DISMISSED',
+      replaced: false,
+      replayed: false,
+      maxNewProfileHint: true,
+    });
   });
 
   it('R3-P2-1: POST /api/v1/client/inquiries returns 503 NOT_READY when sealRequestHandleOrNull receives DEPENDENCY_UNAVAILABLE on a task with requestId', async () => {

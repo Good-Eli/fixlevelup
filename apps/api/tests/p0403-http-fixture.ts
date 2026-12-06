@@ -122,11 +122,11 @@ export class P04HttpFixture extends ManagementFixture {
   }
 }
 
-export function p04PerTest(): () => P04HttpFixture {
+export function p04PerTest(options: { readonly p07?: boolean } = {}): () => P04HttpFixture {
   let base: RbacFixture | undefined;
   let current: P04HttpFixture | undefined;
   beforeEach(async () => {
-    base = new RbacFixture({ p04: true });
+    base = new RbacFixture({ p04: true, ...(options.p07 === true ? { p07: true } : {}) });
     await base.start();
     const logs: unknown[] = [];
     const sink: unknown = Object.getOwnPropertyDescriptor(ConsoleLogger.prototype, 'log')?.value;

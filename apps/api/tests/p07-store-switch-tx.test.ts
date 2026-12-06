@@ -55,7 +55,6 @@ const ORIGIN = 'https://crm.fixlevelup.test';
 const CSRF_SECRET = 'c'.repeat(32);
 const TARGET_ID = '11111111-1111-4111-8111-111111111111';
 const REASON = 'switch to the commercial bucket';
-const DIGEST = 'a'.repeat(64);
 
 const KEYS = generateKeyPairSync('ed25519', {
   publicKeyEncoding: { type: 'spki', format: 'pem' },
@@ -63,6 +62,8 @@ const KEYS = generateKeyPairSync('ed25519', {
 });
 
 const STAND_SECRET_FINGERPRINT = secretFingerprint('stand-key', 'stand-secret');
+const DIGEST = configurationDigest({ profileCode: 'YANDEX_CLOUD', endpoint: ENDPOINT, region: REGION,
+  bucket: BUCKET, keyPrefix: KEY_PREFIX, secretRef: 'env:cw_yc_main' }, STAND_SECRET_FINGERPRINT);
 
 // ---------------------------------------------------------------------------
 // The in-process S3 stand, with per-bucket fault injection.
@@ -738,6 +739,12 @@ describe('§4.3 step 2 and step 4 run outside the authorization transaction', ()
     // §4.3: the write phase must not open a second transaction or a second connection — every
     // statement above ran on the very client the authorization transaction supplied.
     expect(queries.length).toBeGreaterThanOrEqual(4);
+
+    const rotated = new CloudWitnessAdminService(configOf('http://127.0.0.1:1'), manifest, {
+      clientFor: () => { throw new Error('an outdated revision must not be probed'); },
+      fingerprintFor: () => secretFingerprint('rotated-key', 'rotated-secret'),
+    });
+    await expect(rotated.probeBucket(plan)).resolves.toEqual({ ok: false, reasonCode: 'CONNECT_FAILED' });
   });
 });
 

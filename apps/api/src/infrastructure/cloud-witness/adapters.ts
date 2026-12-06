@@ -24,7 +24,7 @@ import type { DurableFloorStore, FileLedger, FileLedgerVerifier, LedgerEvent, Le
   LedgerHead, LedgerMembership, LedgerPosition, LedgerScope, SignedLedgerHead } from '../../files/file-ledger/contract.js';
 import { FileLedgerError } from '../../files/file-ledger/contract.js';
 import type { ClientFileLedgerHead, ClientFileLedgerPort } from '../../files/client-files/types.js';
-import { WITNESS_SCHEMA_VERSION, canonicalJson, envelopeSha256, exactInteger, padded, sha256Hex,
+import { WITNESS_SCHEMA_VERSION, canonicalJson, envelopeSha256, exactInteger, padded,
   witnessEnvelope } from './codec.js';
 import type { WitnessContour } from './codec.js';
 import type { CloudWitnessConfig } from './config.js';
@@ -97,7 +97,12 @@ export class WitnessContourWriter {
     private readonly source: ActiveBindingSource,
     private readonly clients: (binding: WitnessGenerationBinding) => S3Client | undefined,
     private readonly logger?: WitnessLogger,
-    private readonly gate: WitnessWriteGate = new AlwaysOpenGate()) {}
+    private readonly gate: WitnessWriteGate = new AlwaysOpenGate(),
+    private readonly generationLock?: <T>(fn: () => Promise<T>) => Promise<T>) {}
+
+  withGenerationFence<T>(fn: () => Promise<T>): Promise<T> {
+    return this.generationLock === undefined ? fn() : this.generationLock(fn);
+  }
 
   /**
    * The active binding, or a closed refusal.
@@ -155,6 +160,13 @@ export class WitnessContourWriter {
    * recorded with it — the contract treats those as recovery, not as a new allocation.
    */
   async assertCurrent(binding: WitnessGenerationBinding): Promise<void> {
+    let verdict: CloudWitnessRuntimeVerdict;
+    try { verdict = await this.gate.verdict(); } catch (error) { witnessRefusal(error); }
+    if (verdict.blocked) {
+      this.logger?.event(verdict.reason === 'SIGNATURE_INVALID' || verdict.reason === 'PARITY_MISMATCH'
+        ? 'cloud_witness_integrity_violation' : 'cloud_witness_unavailable');
+      witnessFailure('DEPENDENCY_UNAVAILABLE');
+    }
     let current: WitnessGenerationBinding | undefined;
     // N-2: a `TypeError` from the binding source is a bug, not a moved generation.
     try { current = await this.source.active(); } catch (error) { witnessRefusal(error); }
@@ -306,11 +318,9 @@ export class WitnessRevocationJournal implements RevocationJournalPort {
    * record and would let a broken chain pass a naive continuity check.
    */
   private async catchUp(entries: readonly LocalRevocationEntry[]): Promise<void> {
-    const ordered = [...entries].sort((left, right) => left.prepareLsn - right.prepareLsn);
-    this.assertLocalChain(ordered);
-    for (const entry of ordered) {
+    for (const entry of entries) {
       if (entry.prepareSynced && (entry.state === 'PREPARED' || entry.decisionSynced)) { continue; }
-      const previous = this.predecessorOf(ordered, entry);
+      const previous = this.predecessorOf(entries, entry);
       if (!entry.prepareSynced) {
         await this.writePrepare(entry, previous);
         entry.prepareSynced = true;
@@ -320,6 +330,12 @@ export class WitnessRevocationJournal implements RevocationJournalPort {
         entry.decisionSynced = true;
       }
     }
+  }
+
+  private async loadVerified(): Promise<LocalRevocationEntry[]> {
+    const entries = [...await this.store.load()].sort((left, right) => left.prepareLsn - right.prepareLsn);
+    this.assertLocalChain(entries);
+    return entries;
   }
 
   /**
@@ -410,10 +426,11 @@ export class WitnessRevocationJournal implements RevocationJournalPort {
   }
 
   /** One mutation: the in-process queue PLUS the store's cross-process section. */
-  private mutate<R>(fn: () => Promise<R>): Promise<R> {
+  private mutate<R>(fn: () => Promise<R>, operation?: 'allocate'): Promise<R> {
+    const work = operation === 'allocate' ? () => this.writer.withGenerationFence(fn) : fn;
     return this.lock.run(async () => {
       try {
-        return await (this.store.exclusive === undefined ? fn() : this.store.exclusive(fn));
+        return await (this.store.exclusive === undefined ? work() : this.store.exclusive(work));
       } catch (error) {
         throw durableUnavailable(error);
       }
@@ -421,9 +438,12 @@ export class WitnessRevocationJournal implements RevocationJournalPort {
   }
 
   prepare(input: RevocationPrepareInput): Promise<RevocationPrepareReceipt> {
+    if (typeof input.correlationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/u.test(input.correlationId)) {
+      return Promise.reject(new TypeError('Invalid correlationId'));
+    }
     return this.mutate(async () => {
       const binding = await this.writer.binding();
-      const entries = [...await this.store.load()];
+      const entries = await this.loadVerified();
       // Catch-up FIRST, before any early return: a retry of an existing correlation must not
       // report success while an earlier PREPARE is still unconfirmed in S3 (§2.2(1–4)).
       await this.catchUp(entries);
@@ -460,73 +480,47 @@ export class WitnessRevocationJournal implements RevocationJournalPort {
       entry.prepareSynced = true;
       await this.store.save([...entries, entry]);
       return { correlationId: input.correlationId, prepareLsn };
-    });
+    }, 'allocate');
   }
 
   commit(correlationId: string, localTxid: string): Promise<void> {
-    return this.mutate(async () => {
-      const entries = [...await this.store.load()];
-      // Catch-up BEFORE the terminal write, so a COMMIT can never overtake an unconfirmed
-      // earlier PREPARE (that would leave a permanent hole in the cloud chain).
-      await this.catchUp(entries);
-      await this.store.save(entries);
-      const index = entries.findIndex((entry) => entry.correlationId === correlationId);
-      if (index < 0) { return witnessFailure('DEPENDENCY_UNAVAILABLE'); }
-      const entry = entries[index];
-      if (entry === undefined) { return witnessFailure('DEPENDENCY_UNAVAILABLE'); }
-      // A post-commit abort is forbidden, so a COMMITTED entry stays COMMITTED. A retry is
-      // acknowledged ONLY when its terminal object is actually confirmed.
-      if (entry.state === 'COMMITTED') {
-        return entry.decisionSynced ? undefined : witnessFailure('DEPENDENCY_UNAVAILABLE');
-      }
-      if (entry.state === 'ABORTED') { return witnessFailure('DEPENDENCY_UNAVAILABLE'); }
-      // The terminal object links to the entry's own PREPARE digest, so that digest must have
-      // been published first.
-      if (!entry.prepareSynced) { return witnessFailure('DEPENDENCY_UNAVAILABLE'); }
-      const committed: LocalRevocationEntry = { ...entry, state: 'COMMITTED', localTxid, decisionSynced: false };
-      entries[index] = committed;
-      await this.store.save(entries);
-      await this.writeDecision(committed);
-      committed.decisionSynced = true;
-      await this.store.save(entries);
-    });
+    return this.recordDecision(correlationId, { state: 'COMMITTED', localTxid });
   }
 
   abort(correlationId: string): Promise<void> {
+    return this.recordDecision(correlationId, { state: 'ABORTED', localTxid: null });
+  }
+
+  private recordDecision(correlationId: string, decision:
+    | { readonly state: 'COMMITTED'; readonly localTxid: string }
+    | { readonly state: 'ABORTED'; readonly localTxid: null }): Promise<void> {
     return this.mutate(async () => {
-      const entries = [...await this.store.load()];
+      const entries = await this.loadVerified();
+      const index = entries.findIndex((entry) => entry.correlationId === correlationId);
+      const entry = entries[index];
+      if (entry?.state === 'PREPARED') {
+        // The local transaction already finished. Persist its decision before any cloud I/O
+        // so an earlier failed publication cannot prevent a later catch-up from recovering it.
+        entries[index] = { ...entry, ...decision, decisionSynced: false };
+        await this.store.save(entries);
+      }
+      // The cloud still gets PREPARE before its terminal decision, in ascending LSN order.
       await this.catchUp(entries);
       await this.store.save(entries);
-      const index = entries.findIndex((entry) => entry.correlationId === correlationId);
-      if (index < 0) { return; }
-      const entry = entries[index];
-      if (entry === undefined || entry.state === 'COMMITTED') { return; }
-      // An ABORTED retry is acknowledged only when its terminal object is confirmed.
-      if (entry.state === 'ABORTED') {
-        return entry.decisionSynced ? undefined : witnessFailure('DEPENDENCY_UNAVAILABLE');
+      if (decision.state === 'COMMITTED' && entries[index]?.state !== 'COMMITTED') {
+        return witnessFailure('DEPENDENCY_UNAVAILABLE');
       }
-      if (!entry.prepareSynced) { return witnessFailure('DEPENDENCY_UNAVAILABLE'); }
-      const aborted: LocalRevocationEntry = { ...entry, state: 'ABORTED', decisionSynced: false };
-      entries[index] = aborted;
-      await this.store.save(entries);
-      await this.writeDecision(aborted);
-      aborted.decisionSynced = true;
-      await this.store.save(entries);
     });
   }
 
   async readAll(upToLsn: number): Promise<readonly RevocationJournalEntry[]> {
     let entries: readonly LocalRevocationEntry[];
     try {
-      entries = await this.store.load();
+      entries = await this.loadVerified();
     } catch (error) {
       throw durableUnavailable(error);
     }
-    const ordered = [...entries].sort((left, right) => left.prepareLsn - right.prepareLsn);
-    // The reader trusts the SAME domain digest the writer computed, so a locally corrupted
-    // record (a rewritten payload, a gap, a duplicate) is refused instead of replayed.
-    this.assertLocalChain(ordered);
-    return ordered.filter((entry) => entry.prepareLsn <= upToLsn)
+    return entries.filter((entry) => entry.prepareLsn <= upToLsn)
       .map((entry) => ({
         prepareLsn: entry.prepareLsn, correlationId: entry.correlationId, scopeKind: entry.scopeKind,
         scopeId: entry.scopeId, auxRequestId: entry.auxRequestId, fenceKind: entry.fenceKind,
@@ -536,7 +530,7 @@ export class WitnessRevocationJournal implements RevocationJournalPort {
 
   confirmedHighWatermark(): Promise<RevocationWatermark> {
     return this.mutate(async () => {
-      const entries = [...await this.store.load()];
+      const entries = await this.loadVerified();
       // Advancing the watermark also requires a completed catch-up: a confirmed watermark over
       // an unconfirmed cloud chain would be a lie.
       await this.catchUp(entries);
@@ -1226,6 +1220,24 @@ function payloadDigest(payload: Record<string, unknown>, key: string): string | 
   return typeof value === 'string' && LEDGER_HEX.test(value) ? value : undefined;
 }
 
+function isDefiniteLocalLedgerRejection(error: unknown): boolean {
+  return error instanceof FileLedgerError && (
+    error.code === 'LEDGER_DENIED'
+    || error.code === 'LEDGER_CONFLICT'
+    || error.code === 'INVALID_LEDGER_INPUT'
+  );
+}
+
+function pendingRecordMatchesScope(record: PendingLedgerRecord, scope: LedgerScope): boolean {
+  if (record.kind === 'file-ledger-append' || record.kind === 'file-ledger-fence') {
+    return record.scope.namespace === scope.namespace && record.scope.incarnation === scope.incarnation;
+  }
+  if (record.kind === 'file-ledger') {
+    return record.payload['namespace'] === scope.namespace && record.payload['incarnation'] === scope.incarnation;
+  }
+  return false;
+}
+
 /**
  * Verifies the `file-ledger` contour of the merged chain for ONE scope.
  *
@@ -1268,13 +1280,22 @@ function mergedLedgerChain(records: readonly WitnessObjectRecord[],
     objects.push({ kind, seq, hash, writerEpoch, previousHash: null });
   }
   if (objects.length === 0) { return undefined; }
-  const events = objects.filter((object) => object.kind === 'EVENT')
+  const rawEvents = objects.filter((object) => object.kind === 'EVENT')
     .sort((left, right) => (left.seq < right.seq ? -1 : left.seq > right.seq ? 1 : 0));
   const eventBySeq = new Map<string, CloudLedgerObject>();
-  for (const event of events) {
-    // Two `EVENT`s for one position is a fork, not a duplicate: a chain has one fact per `seq`.
-    if (eventBySeq.has(event.seq.toString())) { return ledgerDenied(); }
+  const events: CloudLedgerObject[] = [];
+  for (const event of rawEvents) {
+    const existing = eventBySeq.get(event.seq.toString());
+    if (existing !== undefined) {
+      // Identical replay across generations is deduplicated; any disagreement is a fork.
+      if (existing.hash !== event.hash || existing.writerEpoch !== event.writerEpoch
+        || existing.previousHash !== event.previousHash) {
+        return ledgerDenied();
+      }
+      continue;
+    }
     eventBySeq.set(event.seq.toString(), event);
+    events.push(event);
   }
   // The witnessed range must itself be gapless: every event links to its predecessor.
   for (let index = 1; index < events.length; index += 1) {
@@ -1285,20 +1306,32 @@ function mergedLedgerChain(records: readonly WitnessObjectRecord[],
       return ledgerDenied();
     }
   }
-  const objectBySeq = new Map<string, { hash: string; maxEpoch: bigint }>();
+  const objectBySeq = new Map<string, { seq: bigint; hash: string; minEpoch: bigint; maxEpoch: bigint }>();
   let headSeq: bigint | undefined;
   for (const object of objects) {
     const known = objectBySeq.get(object.seq.toString());
     if (known === undefined) {
-      objectBySeq.set(object.seq.toString(), { hash: object.hash, maxEpoch: object.writerEpoch });
+      objectBySeq.set(object.seq.toString(), {
+        seq: object.seq, hash: object.hash, minEpoch: object.writerEpoch, maxEpoch: object.writerEpoch,
+      });
     } else {
       // One position cannot carry two different hashes: that is a rewritten head.
       if (known.hash !== object.hash) { return ledgerDenied(); }
-      if (object.writerEpoch > known.maxEpoch) {
-        objectBySeq.set(object.seq.toString(), { hash: known.hash, maxEpoch: object.writerEpoch });
-      }
+      objectBySeq.set(object.seq.toString(), {
+        seq: object.seq,
+        hash: known.hash,
+        minEpoch: object.writerEpoch < known.minEpoch ? object.writerEpoch : known.minEpoch,
+        maxEpoch: object.writerEpoch > known.maxEpoch ? object.writerEpoch : known.maxEpoch,
+      });
     }
     if (headSeq === undefined || object.seq > headSeq) { headSeq = object.seq; }
+  }
+  const orderedPositions = [...objectBySeq.values()].sort((left, right) =>
+    left.seq < right.seq ? -1 : left.seq > right.seq ? 1 : 0);
+  let highestSeenEpoch = 0n;
+  for (const position of orderedPositions) {
+    if (position.minEpoch < highestSeenEpoch) { return ledgerDenied(); }
+    if (position.maxEpoch > highestSeenEpoch) { highestSeenEpoch = position.maxEpoch; }
   }
   const head = headSeq === undefined ? undefined : objectBySeq.get(headSeq.toString());
   if (headSeq === undefined || head === undefined) { return ledgerDenied(); }
@@ -1315,6 +1348,7 @@ function mergedLedgerChain(records: readonly WitnessObjectRecord[],
  * fork and refuse the read.
  */
 function mergedCloudFloor(records: readonly WitnessObjectRecord[], local: LedgerFloor): LedgerFloor | undefined {
+  const bySeq = new Map<bigint, LedgerFloor>([[local.seq, local]]);
   let best: LedgerFloor | undefined;
   for (const record of records) {
     if (record.contour !== 'file-floor') { continue; }
@@ -1333,13 +1367,14 @@ function mergedCloudFloor(records: readonly WitnessObjectRecord[], local: Ledger
     }
     const candidate: LedgerFloor = Object.freeze({ namespace: local.namespace,
       incarnation: local.incarnation, writerEpoch, seq, hash, keySha256 });
-    if (best === undefined) { best = candidate; continue; }
-    if (candidate.seq === best.seq) {
-      if (candidate.hash !== best.hash || candidate.keySha256 !== best.keySha256) { return ledgerDenied(); }
-      if (candidate.writerEpoch > best.writerEpoch) { best = candidate; }
-      continue;
+    const known = bySeq.get(seq);
+    if (known !== undefined && (known.hash !== hash || known.keySha256 !== keySha256)) {
+      return ledgerDenied();
     }
-    if (candidate.seq > best.seq) { best = candidate; }
+    bySeq.set(seq, candidate);
+    if (best === undefined || seq > best.seq || (seq === best.seq && writerEpoch > best.writerEpoch)) {
+      best = candidate;
+    }
   }
   return best;
 }
@@ -1373,23 +1408,29 @@ export class WitnessFileLedger implements FileLedger {
   /**
    * The signed local head, cross-checked against the merged cloud ledger chain.
    *
-   * A witnessed position must carry exactly this head's hash and must not know a NEWER epoch;
-   * anything else is a rewritten head. A cloud position the local chain does not have is NOT a
-   * refusal here: the local head may legitimately lag a snapshot (`S0..S3`) whose post-snapshot
-   * events are applied by the deletion/revocation contours, and the signed head is the only
-   * authenticable head there is.
+   * Serialized under `this.mutate` when `merged` is attached so an in-flight local `append` or
+   * `fenceLedgerWriter` completes its cloud publication (or is drained from `this.pending`) before
+   * the local head is compared against the witnessed chain: both a rolled-back local head and an
+   * unconfirmed local tail above `chain.headSeq` fail closed with `LEDGER_DENIED`.
    */
   async getHead(scope: LedgerScope, challenge: string): Promise<SignedLedgerHead> {
-    const head = await this.ledger.getHead(scope, challenge);
-    if (this.merged === undefined) { return head; }
-    const chain = mergedLedgerChain(await readMergedContour(this.merged, 'file-ledger'), scope);
-    if (chain === undefined) { return head; }
-    const witnessed = chain.objectBySeq.get(head.seq.toString());
-    if (witnessed !== undefined
-      && (witnessed.hash !== head.hash || witnessed.maxEpoch > head.writerEpoch)) {
-      return ledgerDenied();
-    }
-    return head;
+    const merged = this.merged;
+    if (merged === undefined) { return this.ledger.getHead(scope, challenge); }
+    return this.mutate(async () => {
+      await this.drainScopePendingUnlocked(scope);
+      const head = await this.ledger.getHead(scope, challenge);
+      const chain = mergedLedgerChain(await readMergedContour(merged, 'file-ledger'), scope);
+      if (chain === undefined) { return head; }
+      if (head.seq !== chain.headSeq || head.writerEpoch < chain.headEpoch) {
+        return ledgerDenied();
+      }
+      const witnessed = chain.objectBySeq.get(head.seq.toString());
+      if (witnessed === undefined
+        || witnessed.hash !== head.hash || witnessed.maxEpoch > head.writerEpoch) {
+        return ledgerDenied();
+      }
+      return head;
+    });
   }
 
   /**
@@ -1402,29 +1443,47 @@ export class WitnessFileLedger implements FileLedger {
    */
   async getEvents(scope: LedgerScope, afterSeq: bigint,
     throughSeq: bigint): Promise<readonly LedgerEvent[]> {
-    if (this.merged === undefined) { return this.ledger.getEvents(scope, afterSeq, throughSeq); }
-    const local = await this.localEvents(scope, afterSeq, throughSeq);
-    const chain = mergedLedgerChain(await readMergedContour(this.merged, 'file-ledger'), scope);
-    if (chain === undefined) { return local; }
-    const localSeqs = new Set(local.map((event) => event.seq.toString()));
-    for (const event of local) {
-      const witnessed = chain.eventBySeq.get(event.seq.toString());
-      if (witnessed === undefined) {
-        // An unwitnessed position is acceptable only OUTSIDE the witnessed range: above the
-        // witnessed head (an unconfirmed tail) or below its first event (history that predates
-        // the witness). A hole INSIDE the witnessed range is a fork.
-        if (chain.firstEventSeq !== undefined && event.seq > chain.firstEventSeq
-          && event.seq < chain.headSeq) { return ledgerDenied(); }
-        continue;
+    const merged = this.merged;
+    if (merged === undefined) { return this.ledger.getEvents(scope, afterSeq, throughSeq); }
+    return this.mutate(async () => {
+      await this.drainScopePendingUnlocked(scope);
+      const local = await this.localEvents(scope, afterSeq, throughSeq);
+      const chain = mergedLedgerChain(await readMergedContour(merged, 'file-ledger'), scope);
+      if (chain === undefined) { return local; }
+      const localSeqs = new Set(local.map((event) => event.seq.toString()));
+      for (const event of local) {
+        const witnessed = chain.eventBySeq.get(event.seq.toString());
+        if (witnessed === undefined) {
+          // An unwitnessed position is acceptable ONLY below the first witnessed event (history
+          // that predates the witness). Any local event above `chain.headSeq` or inside a gap of
+          // the witnessed range is an unconfirmed tail or fork and must fail closed.
+          if (event.seq > chain.headSeq
+            || (chain.firstEventSeq !== undefined && event.seq > chain.firstEventSeq)) {
+            return ledgerDenied();
+          }
+          continue;
+        }
+        if (witnessed.hash !== event.hash || witnessed.previousHash !== event.previousHash
+          || witnessed.writerEpoch !== event.graph.writerEpoch) { return ledgerDenied(); }
       }
-      if (witnessed.hash !== event.hash || witnessed.previousHash !== event.previousHash
-        || witnessed.writerEpoch !== event.graph.writerEpoch) { return ledgerDenied(); }
+      for (const witnessed of chain.events) {
+        if (witnessed.seq > afterSeq && witnessed.seq <= throughSeq
+          && !localSeqs.has(witnessed.seq.toString())) { return ledgerDenied(); }
+      }
+      return local;
+    });
+  }
+
+  /** Must be called inside `this.mutate`. */
+  private async drainScopePendingUnlocked(scope: LedgerScope): Promise<void> {
+    let hasPending: boolean;
+    try {
+      hasPending = (await this.pending.load()).some((record) => pendingRecordMatchesScope(record, scope));
+    } catch (error) {
+      throw ledgerUnavailable(error);
     }
-    for (const witnessed of chain.events) {
-      if (witnessed.seq > afterSeq && witnessed.seq <= throughSeq
-        && !localSeqs.has(witnessed.seq.toString())) { return ledgerDenied(); }
-    }
-    return local;
+    if (!hasPending) { return; }
+    await this.recoverPending();
   }
 
   append(graph: LedgerGraph): Promise<LedgerPosition> {
@@ -1444,11 +1503,25 @@ export class WitnessFileLedger implements FileLedger {
       // The write-ahead intent is durable BEFORE the local mutation: a crash right after the
       // PostgreSQL commit can therefore still be repaired by re-reading the local ledger.
       await appendPending(this.pending, intent);
-      const position = await this.ledger.append(graph);
+      let position: LedgerPosition;
+      try {
+        position = await this.ledger.append(graph);
+      } catch (error) {
+        if (isDefiniteLocalLedgerRejection(error)) { await removePending(this.pending, intent); }
+        throw error;
+      }
+      const sequence = contourPosition(position.seq);
+      // Idempotent replay of an already-committed (namespace, event_id) must not republish
+      // a duplicate EVENT into a newer generation after a Switch (`recoverPending` already
+      // published any unconfirmed <= baseSeq entry in its original generation).
+      if (position.seq <= baseSeq) {
+        await removePending(this.pending, intent);
+        return position;
+      }
       const previous = await this.previousHashOf(graph, position);
       const publication: PendingLedgerPublication = Object.freeze({ kind: 'file-ledger',
         key: ledgerEventKey(graph, position.seq, 'EVENT'),
-        sequence: contourPosition(position.seq), previousHash: previous, binding,
+        sequence, previousHash: previous, binding,
         payload: ledgerPayload(graph, position.seq, position.hash, previous, binding) });
       // The exact publication replaces the intent in ONE whole-file write: after this point a
       // crash is repaired by republishing identical bytes, before it by re-deriving them.
@@ -1456,7 +1529,7 @@ export class WitnessFileLedger implements FileLedger {
       await writePublication(this.writer, publication);
       await removePending(this.pending, publication);
       return position;
-    });
+    }, 'allocate');
   }
 
   fenceLedgerWriter(scope: LedgerScope, nextEpoch: bigint, nextWriterRole: string): Promise<LedgerHead> {
@@ -1466,10 +1539,17 @@ export class WitnessFileLedger implements FileLedger {
       // The epoch fence is a new local fact, so it is fenced to the generation captured above
       // exactly like an append (§5(2)).
       await this.assertCurrent(binding);
+      await this.localHead(scope);
       const intent: PendingLedgerFenceIntent = Object.freeze({ kind: 'file-ledger-fence', binding,
         scope: scopeSnapshot(scope), nextEpoch: nextEpoch.toString(), nextWriterRole });
       await appendPending(this.pending, intent);
-      const head = await this.ledger.fenceLedgerWriter(scope, nextEpoch, nextWriterRole);
+      let head: LedgerHead;
+      try {
+        head = await this.ledger.fenceLedgerWriter(scope, nextEpoch, nextWriterRole);
+      } catch (error) {
+        if (isDefiniteLocalLedgerRejection(error)) { await removePending(this.pending, intent); }
+        throw error;
+      }
       const publication: PendingLedgerPublication = Object.freeze({ kind: 'file-ledger',
         key: ledgerEventKey(head, head.seq, 'EPOCH_FENCE'),
         sequence: contourPosition(head.seq), previousHash: null, binding,
@@ -1478,7 +1558,7 @@ export class WitnessFileLedger implements FileLedger {
       await writePublication(this.writer, publication);
       await removePending(this.pending, publication);
       return head;
-    });
+    }, 'allocate');
   }
 
   /**
@@ -1627,8 +1707,9 @@ export class WitnessFileLedger implements FileLedger {
   }
 
   /** One mutation: the in-process queue PLUS the store's cross-process section. */
-  private mutate<R>(fn: () => Promise<R>): Promise<R> {
-    return mutatePending(this.lock, this.pending, fn);
+  private mutate<R>(fn: () => Promise<R>, operation?: 'allocate'): Promise<R> {
+    const work = operation === 'allocate' ? () => this.writer.withGenerationFence(fn) : fn;
+    return mutatePending(this.lock, this.pending, work);
   }
 
   /** §5(2) generation fencing; a drift is `LEDGER_UNAVAILABLE` in this contour's vocabulary. */
@@ -1713,10 +1794,17 @@ export class WitnessFloorStore implements DurableFloorStore {
       // §5(2) generation fencing: the pin is a new local position, so the active generation is
       // re-read immediately before the PostgreSQL CAS.
       await this.assertCurrent(binding);
+      const before = await this.floor.read(expected.namespace);
       const intent: PendingLedgerFloorIntent = Object.freeze({ kind: 'file-floor-pin', binding,
-        expected: floorSnapshot(expected) });
+        expected: floorSnapshot(before) });
       await appendPending(this.pending, intent);
-      const pinned = await this.floor.compareAndPin(expected, next);
+      let pinned: boolean;
+      try {
+        pinned = await this.floor.compareAndPin(expected, next);
+      } catch (error) {
+        if (isDefiniteLocalLedgerRejection(error)) { await removePending(this.pending, intent); }
+        throw error;
+      }
       // Both branches confirm the cloud object: on `false` the local floor may already be
       // ahead of the cloud chain, which is exactly the catch-up case.
       const actual = pinned ? next : await this.floor.read(next.namespace);
@@ -1725,7 +1813,7 @@ export class WitnessFloorStore implements DurableFloorStore {
       await writePublication(this.writer, publication);
       await removePending(this.pending, publication);
       return pinned;
-    });
+    }, 'allocate');
   }
 
   /**
@@ -1797,8 +1885,9 @@ export class WitnessFloorStore implements DurableFloorStore {
   }
 
   /** One mutation: the in-process queue PLUS the store's cross-process section. */
-  private mutate<R>(fn: () => Promise<R>): Promise<R> {
-    return mutatePending(this.lock, this.pending, fn);
+  private mutate<R>(fn: () => Promise<R>, operation?: 'allocate'): Promise<R> {
+    const work = operation === 'allocate' ? () => this.writer.withGenerationFence(fn) : fn;
+    return mutatePending(this.lock, this.pending, work);
   }
 
   /** §5(2) generation fencing; a drift is `LEDGER_UNAVAILABLE` in this contour's vocabulary. */
@@ -1904,6 +1993,21 @@ export class WitnessClientFileLedger implements ClientFileLedgerPort {
 
   constructor(private readonly writer: WitnessContourWriter, private readonly store: LocalClientFileStore) {}
 
+  private verifySortedEntries(sorted: readonly LocalClientFileEntry[]): boolean {
+    let expected = 1;
+    let previousHash: string | null = null;
+    for (const entry of sorted) {
+      if (entry.seq !== expected || entry.previousHash !== previousHash
+        || entry.hash !== stableDigest({ seq: entry.seq, eventId: entry.eventId, intentId: entry.intentId,
+          items: entry.items, previousHash })) {
+        return false;
+      }
+      expected += 1;
+      previousHash = entry.hash;
+    }
+    return true;
+  }
+
   async currentHead(): Promise<ClientFileLedgerHead> {
     let entries: readonly LocalClientFileEntry[];
     try {
@@ -1911,22 +2015,63 @@ export class WitnessClientFileLedger implements ClientFileLedgerPort {
     } catch (error) {
       throw durableUnavailable(error);
     }
-    const sorted = [...entries].sort((left, right) => left.seq - right.seq);
+    let sorted = [...entries].sort((left, right) => left.seq - right.seq);
+    if (!this.verifySortedEntries(sorted)) {
+      const brokenHead = sorted.at(-1);
+      return {
+        confirmedGeneration: brokenHead?.confirmedGeneration ?? 1,
+        headSeq: brokenHead?.seq ?? 0,
+        headHash: brokenHead?.hash ?? '',
+        attestedAfterRestore: false,
+      };
+    }
+    if (sorted.some((entry) => !entry.synced)) {
+      try {
+        sorted = await this.mutate(async () => {
+          const latest = [...await this.store.load()].sort((left, right) => left.seq - right.seq);
+          if (!this.verifySortedEntries(latest)) {
+            return witnessFailure('CLOUD_WITNESS_INTEGRITY_VIOLATION');
+          }
+          let updated = false;
+          try {
+            for (const entry of latest) {
+              if (entry.synced) { continue; }
+              await this.writeEntry(entry.binding, entry);
+              entry.synced = true;
+              updated = true;
+            }
+          } finally {
+            if (updated) { await this.store.save(latest); }
+          }
+          return latest;
+        });
+      } catch (error) {
+        if (!isCloudWitnessOperationError(error) || error.code !== 'DEPENDENCY_UNAVAILABLE') {
+          throw error;
+        }
+        try {
+          sorted = [...await this.store.load()].sort((left, right) => left.seq - right.seq);
+        } catch (reloadError) {
+          throw durableUnavailable(reloadError);
+        }
+      }
+    }
     const head = sorted.at(-1);
     return {
-      confirmedGeneration: head?.confirmedGeneration ?? 0,
+      confirmedGeneration: head?.confirmedGeneration ?? 1,
       headSeq: head?.seq ?? 0,
       headHash: head?.hash ?? '',
-      // The head is attested only when every event of the chain reached the cloud.
-      attestedAfterRestore: sorted.every((entry) => entry.synced),
+      // The head is attested only when the local chain is continuous and every event reached the cloud.
+      attestedAfterRestore: this.verifySortedEntries(sorted) && sorted.every((entry) => entry.synced),
     };
   }
 
   /** One mutation: the in-process queue PLUS the store's cross-process section. */
-  private mutate<R>(fn: () => Promise<R>): Promise<R> {
+  private mutate<R>(fn: () => Promise<R>, operation?: 'allocate'): Promise<R> {
+    const work = operation === 'allocate' ? () => this.writer.withGenerationFence(fn) : fn;
     return this.lock.run(async () => {
       try {
-        return await (this.store.exclusive === undefined ? fn() : this.store.exclusive(fn));
+        return await (this.store.exclusive === undefined ? work() : this.store.exclusive(work));
       } catch (error) {
         throw durableUnavailable(error);
       }
@@ -1940,26 +2085,39 @@ export class WitnessClientFileLedger implements ClientFileLedgerPort {
     return this.mutate(async () => {
       const binding = await this.writer.binding();
       const entries = [...await this.store.load()].sort((left, right) => left.seq - right.seq);
-      // Catch-up before allocating the next seq, each event into its own binding.
-      for (const entry of entries) {
-        if (entry.synced) { continue; }
-        await this.writeEntry(entry.binding, entry);
-        entry.synced = true;
+      if (!this.verifySortedEntries(entries)) {
+        return witnessFailure('CLOUD_WITNESS_INTEGRITY_VIOLATION');
       }
-      await this.store.save(entries);
+      // Catch-up before allocating the next seq, each event into its own binding.
+      let caughtUp = false;
+      try {
+        for (const entry of entries) {
+          if (entry.synced) { continue; }
+          await this.writeEntry(entry.binding, entry);
+          entry.synced = true;
+          caughtUp = true;
+        }
+      } finally {
+        if (caughtUp) { await this.store.save(entries); }
+      }
       // §2.4: one logical deletion is ONE journal entry, however many times it is retried. A
       // caller that re-sends the same `(eventId, intentId, items)` after a crash must get the
       // ORIGINAL sequence back, not a second entry for the same deletion.
-      const identity = sha256Hex(Buffer.from(canonicalJson({ eventId: input.eventId,
-        intentId: input.intentId, items: input.items }), 'utf8'));
-      const known = entries.find((entry) => sha256Hex(Buffer.from(canonicalJson({ eventId: entry.eventId,
-        intentId: entry.intentId, items: entry.items }), 'utf8')) === identity);
-      if (known !== undefined) { return { seq: known.seq, hash: known.hash }; }
+      const known = entries.find((entry) => entry.eventId === input.eventId);
+      if (known !== undefined) {
+        // The retry reads deletion items back from SQL, where their order is unspecified.
+        // Preserve the original hash and reject conflicting uses of the same event ID.
+        if (known.intentId !== input.intentId
+          || stableDigest(known.items.map(canonicalJson).sort()) !== stableDigest(input.items.map(canonicalJson).sort())) {
+          return witnessFailure('CLOUD_WITNESS_INTEGRITY_VIOLATION');
+        }
+        return { seq: known.seq, hash: known.hash };
+      }
       const previous = entries.at(-1);
       const seq = (previous?.seq ?? 0) + 1;
       const previousHash = previous?.hash ?? null;
-      const hash = sha256Hex(Buffer.from(canonicalJson({ seq, eventId: input.eventId, intentId: input.intentId,
-        items: input.items, previousHash }), 'utf8'));
+      const hash = stableDigest({ seq, eventId: input.eventId, intentId: input.intentId,
+        items: input.items, previousHash });
       const entry: LocalClientFileEntry = {
         seq, eventId: input.eventId, intentId: input.intentId, items: input.items, hash, previousHash,
         confirmedGeneration: binding.generation, profileGeneration: binding.generation, binding, synced: false,
@@ -1974,7 +2132,7 @@ export class WitnessClientFileLedger implements ClientFileLedgerPort {
       entry.synced = true;
       await this.store.save([...entries, entry]);
       return { seq, hash };
-    });
+    }, 'allocate');
   }
 
   async verifyLineage(): Promise<{ readonly continuous: boolean; readonly headSeq: number; readonly headHash: string }> {
@@ -1985,16 +2143,8 @@ export class WitnessClientFileLedger implements ClientFileLedgerPort {
       throw durableUnavailable(error);
     }
     const sorted = [...entries].sort((left, right) => left.seq - right.seq);
-    let expected = 1;
-    let previousHash: string | null = null;
-    for (const entry of sorted) {
-      if (entry.seq !== expected || entry.previousHash !== previousHash) {
-        return { continuous: false, headSeq: sorted.at(-1)?.seq ?? 0, headHash: sorted.at(-1)?.hash ?? '' };
-      }
-      expected += 1;
-      previousHash = entry.hash;
-    }
-    return { continuous: true, headSeq: sorted.at(-1)?.seq ?? 0, headHash: sorted.at(-1)?.hash ?? '' };
+    const continuous = this.verifySortedEntries(sorted);
+    return { continuous, headSeq: sorted.at(-1)?.seq ?? 0, headHash: sorted.at(-1)?.hash ?? '' };
   }
 
   async readDeletionEvents(upToSeq: number): Promise<readonly {

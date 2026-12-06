@@ -168,6 +168,9 @@ const estimateSql = (faultId: boolean) => `WITH ${SNAPSHOT_CTES}, eligible_categ
     'reviewedBy',v.reviewed_by,'publishedAt',${utc('v.published_at')},'validUntil',${utc('v.valid_until')}) AS source
   FROM city CROSS JOIN eligible_category AS e
   JOIN foundation.public_price_estimate_series AS s ON s.city_id=city.city_id AND s.category_id=e.id AND s.archived_at IS NULL
+    ${faultId ? `AND (s.fault_id IS NULL OR EXISTS (SELECT 1 FROM foundation.catalog_directory_entries AS f
+      WHERE f.id=s.fault_id AND f.kind='FAULT' AND f.category_id=s.category_id
+        AND f.archived_at IS NULL AND f.current_version_id IS NOT NULL))` : ''}
   JOIN foundation.public_price_estimate_periods AS p ON (p.city_id,p.series_id)=(s.city_id,s.id) AND ${containsAt('p', 'city.pricing_at')}
   JOIN foundation.public_price_estimates AS v ON (v.id,v.series_id,v.city_id)=(p.version_id,p.series_id,p.city_id)
   LIMIT ${String(MAX_ESTIMATES + 1)}

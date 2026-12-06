@@ -3,10 +3,11 @@ import type { OnModuleDestroy } from '@nestjs/common';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../../generated/prisma/client.js';
 import { ConfigurationError } from '../../runtime/config.js';
-import { admittedPool } from '../admission/pool-guard.js';
+import { admittedPool, requireRuntimeAuthorization } from '../admission/pool-guard.js';
 import type { GuardedPool } from '../admission/pool-guard.js';
 import type { ProcessAuthorization } from '../admission/process-admission.js';
 import { LegacyReadinessProbes } from './legacy-readiness.js';
+import type { LegacySchemaProfile } from './legacy-readiness.js';
 import { probeP05Layer } from './p05-profile-catalog.js';
 import { probeP07Family } from './p07-profile-catalog.js';
 import { requestEffectsHistoryComplete } from './request-phone-history.js';
@@ -40,12 +41,15 @@ export class RuntimeDatabase implements OnModuleDestroy {
   private readonly pool: GuardedPool | undefined;
   private readonly client: PrismaClient | undefined;
   private readonly pending = new Map<string, Promise<boolean>>();
+  private readonly schemaProfile: LegacySchemaProfile = 'S3';
   private closing = false;
 
   constructor(private readonly config?: DatabaseConfig, private readonly authEnabled = false,
     authorization?: ProcessAuthorization, kind: ConsumerKind = 'API') {
     if (!config) { return; }
     if (!authorization) { throw new ConfigurationError(['LAUNCH_PROOF_TOKEN']); }
+    const admission = requireRuntimeAuthorization(authorization, kind, config);
+    this.schemaProfile = admission.binding.profile === 'P07' ? 'P07' : 'S3';
     this.pool = admittedPool({ authorization, kind }, config, { max: 2, connectionTimeoutMillis: 1000,
       query_timeout: 1000, statement_timeout: 1000, idleTimeoutMillis: 1000,
       options: '-c lock_timeout=1000', application_name: 'fixlevelup-api-runtime' });
@@ -89,13 +93,15 @@ export class RuntimeDatabase implements OnModuleDestroy {
   settingsManagementReady(): Promise<boolean> {
     const config = this.config;
     return this.authEnabled && config ? this.run('management', (client) =>
-      new LegacyReadinessProbes(client, config.database, true).settingsManagementReady()) : Promise.resolve(false);
+      new LegacyReadinessProbes(client, config.database, true, 'fixlevelup_runtime', this.schemaProfile)
+        .settingsManagementReady()) : Promise.resolve(false);
   }
 
   catalogManagementReady(): Promise<boolean> {
     const config = this.config;
     return this.authEnabled && config ? this.run('catalog', (client) =>
-      new LegacyReadinessProbes(client, config.database, true).catalogManagementReady()) : Promise.resolve(false);
+      new LegacyReadinessProbes(client, config.database, true, 'fixlevelup_runtime', this.schemaProfile)
+        .catalogManagementReady()) : Promise.resolve(false);
   }
 
   private layer(layer: 'S1' | 'S2' | 'S3' | 'NO_S1' | 'NO_S2'): Promise<boolean> {

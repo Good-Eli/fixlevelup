@@ -28,7 +28,7 @@ import type { CloudWitnessConfig } from './config.js';
 import type { CloudWitnessManifest, CloudWitnessManifestGeneration, CloudWitnessProfileCode } from './types.js';
 import { CLOUD_WITNESS_SEED_REVISION_ID } from './types.js';
 import type { WitnessContour } from './codec.js';
-import { witnessFailure } from './errors.js';
+import { CloudWitnessFailure, isCloudWitnessOperationError, witnessFailure } from './errors.js';
 import type { CloudWitnessManifestPort } from './manifest-store.js';
 import { listWitnessPrefix, readWitnessObject, witnessPrefixHasObjects } from './witness-store.js';
 import type { WitnessLogger } from './witness-store.js';
@@ -138,8 +138,12 @@ export async function readGenerationContour(config: CloudWitnessConfig, mirrors:
     let value: unknown;
     try { value = JSON.parse(read.bytes.toString('utf8')) as unknown; } catch { value = undefined; }
     if (value === undefined) { return witnessFailure('CLOUD_WITNESS_INTEGRITY_VIOLATION'); }
-    records.push(Object.freeze({ generation: generation.generation, contour, key: object.key,
-      value, sha256: read.sha256 }));
+    const record = Object.freeze({ generation: generation.generation, contour, key: object.key,
+      value, sha256: read.sha256 });
+    if (contourPayload(record, generation.profileCode) === undefined) {
+      return witnessFailure('CLOUD_WITNESS_INTEGRITY_VIOLATION');
+    }
+    records.push(record);
   }
   return Object.freeze(records);
 }
@@ -205,21 +209,45 @@ export function contourPrefixesEmpty(config: CloudWitnessConfig, mirrors: readon
  */
 export async function liveVerdict(port: CloudWitnessManifestPort,
   db: CloudWitnessDbSnapshot, logger?: WitnessLogger): Promise<CloudWitnessRuntimeVerdict> {
-  // The seed placeholder is not a configured profile: nothing may be written to it.
-  if (db.activeProfileRevisionId === CLOUD_WITNESS_SEED_REVISION_ID) {
-    return Object.freeze({ blocked: true, reason: 'SEED_PLACEHOLDER' });
-  }
+  const seed = db.activeGeneration === 1 && db.activeProfileRevisionId === CLOUD_WITNESS_SEED_REVISION_ID;
+  const seedBlocked = Object.freeze({ blocked: true, reason: 'SEED_PLACEHOLDER' } as const);
   let head: CloudWitnessManifest | undefined;
-  try { head = await port.readHead(); } catch {
+  try { head = await port.readHead(); } catch (error) {
+    if ((isCloudWitnessOperationError(error) && error.code === 'CLOUD_WITNESS_INTEGRITY_VIOLATION')
+      || (error instanceof CloudWitnessFailure
+        && (error as CloudWitnessFailure & { readonly signatureInvalid?: boolean }).signatureInvalid === true)) {
+      return Object.freeze({ blocked: true, reason: 'SIGNATURE_INVALID' });
+    }
     logger?.event('cloud_witness_unavailable');
     return Object.freeze({ blocked: true, reason: 'MANIFEST_UNAVAILABLE' });
   }
   // No manifest at all means the very first activation never completed: a live writer has
   // no external witness to rely on, so it refuses rather than writing blind.
-  if (head === undefined) { return Object.freeze({ blocked: true, reason: 'MANIFEST_UNAVAILABLE' }); }
+  if (head === undefined) {
+    return seed ? seedBlocked : Object.freeze({ blocked: true, reason: 'MANIFEST_UNAVAILABLE' });
+  }
   const manifestGeneration = head.payload.headGeneration;
   // The rollback case: the database is behind the manifest, so a write would fork history.
-  if (manifestGeneration > db.activeGeneration) { return Object.freeze({ blocked: true, reason: 'MANIFEST_AHEAD' }); }
+  if (manifestGeneration > db.activeGeneration) {
+    // At first provisioning the admin routes must remain reachable to resolve an interrupted
+    // switch. Allow seed startup only for the first PENDING slot with a proven empty tail.
+    const first = head.payload.generations[0];
+    if (seed && manifestGeneration === 2 && head.payload.phase === 'PENDING' && isSeedGeneration(first)
+      && first?.configurationDigest === PRE_043_SEED_GENERATION.configurationDigest
+      && await slotTailEmpty(port, manifestGeneration)) {
+      try {
+        // ACTIVE may have appeared since readHead, including during the emptiness check.
+        if (await port.read(manifestGeneration, 'ACTIVE') === undefined) { return seedBlocked; }
+      } catch {
+        logger?.event('cloud_witness_unavailable');
+        return Object.freeze({ blocked: true, reason: 'MANIFEST_UNAVAILABLE' });
+      }
+    }
+    return Object.freeze({ blocked: true, reason: 'MANIFEST_AHEAD' });
+  }
+  if (manifestGeneration < db.activeGeneration) {
+    return Object.freeze({ blocked: true, reason: 'MANIFEST_UNAVAILABLE' });
+  }
   // An unresolved PENDING of the newest slot is an unfinished switch, not a live state.
   if (head.payload.phase === 'PENDING') {
     // A failed or partially mirrored ACTIVE read is "cannot confirm", never "no ACTIVE":
@@ -230,6 +258,10 @@ export async function liveVerdict(port: CloudWitnessManifestPort,
       return Object.freeze({ blocked: true, reason: 'MANIFEST_UNAVAILABLE' });
     }
     if (active === undefined) { return Object.freeze({ blocked: true, reason: 'PENDING_UNRESOLVED' }); }
+    head = active;
+  }
+  if (head.payload.generations.at(-1)?.profileRevisionId !== db.activeProfileRevisionId) {
+    return Object.freeze({ blocked: true, reason: 'PARITY_MISMATCH' });
   }
   // Parity on 1..G_manifest: the manifest's own record of a generation must match the DB.
   const byGeneration = new Map(db.generations.map((entry) => [entry.generation, entry]));
@@ -241,7 +273,7 @@ export async function liveVerdict(port: CloudWitnessManifestPort,
       return Object.freeze({ blocked: true, reason: 'PARITY_MISMATCH' });
     }
   }
-  return Object.freeze({ blocked: false });
+  return seed ? seedBlocked : Object.freeze({ blocked: false });
 }
 
 /**
@@ -297,12 +329,21 @@ export async function restoreChain(port: CloudWitnessManifestPort,
     const headGeneration = head.payload.headGeneration;
     const dbKnows = db.generations.some((entry) => entry.generation === headGeneration);
     if (!dbKnows) {
-      if (!(await slotTailEmpty(port, headGeneration))) {
+      const empty = await slotTailEmpty(port, headGeneration);
+      let active: CloudWitnessManifest | undefined;
+      // Re-read the terminal phase after listing. The same slot may have been promoted
+      // while we were checking its contours, even if the empty listing was accurate.
+      try { active = await port.read(headGeneration, 'ACTIVE'); }
+      catch { return witnessFailure('DEPENDENCY_UNAVAILABLE'); }
+      if (active !== undefined) {
+        manifestGenerations = active.payload.generations;
+      } else if (empty) {
+        // The tail is a provably empty, never-committed attempt: history ends below it.
+        manifestGenerations = manifestGenerations.filter((entry) => entry.generation < headGeneration);
+        manifestHead = headGeneration - 1;
+      } else {
         return witnessFailure('DEPENDENCY_UNAVAILABLE');
       }
-      // The tail is a provably empty, never-committed attempt: history ends below it.
-      manifestGenerations = manifestGenerations.filter((entry) => entry.generation < headGeneration);
-      manifestHead = headGeneration - 1;
     }
   }
   const max = Math.max(db.activeGeneration, manifestHead);

@@ -50,6 +50,7 @@ export const MEDIA_COALESCE_MAX_MS = 1000;
 export const MEDIA_COALESCE_DEFAULT_MS = 900;
 /** VK: `editable_until = now + 23h50m` (окно 24 ч с запасом 10 минут). */
 export const LIVING_CARD_EDIT_WINDOW_MARGIN_SECONDS = 600;
+const LIVING_CARD_TRANSPORT_TIMEOUT_MS = 8_000;
 
 /**
  * Микро-тост: короткая строка без переносов, усечённая до 90 символов UTF-16
@@ -150,6 +151,10 @@ export interface LivingCardRunnerDeps {
   readonly store: LivingCardStateStore;
   readonly renderer: LivingCardRendererPort;
   readonly transport: LivingCardTransportPort;
+  readonly loadCurrentScreen: (
+    scope: Pick<LivingCardUpdateRequest, 'provider' | 'connectionId' | 'chatAddress' | 'endpointId'>,
+    card: LivingCardRow | null,
+  ) => Promise<LivingCardScreen>;
   /** Детерминированные часы для тестов; по умолчанию `new Date()`. */
   readonly now?: (() => Date) | undefined;
   /** Канал наблюдаемости (`channel_living_card_failed`), без ПД. */
@@ -210,8 +215,8 @@ export function selectLivingCardMode(input: {
   readonly forceAnchorDown?: boolean | undefined;
 }): RenderedLivingCard['mode'] {
   if (input.forceAnchorDown === true) { return 'REISSUE_WITH_CLEANUP'; }
-  if (input.existingCard === null) { return 'SEND'; }
   if (input.provider === 'TG' && screenHasRequestContact(input.screen)) { return 'REISSUE_WITH_CLEANUP'; }
+  if (input.existingCard === null) { return 'SEND'; }
   if (input.trigger !== 'CALLBACK' && input.trigger !== 'RENDER') { return 'REISSUE_WITH_CLEANUP'; }
   const editableUntil = input.existingCard.editableUntil;
   if (editableUntil !== null) {
@@ -243,7 +248,24 @@ async function bestEffort(run: () => Promise<void>, onError: ((error: unknown) =
 }
 
 function toastOf(request: LivingCardUpdateRequest): string | null {
-  return request.toast?.text ?? null;
+  return request.actionToken === undefined || request.toast === undefined ? null : normalizeMicroToast(request.toast.text);
+}
+
+function transportSignal(timeoutMs: number, caller?: AbortSignal): AbortSignal {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  return caller === undefined ? deadline : AbortSignal.any([deadline, caller]);
+}
+
+function answerCallback(
+  deps: LivingCardRunnerDeps,
+  request: LivingCardUpdateRequest,
+  text: string | null,
+  showAlert?: boolean,
+): Promise<void> {
+  const actionToken = request.actionToken;
+  if (actionToken === undefined || text === null) { return Promise.resolve(); }
+  const signal = transportSignal(MICRO_TOAST_MAX_LATENCY_MS, request.signal);
+  return bestEffort(() => deps.transport.answer({ actionToken, text, showAlert, signal }), deps.onError);
 }
 
 /**
@@ -259,12 +281,14 @@ async function deliver(
 ): Promise<{ readonly platformMsgId: string; readonly mode: RenderedLivingCard['mode'] }> {
   const notify = !(request.provider === 'MAX' && mode === 'REISSUE_WITH_CLEANUP');
   if (mode === 'EDIT' && existing !== null) {
-    await deps.transport.edit({ platformMsgId: existing.platformMsgId, payload: rendered.payload, signal: request.signal });
+    await deps.transport.edit({ platformMsgId: existing.platformMsgId, payload: rendered.payload,
+      signal: transportSignal(LIVING_CARD_TRANSPORT_TIMEOUT_MS, request.signal) });
     return { platformMsgId: existing.platformMsgId, mode: 'EDIT' };
   }
   if (mode === 'REISSUE_WITH_CLEANUP' && existing !== null) {
     await bestEffort(
-      () => deps.transport.clearInlineKeyboard({ platformMsgId: existing.platformMsgId, signal: request.signal }),
+      () => deps.transport.clearInlineKeyboard({ platformMsgId: existing.platformMsgId,
+        signal: transportSignal(LIVING_CARD_TRANSPORT_TIMEOUT_MS, request.signal) }),
       deps.onError,
     );
     if (request.provider === 'TG' && request.trigger === 'CONTACT') {
@@ -272,7 +296,7 @@ async function deliver(
         () => deps.transport.removeReplyKeyboard({
           connectionId: request.connectionId,
           chatAddress: request.chatAddress,
-          signal: request.signal,
+          signal: transportSignal(LIVING_CARD_TRANSPORT_TIMEOUT_MS, request.signal),
         }),
         deps.onError,
       );
@@ -283,15 +307,15 @@ async function deliver(
     chatAddress: request.chatAddress,
     payload: rendered.payload,
     notify,
-    signal: request.signal,
+    signal: transportSignal(LIVING_CARD_TRANSPORT_TIMEOUT_MS, request.signal),
   });
-  return { platformMsgId: sent.platformMsgId, mode: 'REISSUE_WITH_CLEANUP' };
+  return { platformMsgId: sent.platformMsgId, mode };
 }
 
 async function commit(
   deps: LivingCardRunnerDeps,
   request: LivingCardUpdateRequest,
-  platformMsgId: string,
+  delivered: { readonly platformMsgId: string; readonly mode: RenderedLivingCard['mode'] },
   existing: ExistingLivingCardRef | null,
   now: Date,
 ): Promise<LivingCardCommitResult> {
@@ -300,13 +324,26 @@ async function commit(
     chatAddress: request.chatAddress,
     endpointId: request.endpointId,
     screenKind: request.screen.kind,
-    platformMsgId,
+    platformMsgId: delivered.platformMsgId,
     // Шаг 3 §2.3: `INSERT ... ON CONFLICT DO NOTHING` только при ПЕРВИЧНОЙ
     // отправке; и `EDIT`, и `REISSUE_WITH_CLEANUP` обновляют существующую
     // строку оптимистично по ожидаемой `state_version`.
     expectedStateVersion: existing === null ? null : existing.stateVersion,
-    editableUntil: editableUntilFor(deps.renderer.livingCapabilities(), now),
+    editableUntil: delivered.mode === 'EDIT'
+      ? existing?.editableUntil ?? null
+      : editableUntilFor(deps.renderer.livingCapabilities(), now),
   });
+}
+
+async function clearUncommittedCard(
+  deps: LivingCardRunnerDeps,
+  delivered: { readonly platformMsgId: string; readonly mode: RenderedLivingCard['mode'] },
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (delivered.mode === 'EDIT') { return; }
+  await bestEffort(() => deps.transport.clearInlineKeyboard({ platformMsgId: delivered.platformMsgId,
+    signal: transportSignal(LIVING_CARD_TRANSPORT_TIMEOUT_MS, signal) }),
+    deps.onError);
 }
 
 function outcomeFor(mode: RenderedLivingCard['mode'], existing: ExistingLivingCardRef | null): LivingCardUpdateOutcome {
@@ -323,18 +360,21 @@ export async function runLivingCardUpdate(
   request: LivingCardUpdateRequest,
 ): Promise<LivingCardUpdateResult> {
   const now = deps.now?.() ?? new Date();
-  // Шаг 1: короткое чтение, транзакция закрыта до любого внешнего вызова.
+  const toast = toastOf(request);
+  const answering = answerCallback(deps, request, toast, request.toast?.showAlert);
+  // ACK кнопки независим от чтения. Транзакция чтения закрывается до отправки карточки.
   let card: LivingCardRow | null;
   try {
     card = await deps.store.readCard(request.connectionId, request.chatAddress);
   } catch (error) {
     deps.onError?.(error);
+    await answering;
     return {
       outcome: 'FAILED',
       mode: 'SEND',
       stateVersion: null,
       platformMsgId: null,
-      toast: toastOf(request),
+      toast,
       softRefreshed: false,
     };
   }
@@ -349,36 +389,27 @@ export async function runLivingCardUpdate(
     now,
     forceAnchorDown: request.forceAnchorDown,
   });
-  const rendered = deps.renderer.renderCard(
-    request.screen,
-    deps.renderer.livingCapabilities(),
-    existing,
-    now,
-    mode === 'REISSUE_WITH_CLEANUP' ? { forceAnchorDown: true } : undefined,
-  );
-
   // Шаг 2: внешние вызовы вне транзакции.
-  const actionToken = request.actionToken;
-  const toast = request.toast;
-  if (actionToken !== undefined && toast !== undefined) {
-    const showAlert = toast.showAlert;
-    await bestEffort(
-      () => deps.transport.answer({ actionToken, text: normalizeMicroToast(toast.text), showAlert, signal: request.signal }),
-      deps.onError,
-    );
-  }
+  await answering;
   let delivered: { readonly platformMsgId: string; readonly mode: RenderedLivingCard['mode'] };
   try {
+    const rendered = deps.renderer.renderCard(
+      request.screen, deps.renderer.livingCapabilities(), existing, now,
+      mode === 'REISSUE_WITH_CLEANUP' ? { forceAnchorDown: true } : undefined,
+    );
     delivered = await deliver(deps, request, mode, rendered, existing);
   } catch (error) {
-    if (isStaleError(error)) { return resolveStaleActionGracefully(deps, request); }
+    if (isStaleError(error)) {
+      const missingMsgId = mode === 'EDIT' && error.code === 'MESSAGE_NOT_FOUND' ? existing?.platformMsgId : undefined;
+      return resolveStaleActionGracefully(deps, request, missingMsgId);
+    }
     deps.onError?.(error);
     return {
       outcome: 'FAILED',
       mode,
       stateVersion: existing?.stateVersion ?? null,
       platformMsgId: existing?.platformMsgId ?? null,
-      toast: toastOf(request),
+      toast,
       softRefreshed: false,
     };
   }
@@ -386,7 +417,7 @@ export async function runLivingCardUpdate(
   // Шаг 3: короткая транзакция под advisory-блокировкой, оптимистичная версия.
   let committed: LivingCardCommitResult;
   try {
-    committed = await commit(deps, request, delivered.platformMsgId, existing, now);
+    committed = await commit(deps, request, delivered, existing, now);
   } catch (error) {
     deps.onError?.(error);
     return {
@@ -394,17 +425,20 @@ export async function runLivingCardUpdate(
       mode: delivered.mode,
       stateVersion: existing?.stateVersion ?? null,
       platformMsgId: delivered.platformMsgId,
-      toast: toastOf(request),
+      toast,
       softRefreshed: false,
     };
   }
-  if (committed.outcome === 'CONFLICT') { return resolveStaleActionGracefully(deps, request); }
+  if (committed.outcome === 'CONFLICT') {
+    await clearUncommittedCard(deps, delivered, request.signal);
+    return resolveStaleActionGracefully(deps, request);
+  }
   return {
     outcome: outcomeFor(delivered.mode, existing),
     mode: delivered.mode,
     stateVersion: committed.stateVersion,
     platformMsgId: delivered.platformMsgId,
-    toast: toastOf(request),
+    toast,
     softRefreshed: false,
   };
 }
@@ -416,18 +450,10 @@ export async function runLivingCardUpdate(
 export async function resolveStaleActionGracefully(
   deps: LivingCardRunnerDeps,
   request: LivingCardUpdateRequest,
+  missingMsgId?: string,
 ): Promise<LivingCardUpdateResult> {
   const now = deps.now?.() ?? new Date();
-  if (request.actionToken !== undefined) {
-    await bestEffort(
-      () => deps.transport.answer({
-        actionToken: request.actionToken ?? '',
-        text: normalizeMicroToast(STALE_ACTION_TOAST),
-        signal: request.signal,
-      }),
-      deps.onError,
-    );
-  }
+  await answerCallback(deps, request, STALE_ACTION_TOAST);
   let card: LivingCardRow | null;
   try {
     card = await deps.store.readCard(request.connectionId, request.chatAddress);
@@ -445,58 +471,49 @@ export async function resolveStaleActionGracefully(
   const existing: ExistingLivingCardRef | null = card === null
     ? null
     : { platformMsgId: card.platformMsgId, stateVersion: card.stateVersion, editableUntil: card.editableUntil };
-  const rendered = deps.renderer.renderCard(
-    request.screen,
-    deps.renderer.livingCapabilities(),
-    existing,
-    now,
-    undefined,
-  );
-  let platformMsgId: string;
-  let mode: RenderedLivingCard['mode'];
+  let mode: RenderedLivingCard['mode'] = 'SEND';
   try {
-    if (existing !== null) {
-      await deps.transport.edit({ platformMsgId: existing.platformMsgId, payload: rendered.payload, signal: request.signal });
-      platformMsgId = existing.platformMsgId;
-      mode = 'EDIT';
-    } else {
-      const sent = await deps.transport.send({
-        connectionId: request.connectionId,
-        chatAddress: request.chatAddress,
-        payload: rendered.payload,
-        notify: false,
-        signal: request.signal,
-      });
-      platformMsgId = sent.platformMsgId;
-      mode = 'SEND';
+    const { provider, connectionId, chatAddress, endpointId } = request;
+    const screen = await deps.loadCurrentScreen({ provider, connectionId, chatAddress, endpointId }, card);
+    const refreshed = { ...request, screen };
+    mode = selectLivingCardMode({
+      provider, trigger: 'RENDER', screen, existingCard: existing, now,
+      forceAnchorDown: missingMsgId !== undefined && existing?.platformMsgId === missingMsgId,
+    });
+    const render = (deliveryMode: RenderedLivingCard['mode']): RenderedLivingCard =>
+      deps.renderer.renderCard(screen, deps.renderer.livingCapabilities(), existing, now,
+        deliveryMode === 'REISSUE_WITH_CLEANUP' ? { forceAnchorDown: true } : undefined);
+    let delivered;
+    try {
+      delivered = await deliver(deps, refreshed, mode, render(mode), existing);
+    } catch (error) {
+      if (mode !== 'EDIT' || !isStaleError(error) || error.code !== 'MESSAGE_NOT_FOUND') { throw error; }
+      mode = 'REISSUE_WITH_CLEANUP';
+      delivered = await deliver(deps, refreshed, mode, render(mode), existing);
     }
+    const committed = await commit(deps, refreshed, delivered, existing, now);
+    if (committed.outcome === 'CONFLICT') {
+      await clearUncommittedCard(deps, delivered, request.signal);
+    }
+    return {
+      outcome: committed.outcome === 'COMMITTED' ? 'REFRESHED' : 'FAILED',
+      mode,
+      stateVersion: committed.stateVersion,
+      platformMsgId: committed.outcome === 'COMMITTED' ? delivered.platformMsgId : null,
+      toast: STALE_ACTION_TOAST,
+      softRefreshed: true,
+    };
   } catch (error) {
     deps.onError?.(error);
     return {
       outcome: 'FAILED',
-      mode: rendered.mode,
+      mode,
       stateVersion: existing?.stateVersion ?? null,
       platformMsgId: existing?.platformMsgId ?? null,
       toast: STALE_ACTION_TOAST,
       softRefreshed: true,
     };
   }
-  let stateVersion: number | null = existing?.stateVersion ?? null;
-  try {
-    const committed = await commit(deps, request, platformMsgId, existing, now);
-    if (committed.outcome === 'COMMITTED') { stateVersion = committed.stateVersion; }
-  } catch (error) {
-    // Перерисовка уже произошла: рассинхрон версии исправит следующее чтение.
-    deps.onError?.(error);
-  }
-  return {
-    outcome: 'REFRESHED',
-    mode,
-    stateVersion,
-    platformMsgId,
-    toast: STALE_ACTION_TOAST,
-    softRefreshed: true,
-  };
 }
 
 /** Тонкая обёртка для DI в адаптеры платформ. */
@@ -552,6 +569,7 @@ export class MediaCoalescer {
   private readonly windowMs: number;
   private readonly timers: MediaCoalescerTimers;
   private readonly buckets = new Map<string, MediaBucket>();
+  private readonly inFlight = new Map<string, Promise<void>>();
 
   constructor(private readonly options: MediaCoalescerOptions) {
     const windowMs = options.windowMs ?? MEDIA_COALESCE_DEFAULT_MS;
@@ -573,12 +591,12 @@ export class MediaCoalescer {
     if (existing !== undefined) {
       existing.cancel();
       existing.items.push(item);
-      existing.cancel = this.arm(key);
+      existing.cancel = this.arm(key, existing);
       return;
     }
     const bucket: MediaBucket = { items: [item], cancel: () => undefined };
     this.buckets.set(key, bucket);
-    bucket.cancel = this.arm(key);
+    bucket.cancel = this.arm(key, bucket);
   }
 
   /** Сколько вложений ещё ждут в окне (0 — окно уже сработало). */
@@ -589,11 +607,15 @@ export class MediaCoalescer {
   /** Принудительный сброс серии (например, при завершении обработки события). */
   async flush(key: string): Promise<readonly string[]> {
     const bucket = this.buckets.get(key);
-    if (bucket === undefined) { return []; }
+    if (bucket === undefined) {
+      await (this.inFlight.get(key) ?? Promise.resolve());
+      return [];
+    }
     bucket.cancel();
     this.buckets.delete(key);
-    await this.emit(key, bucket.items);
-    return bucket.items;
+    const items = [...bucket.items];
+    await this.emit(key, items);
+    return items;
   }
 
   /** Отменяет ожидающую серию без вызова `onFlush`. */
@@ -609,21 +631,28 @@ export class MediaCoalescer {
     this.buckets.clear();
   }
 
-  private arm(key: string): () => void {
+  private arm(key: string, expected: MediaBucket): () => void {
     return this.timers.schedule(this.windowMs, () => {
       const bucket = this.buckets.get(key);
-      if (bucket === undefined) { return; }
+      if (bucket !== expected) { return; }
       this.buckets.delete(key);
-      void this.emit(key, bucket.items);
+      void this.emit(key, [...bucket.items]);
     });
   }
 
-  private async emit(key: string, items: readonly string[]): Promise<void> {
-    try {
-      await this.options.onFlush(key, items);
-    } catch (error) {
-      this.options.onError?.(error);
-    }
+  private emit(key: string, items: readonly string[]): Promise<void> {
+    const previous = this.inFlight.get(key) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      try {
+        await this.options.onFlush(key, items);
+      } catch (error) {
+        this.options.onError?.(error);
+      }
+    });
+    this.inFlight.set(key, next);
+    return next.finally(() => {
+      if (this.inFlight.get(key) === next) { this.inFlight.delete(key); }
+    });
   }
 }
 
@@ -652,8 +681,7 @@ async function withTransaction<T>(
   const client = await pool.connect();
   let discard = false;
   try {
-    await client.query('BEGIN');
-    if (config?.readCommitted === true) { await client.query('SET LOCAL TRANSACTION ISOLATION LEVEL READ COMMITTED'); }
+    await client.query(config?.readCommitted === true ? 'BEGIN ISOLATION LEVEL READ COMMITTED' : 'BEGIN');
     const result = await work(client);
     await client.query('COMMIT');
     return result;
@@ -778,14 +806,24 @@ export type LivingCardLayoutViolation =
   | 'SHEET_URL_HAS_QUERY'
   | 'SHEET_URL_FRAGMENT_TOO_LONG'
   | 'SHEET_URL_MISSING_FRAGMENT'
+  | 'SHEET_URL_INVALID'
+  | 'SHEET_URL_FRAGMENT_INVALID'
+  | 'OPEN_LINK_INVALID'
   | 'TOO_MANY_ACCENT_BUTTONS'
   | 'DANGER_STYLE_NOT_ALLOWED';
 
 /** Максимум фрагмента `#ui=<actionToken>&c=<connectionId>` (`D113`). */
 export const SHEET_FRAGMENT_MAX_CHARS = 80;
+const SHEET_FRAGMENT = /^#ui=[A-Za-z0-9_-]{16,64}&c=[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const FORBIDDEN_LINK_QUERY_KEYS = new Set(['requesthandle', 'requestid', 'initdata', 'claimsecret', 'actiontoken']);
 
-function parseSheetUrl(value: string): URL | null {
-  try { return new URL(value); } catch { return null; }
+function parseHttpsUrl(value: string): URL | null {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.username === '' && url.password === '' ? url : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -821,11 +859,29 @@ export function livingCardLayoutViolations(
       }
     }
     if (button.kind === 'MINI_APP_FILES') {
-      const parsed = parseSheetUrl(button.sheetUrl);
-      if (parsed === null || parsed.hash.length < 2) { violations.push('SHEET_URL_MISSING_FRAGMENT'); }
+      const parsed = parseHttpsUrl(button.sheetUrl);
+      if (parsed === null || (parsed.pathname !== '/tg/files' && parsed.pathname !== '/max/files')) {
+        violations.push('SHEET_URL_INVALID');
+      }
       else {
         if (parsed.search.length > 0) { violations.push('SHEET_URL_HAS_QUERY'); }
-        if (parsed.hash.length >= SHEET_FRAGMENT_MAX_CHARS) { violations.push('SHEET_URL_FRAGMENT_TOO_LONG'); }
+        if (parsed.hash.length < 2) { violations.push('SHEET_URL_MISSING_FRAGMENT'); }
+        else if (parsed.hash.length >= SHEET_FRAGMENT_MAX_CHARS) { violations.push('SHEET_URL_FRAGMENT_TOO_LONG'); }
+        else if (!SHEET_FRAGMENT.test(parsed.hash)) { violations.push('SHEET_URL_FRAGMENT_INVALID'); }
+      }
+    }
+    if (button.kind === 'OPEN_LINK') {
+      const parsed = parseHttpsUrl(button.url);
+      let hasForbiddenQuery = false;
+      if (parsed !== null) {
+        for (const key of parsed.searchParams.keys()) {
+          if (FORBIDDEN_LINK_QUERY_KEYS.has(key.toLowerCase())) { hasForbiddenQuery = true; break; }
+        }
+      }
+      if (parsed === null || hasForbiddenQuery
+        || ((screen.kind === 'D105_NOTICE' || screen.kind === 'MAINTENANCE_STUB')
+          && (parsed.pathname !== '/channels' || parsed.search !== '' || parsed.hash !== ''))) {
+        violations.push('OPEN_LINK_INVALID');
       }
     }
   }
@@ -867,10 +923,10 @@ export const CHANNEL_UI_ACTION_KINDS: readonly ChannelUiActionKind[] = Object.fr
 /** `callback_data` Telegram ≤ 64 байт: 24 случайных байта → 32 символа base64url. */
 export const UI_ACTION_TOKEN_BYTES = 24;
 /** `channel_ui_actions.token_check`: `^[A-Za-z0-9_-]{16,64}$`. */
-const UI_ACTION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,64}$/u;
+export const UI_ACTION_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,64}$/u;
 /** TTL многоразового навигационного токена. */
 export const UI_ACTION_DEFAULT_TTL_SECONDS = 86_400;
-/** Короткий TTL одноразового токена шторки (`MINIAPP_BOOTSTRAP` / `OPEN_FILES_SHEET`). */
+/** Короткий TTL навигационного токена шторки (`MINIAPP_BOOTSTRAP` / `OPEN_FILES_SHEET`, `singleUse: false`). */
 export const UI_ACTION_SHORT_TTL_SECONDS = 900;
 
 /** Разрешённый токен: `single_use` уже погашен атомарно, если он одноразовый. */
@@ -888,7 +944,7 @@ export interface UiActionIssueInput {
   readonly subject: string;
   readonly actionKind: ChannelUiActionKind;
   readonly targetRef: string;
-  /** `true` — одноразовый (подтверждения, bootstrap шторки). */
+  /** `true` — одноразовый (`consume()`, подтверждения); `false` — многоразовый (`resolve()`, в т.ч. `OPEN_FILES_SHEET`). */
   readonly singleUse: boolean;
   readonly ttlSeconds?: number | undefined;
 }

@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ClaimRegistry, bootstrapFiles, claimFile, contentRequest, releaseTrackedClaims,
+  ClaimRegistry, SheetRequestError, acquirePhotoClaim, bootstrapFiles, fetchPhoto, releaseTrackedClaims,
   type SheetFetch,
 } from './sheet-client.js';
 import { browserLifecycleTargets } from './sheet-events-browser.js';
 import { installSheetLifecycle } from './sheet-events.js';
 import {
   parseSheetFragment, photoFiles, SHEET_TEXT,
-  type SheetFile, type SheetProvider,
+  type ReleaseReason, type SheetFile, type SheetProvider,
 } from './sheet-protocol.js';
 import { readInitData, readLocation } from './webapp.js';
 
@@ -25,7 +25,7 @@ type GalleryState =
   | { readonly kind: 'LOADING' }
   | { readonly kind: 'EMPTY' }
   | { readonly kind: 'UNAVAILABLE' }
-  | { readonly kind: 'READY'; readonly requestHandle: string; readonly files: readonly SheetFile[] };
+  | { readonly kind: 'READY'; readonly files: readonly SheetFile[] };
 
 interface OpenPhoto {
   readonly fileId: string;
@@ -33,11 +33,12 @@ interface OpenPhoto {
 }
 
 const LOADING: GalleryState = { kind: 'LOADING' };
+const defaultSheetFetch: SheetFetch = (url, init) => globalThis.fetch(url, init);
 
 export function FilesSheet({ provider, fetchImpl, location, initData }: FilesSheetProps) {
-  const network: SheetFetch = fetchImpl ?? globalThis.fetch;
+  const network: SheetFetch = fetchImpl ?? defaultSheetFetch;
   const place = location ?? readLocation();
-  const fragment = parseSheetFragment(place.hash, place.search);
+  const fragment = parseSheetFragment(place.hash, place.search, provider);
   const launch = initData === undefined ? readInitData(provider) : initData;
   const actionToken = fragment.ok ? fragment.actionToken : '';
   const connectionId = fragment.ok ? fragment.connectionId : '';
@@ -48,50 +49,8 @@ export function FilesSheet({ provider, fetchImpl, location, initData }: FilesShe
   const registry = useRef<ClaimRegistry>(new ClaimRegistry());
   const requestHandleRef = useRef<string | null>(null);
   const openUrlRef = useRef<string | null>(null);
-  requestHandleRef.current = state.kind === 'READY' ? state.requestHandle : null;
-
-  useEffect(() => {
-    if (!fragment.ok || launch === null) {
-      setState({ kind: 'UNAVAILABLE' });
-      return;
-    }
-    let active = true;
-    const context = { initData: launch, connectionId };
-    void bootstrapFiles(network, provider, context, actionToken)
-      .then((result) => {
-        if (!active) { return; }
-        const photos = photoFiles(result.files);
-        setState(photos.length === 0
-          ? { kind: 'EMPTY' }
-          : { kind: 'READY', requestHandle: result.requestHandle, files: photos });
-      })
-      .catch(() => {
-        if (active) { setState({ kind: 'UNAVAILABLE' }); }
-      });
-    return () => { active = false; };
-  }, [actionToken, connectionId, fragment.ok, launch, network, provider]);
-
-  // Освобождение активных claim-ов при закрытии или сворачивании шторки.
-  useEffect(() => {
-    if (!fragment.ok || launch === null) { return; }
-    if (typeof window === 'undefined' || typeof document === 'undefined') { return; }
-    const context = { initData: launch, connectionId };
-    const pending = registry.current;
-    const release = (reason: 'CLOSED' | 'FENCED_ACK'): void => {
-      const handle = requestHandleRef.current;
-      const tracked = pending.drain();
-      if (handle === null || tracked.length === 0) { return; }
-      void releaseTrackedClaims(network, provider, context, handle, tracked, reason);
-    };
-    const unsubscribe = installSheetLifecycle({
-      ...browserLifecycleTargets(),
-      onHide: () => { release('CLOSED'); },
-    });
-    return () => {
-      unsubscribe();
-      release('CLOSED');
-    };
-  }, [actionToken, connectionId, fragment.ok, launch, network, provider]);
+  const inFlightRef = useRef(false);
+  const photoAbortRef = useRef<AbortController | null>(null);
 
   const revokeOpenUrl = useCallback(() => {
     const current = openUrlRef.current;
@@ -101,41 +60,114 @@ export function FilesSheet({ provider, fetchImpl, location, initData }: FilesShe
     }
   }, []);
 
-  useEffect(() => revokeOpenUrl, [revokeOpenUrl]);
-
   const closePhoto = useCallback(() => {
     revokeOpenUrl();
     setOpen(null);
   }, [revokeOpenUrl]);
 
+  useEffect(() => {
+    if (!fragment.ok || launch === null) {
+      requestHandleRef.current = null;
+      closePhoto();
+      setState({ kind: 'UNAVAILABLE' });
+      return;
+    }
+    let active = true;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+    const context = { initData: launch, connectionId };
+    closePhoto();
+    setState(LOADING);
+    // Let StrictMode dispose its trial effect before sending a bootstrap request.
+    void Promise.resolve().then(() => active ? bootstrapFiles(network, provider, context, actionToken, signal) : null)
+      .then((result) => {
+        if (!active || result === null) { return; }
+        const photos = photoFiles(result.files);
+        requestHandleRef.current = photos.length === 0 ? null : result.requestHandle;
+        setState(photos.length === 0
+          ? { kind: 'EMPTY' }
+          : { kind: 'READY', files: photos });
+      })
+      .catch(() => {
+        if (active) {
+          requestHandleRef.current = null;
+          closePhoto();
+          setState({ kind: 'UNAVAILABLE' });
+        }
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [actionToken, closePhoto, connectionId, fragment.ok, launch, network, provider]);
+
+  // Освобождение активных claim-ов при закрытии или сворачивании шторки.
+  useEffect(() => {
+    if (!fragment.ok || launch === null) { return; }
+    const context = { initData: launch, connectionId };
+    const pending = registry.current;
+    const release = (): void => {
+      photoAbortRef.current?.abort();
+      const handle = requestHandleRef.current;
+      const tracked = pending.drain();
+      if (handle === null || tracked.length === 0) { return; }
+      void releaseTrackedClaims(network, provider, context, handle, tracked, 'CLOSED');
+    };
+    const unsubscribe = typeof window === 'undefined' || typeof document === 'undefined'
+      ? (): void => undefined
+      : installSheetLifecycle({
+        ...browserLifecycleTargets(),
+        onHide: () => { release(); closePhoto(); },
+      });
+    return () => {
+      unsubscribe();
+      release();
+      requestHandleRef.current = null;
+      revokeOpenUrl();
+    };
+  }, [actionToken, closePhoto, connectionId, fragment.ok, launch, network, provider, revokeOpenUrl]);
+
   const showPhoto = useCallback(async (file: SheetFile) => {
-    if (!fragment.ok || launch === null || requestHandleRef.current === null) { return; }
+    if (inFlightRef.current || !fragment.ok || launch === null || requestHandleRef.current === null) { return; }
+    inFlightRef.current = true;
+    const controller = new AbortController();
+    photoAbortRef.current = controller;
     const handle = requestHandleRef.current;
     const context = { initData: launch, connectionId };
+    const claims = registry.current;
+    const generation = claims.generation;
     setBusyFileId(file.id);
     try {
-      const claim = await claimFile(network, provider, context, handle, file.id);
-      registry.current.track(file.id, claim);
-      const request = contentRequest(provider, context, handle, file.id, claim);
-      const response = await globalThis.fetch(request.url, request.init);
-      if (response.status === 409 || response.status === 412) {
-        registry.current.untrack(claim.claimId);
-        await releaseTrackedClaims(network, provider, context, handle, [{ fileId: file.id, claim }], 'FENCED_ACK');
-        setState({ kind: 'UNAVAILABLE' });
-        return;
+      const claim = await acquirePhotoClaim(network, provider, context, handle, file.id, claims);
+      if (claim === null || generation !== claims.generation) { return; }
+      let reason: ReleaseReason = 'CLOSED';
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+        const blob = await fetchPhoto(network, provider, context, handle, file, claim, signal);
+        if (generation !== claims.generation) { return; }
+        revokeOpenUrl();
+        const url = URL.createObjectURL(blob);
+        openUrlRef.current = url;
+        setOpen({ fileId: file.id, url });
+      } catch (failure) {
+        if (failure instanceof SheetRequestError && failure.kind === 'CLAIM_FENCED') { reason = 'FENCED_ACK'; }
+        throw failure;
+      } finally {
+        const pending = claims.take(claim.claimId);
+        if (pending !== undefined) { await releaseTrackedClaims(network, provider, context, handle, [pending], reason); }
       }
-      if (!response.ok) { throw new Error('photo unavailable'); }
-      const blob = await response.blob();
-      revokeOpenUrl();
-      const url = URL.createObjectURL(blob);
-      openUrlRef.current = url;
-      setOpen({ fileId: file.id, url });
     } catch {
-      setState({ kind: 'UNAVAILABLE' });
+      if (generation === claims.generation) {
+        requestHandleRef.current = null;
+        closePhoto();
+        setState({ kind: 'UNAVAILABLE' });
+      }
     } finally {
+      if (photoAbortRef.current === controller) { photoAbortRef.current = null; }
+      inFlightRef.current = false;
       setBusyFileId(null);
     }
-  }, [connectionId, fragment.ok, launch, network, provider, revokeOpenUrl]);
+  }, [closePhoto, connectionId, fragment.ok, launch, network, provider, revokeOpenUrl]);
 
   return (
     <main className="sheet">

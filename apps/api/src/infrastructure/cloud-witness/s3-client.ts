@@ -106,7 +106,7 @@ export function createWitnessS3Client(config: CloudWitnessConfig, target: Witnes
   });
   // `capSuccessfulGet`: a witness GET carries a metadata/manifest object, not a file body, so
   // the success response is capped exactly like an error response.
-  installResponseBodyCap(client, config.maxResponseBodyBytes, { capSuccessfulGet: true });
+  installResponseBodyCap(client, config.maxResponseBodyBytes, { capSuccessfulGet: true, cancelBodyOnAbort: true });
   return client;
 }
 

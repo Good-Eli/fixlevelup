@@ -269,6 +269,8 @@ describe('P07-STORE strict decoders', () => {
     ['an unregistered active generation', () => ({ ...settings(), activeGeneration: 9 })],
     ['a drifted profile endpoint', () => ({ ...settings(), profiles: [{ ...profile(), endpoint: 'https://example.invalid' }] })],
     ['an uppercase bucket', () => ({ ...settings(), profiles: [{ ...profile(), bucket: 'FixLevelUp' }] })],
+    ['a double slash in keyPrefix', () => ({ ...settings(), profiles: [{ ...profile(), keyPrefix: 'a//b' }] })],
+    ['a dotdot segment in keyPrefix', () => ({ ...settings(), profiles: [{ ...profile(), keyPrefix: 'a/../b' }] })],
   ])('rejects %s', (_name, payload) => {
     expect(() => decodeCloudWitnessSettings(payload())).toThrow();
   });
@@ -305,7 +307,7 @@ describe('P07-STORE request validation', () => {
     expect(cloudWitnessDigest('a'.repeat(64))).toBe('a'.repeat(64));
     expect(cloudWitnessReason('  Переключение профиля  ')).toBe('Переключение профиля');
     for (const bad of ['ab', '-abc', 'abc-', 'Abc', 'abc/def']) { expect(() => cloudWitnessBucket(bad)).toThrow(); }
-    for (const bad of ['/prod', 'prod/', 'Prod', 'Prod/x']) { expect(() => cloudWitnessKeyPrefix(bad)).toThrow(); }
+    for (const bad of ['/prod', 'prod/', 'Prod', 'Prod/x', 'a//b', 'a/../b']) { expect(() => cloudWitnessKeyPrefix(bad)).toThrow(); }
     for (const bad of ['', 'AB', 'ENV:cw', 'env: cw']) { expect(() => cloudWitnessSecretRef(bad)).toThrow(); }
     for (const bad of ['a'.repeat(63), 'A'.repeat(64), 'g'.repeat(64)]) { expect(() => cloudWitnessDigest(bad)).toThrow(); }
     for (const bad of ['', '   ', 'x'.repeat(501)]) { expect(() => cloudWitnessReason(bad)).toThrow(); }
@@ -346,9 +348,9 @@ describe('P07-STORE HTTP client', () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 
   it('reads ETag on GET /settings with a same-origin, no-store request and no mutation headers', async () => {
-    const fn = stub(); fn.mockResolvedValueOnce(json(settings(), 200, '"v4"'));
+    const fn = stub(); fn.mockResolvedValueOnce(json(settings(), 200, '"v3"'));
     const result = await io().settings();
-    expect(result.etag).toBe('"v4"');
+    expect(result.etag).toBe('"v3"');
     expect(result.settings.rowVersion).toBe(3);
     expect(fn).toHaveBeenCalledTimes(1);
     const call = fn.mock.calls[0];
@@ -415,13 +417,15 @@ describe('P07-STORE HTTP client', () => {
     const fn = stub();
     fn.mockResolvedValueOnce(json(settings())).mockResolvedValueOnce(json(settings(), 200, 'v4'))
       .mockResolvedValueOnce(new Response(JSON.stringify({ data: settings() }), { status: 200, headers: { etag: '"v4"' } }))
-      .mockResolvedValueOnce(json({ ...settings(), secretRef: 'env:cw_yc_main' }, 200, '"v4"'));
+      .mockResolvedValueOnce(json({ ...settings(), secretRef: 'env:cw_yc_main' }, 200, '"v4"'))
+      .mockResolvedValueOnce(json(settings(), 200, '"v4"'));
     const client = io();
     await expect(client.settings()).rejects.toThrow();
     await expect(client.settings()).rejects.toThrow();
     await expect(client.settings()).rejects.toThrow();
     await expect(client.settings()).rejects.toThrow();
-    expect(fn).toHaveBeenCalledTimes(4);
+    await expect(client.settings()).rejects.toThrow();
+    expect(fn).toHaveBeenCalledTimes(5);
   });
   it('refuses a non-positive or non-integer rowVersion inside a settings response', async () => {
     const fn = stub(); fn.mockResolvedValueOnce(json({ ...settings(), rowVersion: 0 }, 200, '"v0"'));
@@ -496,7 +500,7 @@ describe('P07-STORE Switch gating and conflict-to-refresh transitions', () => {
     const fn = stub();
     fn.mockResolvedValueOnce(json(settings(), 200, '"v3"'))
       .mockResolvedValueOnce(problem(status, code))
-      .mockResolvedValueOnce(json(settings(), 200, '"v4"'));
+      .mockResolvedValueOnce(json(settings({ rowVersion: 4 }), 200, '"v4"'));
     const ui = controller();
     await ui.load();
     expect(ui.getState().snapshot?.etag).toBe('"v3"');
@@ -517,7 +521,7 @@ describe('P07-STORE Switch gating and conflict-to-refresh transitions', () => {
     expect(calls(fn, 'POST')).toHaveLength(1);
   });
 
-  it('keeps the conflict notice when the refresh itself fails', async () => {
+  it('discards the rejected ETag when the refresh itself fails', async () => {
     const fn = stub();
     fn.mockResolvedValueOnce(json(settings(), 200, '"v3"'))
       .mockResolvedValueOnce(problem(412, 'CLOUD_WITNESS_VERSION_CONFLICT'))
@@ -530,7 +534,9 @@ describe('P07-STORE Switch gating and conflict-to-refresh transitions', () => {
     expect(state.switching).toBeNull();
     expect(state.note).toContain('Конфликт состояния');
     expect(state.note).toContain('Не удалось перечитать состояние');
-    expect(state.snapshot?.etag).toBe('"v3"');
+    expect(state.snapshot).toBeNull();
+    expect(ui.openSwitch(profile())).toBe(false);
+    await ui.confirmSwitch('Переключение профиля');
     expect(calls(fn, 'POST')).toHaveLength(1);
   });
 
@@ -561,7 +567,7 @@ describe('P07-STORE Switch gating and conflict-to-refresh transitions', () => {
   it('refuses a confirmation invalidated by a refresh and requires a new dialog', async () => {
     const fn = stub();
     fn.mockResolvedValueOnce(json(settings(), 200, '"v3"'))
-      .mockResolvedValueOnce(json(settings({ profiles: [seedProfile(),
+      .mockResolvedValueOnce(json(settings({ rowVersion: 4, profiles: [seedProfile(),
         profile({ lastProbeStatus: 'FAIL', lastProbeValidUntil: null }) ] }), 200, '"v4"'));
     const ui = controller();
     await ui.load();

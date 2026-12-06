@@ -14,24 +14,33 @@ export interface ChannelsPageProps {
   readonly load?: () => Promise<ChannelsState>;
   /** Начальное состояние для статического рендера (иначе — спокойная загрузка). */
   readonly initialState?: ChannelsState;
+  /** Путь опубликованной формы ремонта. */
+  readonly repairFormHref?: string;
 }
 
 const LOADING: ChannelsState = { kind: 'LOADING' };
 
-export function ChannelsPage({ load, initialState }: ChannelsPageProps) {
+export function ChannelsPage({ load, initialState, repairFormHref }: ChannelsPageProps) {
   const [state, setState] = useState<ChannelsState>(initialState ?? LOADING);
 
   useEffect(() => {
     if (initialState !== undefined) { return; }
     let active = true;
-    const request = load ?? (() => loadCustomerChannels(browserChannelsFetch(fetch)));
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+    const request = load ?? (() => loadCustomerChannels(browserChannelsFetch(fetch), signal));
     void request().then((next) => {
       if (active) { setState(next); }
+    }).catch(() => {
+      if (active) { setState({ kind: 'FALLBACK' }); }
     });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [initialState, load]);
 
-  const view = channelsView(state);
+  const view = channelsView(state, repairFormHref);
 
   return (
     <main className="channels">
@@ -66,7 +75,7 @@ export function ChannelsPage({ load, initialState }: ChannelsPageProps) {
       <section aria-label="Оформление заявки на сайте" className="panel">
         <h2>{view.form.label}</h2>
         <p>{view.form.hint}</p>
-        <Link href={view.form.href} prefetch={false} className="cta">{view.form.label}</Link>
+        {view.form.href === null ? null : <Link href={view.form.href} prefetch={false} className="cta">{view.form.label}</Link>}
       </section>
 
       <section aria-label="Телефон диспетчерской" className="panel">

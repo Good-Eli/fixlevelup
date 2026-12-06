@@ -6,9 +6,13 @@
  * withdrawal), and Q04-15 DetachRequestFile for C and F.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { P07ChannelContext, P07ChannelProof, P07Provider } from '@fixlevelup/p03-contracts/p07';
+import { CLIENT_FILES_SHEET, ClientFilesSheetController } from '../src/channels/shared/files-sheet.js';
+import { createPgUiActionStore } from '../src/channels/shared/living-card-runner.js';
 import { createClientFilesHttpPort } from '../src/files/client-files/index.js';
 import { createFileReadBudget, openReadyStream, readReadyMetadata } from '../src/files/file-access/index.js';
 import { captureReadyPreliminaryFiles, lockAttachmentRuntime } from '../src/files/file-access/ready-attachment.js';
@@ -29,7 +33,7 @@ import {
 import { openClientIntakeDraft } from '../src/files/client-files/draft.js';
 import { updateVisibilitySettings, getVisibilitySettings } from '../src/history/access/settings.js';
 import { getMyGroup, removeMember } from '../src/history/groups/service.js';
-import { ClientHistoryController } from '../src/history/http/client-routes.js';
+import { ClientHistoryController, ClientHistoryProblemFilter } from '../src/history/http/client-routes.js';
 import { acceptInvitation, inviteToGroup } from '../src/history/invitations/service.js';
 import { readClientCard } from '../src/history/projection/card.js';
 import { readGroupHistory } from '../src/history/projection/history.js';
@@ -492,6 +496,111 @@ p07DatabaseIntegration('P07-04c · client file access, Q04-16 quota, STALE_CLAIM
     expect(fileIds).toContain(cFile.fileId);
     expect(fileIds).toContain(fFileId);
     expect(fileIds).toHaveLength(2);
+
+    const uiStore = createPgUiActionStore(fixture.runtime);
+    const action = await uiStore.issue({
+      connectionId, subject: owner.context.subject, actionKind: 'OPEN_FILES_SHEET',
+      targetRef: requestId, singleUse: false, ttlSeconds: 900,
+    });
+    const singleUseAction = await uiStore.issue({
+      connectionId, subject: owner.context.subject, actionKind: 'OPEN_FILES_SHEET',
+      targetRef: requestId, singleUse: true, ttlSeconds: 900,
+    });
+    const wrongKindAction = await uiStore.issue({
+      connectionId, subject: owner.context.subject, actionKind: 'NAV_MENU',
+      targetRef: requestId, singleUse: false, ttlSeconds: 900,
+    });
+    let attested = true;
+    const sheetLedger = {
+      ...ports.ledger,
+      currentHead: async () => ({ ...(await ports.ledger.currentHead()), attestedAfterRestore: attested }),
+    };
+    const maxOwner = await seedAccount(fixture, ring, keySlots, {
+      phone: '+79990030009',
+      provider: 'MAX',
+    });
+    let activeSheetContext: P07ChannelContext = owner.context;
+    const sheetModule = await Test.createTestingModule({
+      controllers: [ClientFilesSheetController],
+      providers: [{ provide: CLIENT_FILES_SHEET, useValue: {
+        pool: fixture.runtime, ring, gate, audit: ports.audit, ledger: sheetLedger,
+        verifyContext: (input: { provider: 'TG' | 'MAX'; connectionId: string; initData: string }) => {
+          expect(['TG', 'MAX']).toContain(input.provider);
+          return activeSheetContext;
+        },
+      } }],
+    }).compile();
+    const sheetApp = sheetModule.createNestApplication();
+    try {
+      await sheetApp.init();
+      const sheetServer = request(sheetApp.getHttpServer() as Server);
+      const path = '/api/v1/channels/telegram/miniapp/files/bootstrap';
+      const bootstrap = await sheetServer.post(path)
+        .set('X-Telegram-Init-Data', 'synthetic-sheet-proof').set('X-Channel-Connection-Id', connectionId)
+        .send({ actionToken: action.token }).expect('Cache-Control', 'no-store').expect(200);
+      const dto = bootstrap.body as { requestHandle: string; files: unknown };
+      expect(typeof dto.requestHandle).toBe('string');
+      expect(dto.files).toEqual(card.projection.files);
+      await sheetServer.post(`${path}?requestId=${requestId}`)
+        .send({ actionToken: action.token }).expect('Cache-Control', 'no-store').expect(400);
+      await sheetServer.post(path)
+        .set('X-Telegram-Init-Data', 'synthetic-sheet-proof').set('X-Channel-Connection-Id', connectionId)
+        .send({ actionToken: singleUseAction.token }).expect('Cache-Control', 'no-store').expect(404);
+      await sheetServer.post(path)
+        .set('X-Telegram-Init-Data', 'synthetic-sheet-proof').set('X-Channel-Connection-Id', connectionId)
+        .send({ actionToken: wrongKindAction.token }).expect('Cache-Control', 'no-store').expect(404);
+      // Foreign connectionId / subject mismatch in verifyContext -> 403 CHANNEL_ORIGIN_REQUIRED or 404.
+      activeSheetContext = { ...owner.context, subject: 'foreign-subject' };
+      await sheetServer.post(path)
+        .set('X-Telegram-Init-Data', 'synthetic-sheet-proof').set('X-Channel-Connection-Id', connectionId)
+        .send({ actionToken: action.token }).expect('Cache-Control', 'no-store').expect(404);
+      // Unattested ledger -> 503 DEPENDENCY_UNAVAILABLE.
+      activeSheetContext = owner.context;
+      attested = false;
+      await sheetServer.post(path)
+        .set('X-Telegram-Init-Data', 'synthetic-sheet-proof').set('X-Channel-Connection-Id', connectionId)
+        .send({ actionToken: action.token }).expect('Cache-Control', 'no-store').expect(503);
+      attested = true;
+      // MAX platform with X-Max-Init-Data and foreign/empty request access -> 404 when no grant, or 200 when action belongs to MAX.
+      activeSheetContext = maxOwner.context;
+      const maxAction = await uiStore.issue({
+        connectionId: maxOwner.context.connectionId, subject: maxOwner.context.subject, actionKind: 'OPEN_FILES_SHEET',
+        targetRef: requestId, singleUse: false, ttlSeconds: 900,
+      });
+      // maxOwner has no access to owner's requestId -> 404 NOT_FOUND from authorizeClientRead.
+      await sheetServer.post('/api/v1/channels/max/miniapp/files/bootstrap')
+        .set('X-Max-Init-Data', 'synthetic-max-proof').set('X-Channel-Connection-Id', maxOwner.context.connectionId)
+        .send({ actionToken: maxAction.token }).expect('Cache-Control', 'no-store').expect(404);
+      let rejectInitData = false;
+      activeSheetContext = owner.context;
+      const authProbeModule = await Test.createTestingModule({
+        controllers: [ClientFilesSheetController],
+        providers: [{ provide: CLIENT_FILES_SHEET, useValue: {
+          pool: fixture.runtime, ring, gate, audit: ports.audit, ledger: sheetLedger,
+          verifyContext: () => {
+            if (rejectInitData) { throw new Error('Telegram initData invalid'); }
+            return activeSheetContext;
+          },
+        } }],
+      }).compile();
+      const authProbeApp = authProbeModule.createNestApplication();
+      authProbeApp.useGlobalFilters(new ClientHistoryProblemFilter());
+      try {
+        await authProbeApp.init();
+        const probeServer = request(authProbeApp.getHttpServer() as Server);
+        rejectInitData = true;
+        await probeServer.post(path)
+          .set('X-Telegram-Init-Data', 'bad-signature').set('X-Channel-Connection-Id', connectionId)
+          .send({ actionToken: action.token }).expect('Cache-Control', 'no-store').expect(401);
+        await probeServer.post(path)
+          .set('Content-Type', 'application/json')
+          .set('X-Telegram-Init-Data', 'bad-signature').set('X-Channel-Connection-Id', connectionId)
+          .send('{broken-json').expect('Cache-Control', 'no-store').expect(400);
+      } finally { await authProbeApp.close(); }
+      await expect(authorizeClientFileMetadata(fixture.runtime, ports, {
+        context: owner.context, requestHandle: dto.requestHandle, fileId: cFile.fileId,
+      })).resolves.toMatchObject({ id: cFile.fileId });
+    } finally { await sheetApp.close(); }
 
     // Metadata -> Claim -> Admit for C-file.
     const meta = await authorizeClientFileMetadata(fixture.runtime, ports, {

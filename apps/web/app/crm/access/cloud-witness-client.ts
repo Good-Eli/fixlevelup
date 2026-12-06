@@ -54,7 +54,7 @@ const RECEIPT_BYTES = 8_192;
 const PROBLEM_BYTES = 4_096;
 const REASON_MAX = 500;
 const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u;
-const KEY_PREFIX = /^[a-z0-9](?:[a-z0-9/_-]{0,126}[a-z0-9_-])?$/u;
+const KEY_PREFIX = /^(?!.*(?:\.\.|\/\/))[a-z0-9](?:[a-z0-9/_-]{0,126}[a-z0-9_-])?$/u;
 const SECRET_REF = /^[a-z0-9][a-z0-9._:/-]{2,159}$/u;
 const DIGEST = /^[0-9a-f]{64}$/u;
 const REASON_CODE = /^[A-Z0-9_]{2,64}$/u;
@@ -374,12 +374,22 @@ export function cloudWitnessDigestPayload(input: CloudWitnessDigestDescription,
     secretFingerprint,
   });
 }
+function hasDisallowedReasonChar(value: string): boolean {
+  for (const ch of value) {
+    if (ch === '\t' || ch === '\n' || ch === '\r') { continue; }
+    if (/[\p{Cc}\p{Cs}]/u.test(ch)) { return true; }
+  }
+  return false;
+}
 export function cloudWitnessReason(value: unknown): string {
   const raw = typeof value === 'string' ? value.trim() : '';
   // Code points, exactly like the server (`http.ts` `reason()`) and the `043` CHECK
   // (`char_length(reason) <= 500`): a `.length` check here would reject a 300-emoji reason the
   // server accepts, so the form would refuse input that the API would have taken.
-  if (raw.length < 1 || Array.from(raw).length > REASON_MAX) { throw new FormError('Укажите причину: от 1 до 500 символов, не только пробелы.'); }
+  if (raw.length < 1 || Array.from(raw).length > REASON_MAX
+    || hasDisallowedReasonChar(raw) || !/\P{White_Space}/u.test(raw)) {
+    throw new FormError('Укажите причину: от 1 до 500 символов, не только пробелы.');
+  }
   return raw;
 }
 export function cloudWitnessRegisterInput(form: FormData): CloudWitnessRegisterInput {
@@ -489,8 +499,8 @@ async function request<T>(signal: AbortSignal, path: string, read: (value: unkno
   return { data: read(outer['data']), etag: rawEtag === null ? null : parseCloudWitnessEtag(rawEtag) };
 }
 
-function requireEtag(value: string | null): string {
-  if (value === null) { invalid('ETag header'); }
+function requireVersionEtag(value: string | null, rowVersion: number): string {
+  if (value === null || value !== `"v${String(rowVersion)}"`) { invalid('ETag header'); }
   return value;
 }
 
@@ -520,7 +530,8 @@ export function createCloudWitnessIO(signal: AbortSignal, identity: Identity): C
     settings: async (): Promise<CloudWitnessSettingsSnapshot> => {
       const response = await request(signal, ROUTES.settings, decodeCloudWitnessSettings, SETTINGS_BYTES);
       // `asOf` is captured once per read and travels with the snapshot it describes.
-      return Object.freeze({ settings: response.data, etag: requireEtag(response.etag), asOf: Date.now() });
+      return Object.freeze({ settings: response.data,
+        etag: requireVersionEtag(response.etag, response.data.rowVersion), asOf: Date.now() });
     },
     register: async (input: CloudWitnessRegisterInput): Promise<CloudWitnessRegisterResult> => {
       // `endpoint`/`region` are literal types: the closed S3 contract is enforced at compile time.
@@ -554,7 +565,7 @@ export function createCloudWitnessIO(signal: AbortSignal, identity: Identity): C
       });
       const response = await request(signal, ROUTES.switch, decodeCloudWitnessSwitchResult, RECEIPT_BYTES,
         mutation(ROUTES.switch, csrf, body, ifMatch));
-      return Object.freeze({ result: response.data, etag: requireEtag(response.etag) });
+      return Object.freeze({ result: response.data, etag: requireVersionEtag(response.etag, response.data.rowVersion) });
     },
   });
 }

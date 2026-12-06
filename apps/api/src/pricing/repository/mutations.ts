@@ -306,9 +306,10 @@ export async function createEstimate(client: CatalogClient, reviewedBy: string, 
     // `fault_id` is an additive `044` column (D114): on a pre-`044` database the series
     // is created with the documented `NULL` fallback instead of failing.
     const columns = await p044Columns(client);
-    if (faultId !== null && columns.estimateFaultId) {
+    if (faultId !== null) {
       // The `044` composite FK and identity guard need a live published FAULT of the
-      // same category; refusing here keeps a bad reference a domain error, not a 500.
+      // same category; refusing here keeps a bad reference a domain error, not a 500
+      // (and rejects invalid/foreign/archived references on pre-`044` schemas too).
       const { rowCount } = await client.query(`SELECT 1 FROM foundation.catalog_directory_entries
         WHERE id=$1 AND kind='FAULT' AND category_id=$2 AND archived_at IS NULL AND current_version_id IS NOT NULL`,
       [faultId, categoryId]);
