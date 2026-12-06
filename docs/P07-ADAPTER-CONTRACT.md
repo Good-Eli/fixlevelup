@@ -459,6 +459,7 @@ if (!(issued <= received && received <= until && issued < until)) {
 | `typography.ts` | `TextSpan`, `FormattedText`, `plain`, `bold`, `italic`, `code`, `link`, `renderVkFormattedText`, `renderMaxMarkdown`, `escapeMaxMarkdown`, `renderTgRichBlocks`. Единый микро-AST типографики без сырых `*`/`_` в общих строках: для **VK** компилирует `text` + `format_data: { version: 1, items }` с точным подсчётом `offset`/`length` в **UTF-16 code units** (корректная работа с суррогатными парами эмодзи `🟢`, `⚡`, `🌙`); для **MAX** компилирует `format: 'markdown'` с обязательным `escapeMaxMarkdown` на любом пользовательском и каталожном тексте; для **Telegram** компилирует блоки и сущности `InputRichMessage` Bot API 10.5. |
 | `intake-wizard.ts` | `IntakeWizardEngine`, `IntakeBuilderDraftState`, `IntakeStepCode` (`'CARD_1_APPLIANCE' \| 'CARD_2_FAULT' \| 'CARD_3_VISIT' \| 'CARD_4_PREVIEW'`), `advanceIntakeWizard`, `matchCatalogLiveSearch`. Реализует 3-карточный конструктор заявки `А2` + Карточку 4 Превью (`D114`), а также хранение промежуточного контекста `A1_CLAIM` / `G1_INVITE` / `A3_BIND` и зашифрованного `P07ChannelProof` до `applyChannelSubmit`: свёрнутые необязательные блоки `➕ Добавить детали (по желанию)`, живой поиск брендов и симптомов по вводу 2–3 букв в чат, выбор дня/слота визита (`<= 8h`, UTC `.000Z`) с показом доплаты, строгий маппинг в `P07ChannelForm` / `P07ChannelContext` (без `cityId` и `name` в `P05Address` — город из `SINGLE_CITY`, имя клиента в `P07ChannelContext.displayName`, при выборе «Другой бренд» `brandId` опускается с записью в `appliance.modelText` / `fault.description`), ленивое открытие `openClientIntakeDraft` (`04c`) для санитизированных фото `JPEG / PNG / WebP` (`Q04c-5`) и атомарную очистку через `channel_intake_builder_scrub_or_delete`. |
 | `estimate-preview.ts` | `calculateIntakeEstimatePreview`, `EstimatePreviewResult`, `ActiveTariffBadge` (`'EXPRESS' \| 'EVENING' \| 'NIGHT'`). Read-only расчёт некоммерческого ориентира стоимости «от … до … ₽» и активных тарифных плашек (`⚡ ЭКСПРЕСС`, `🌆 ВЕЧЕР`, `🌙 НОЧЬ`) по опубликованным оценочным диапазонам города (`public_price_estimate_series` / `public_price_estimates` с `fault_id`), порогу `pricing_policy_versions.express_threshold_minutes` и городским правилам `price_rule_versions` в часовом поясе города (`D114`). |
+| `files-sheet.ts` | `ClientFilesSheetController`, `CLIENT_FILES_SHEET`, `ClientFilesSheetDeps`. Общий 5-й маршрут чтения опубликованных клиентских фотографий `04c` (`JPEG / PNG / WebP` по `Q04c-5`) для шторки `apps/miniapp`: `POST /api/v1/channels/:platform/miniapp/files/bootstrap` (`Cache-Control: no-store`, отказ на query-строку `400`, проверка `X-Telegram-Init-Data` / `X-Max-Init-Data` + `X-Channel-Connection-Id`, многоразовый токен `OPEN_FILES_SHEET` в `channel_ui_actions`, аттестация `ledger.currentHead().attestedAfterRestore`, `authorizeClientRead`, аудит `P07_READ_CLIENT_FILE` и выпуск `CARD_READ` `requestHandle` без внутреннего поля `sourceKind`). |
 
 ### 2.8. Единый UX и дизайн-стандарт клиентских ботов (`D110–D114`)
 
@@ -483,7 +484,7 @@ if (!(issued <= received && received <= until && issued < until)) {
    - При открытии шторки `apps/miniapp` вызывает **5-й маршрут** (в дополнение к 4 маршрутам claim/stream/ack/release из `04c`): **`POST /api/v1/channels/<provider>/miniapp/files/bootstrap`** с заголовками `X-<Provider>-Init-Data` (`X-Telegram-Init-Data` или `X-Max-Init-Data`), `X-Channel-Connection-Id` и телом `{ actionToken }` (`Cache-Control: no-store`). Сервер проверяет HMAC `initData` (`verifyInitData` для TG / `HMAC-SHA256("WebAppData", material.accessToken)` для MAX), соответствие `(connection_id, subject)` и токен `action_kind = 'OPEN_FILES_SHEET'`, выполняет `authorizeClientRead` + `sealClientHandle(..., { purpose: 'CARD_READ' })` + `listVisibleClientFilesForCard` и возвращает `{ requestHandle, files: [{ id, mime, bytes }] }` (без внутреннего поля `sourceKind`, как и на `/metadata`).
    - При закрытии или сворачивании шторки (`pagehide` / `visibilitychange`) `apps/miniapp` освобождает активный claim вызовом `POST /api/v1/channels/<provider>/miniapp/files/:fileId/claims/:claimId/release` с телом `{ issueGeneration, reason: 'CLOSED' | 'FENCED_ACK' }` через `fetch(..., { keepalive: true })`.
    - **Строго photo-only (`037` DDL & `Q04c-5`):** опубликованные просматриваемые клиентские файлы — исключительно санитизированные изображения **`JPEG / PNG / WebP`** (PDF отклоняется на этапе санитизации по `Q04c-5`, поэтому ни UI конструктора `А2`, ни галерея `apps/miniapp` не обещают просмотр опубликованных PDF).
-3. **Резервный экран подтверждения номера в MAX (`MAX_MINIAPP_CONTACT`):** на маршруте `/max/request` в `apps/miniapp` работает резервный экран подтверждения телефона с автоматическим закрытием шторки после успешной отправки контакта. В самом чате MAX основным путём по умолчанию выступает нативная кнопка `request_contact` в 1 касание (`MAX_BOT_CONTACT`); шаг согласия `CROSS_CHANNEL_CONSENT` (`D19/D24`) выполняется до `openClientIntakeDraft` (`§1.4`), а при другом номере на вопросе `D80` `confirmNumberPrompt` возвращает `{ promptId, state: 'DISMISSED', replaced: false, replayed: boolean, maxNewProfileHint: true }` без вызова `replaceNumberWithPool`.
+3. **Резервный экран подтверждения номера в MAX (`MAX_MINIAPP_CONTACT`):** на маршруте `/max/request` в `apps/miniapp` работает резервный экран подтверждения телефона (`POST /api/v1/channels/max/miniapp/contact/:connectionId` с заголовками `X-Max-Init-Data`, `X-Channel-Connection-Id` и телом `{ authDate, phone, hash }`) с автоматическим закрытием шторки после успешной отправки контакта. В самом чате MAX основным путём по умолчанию выступает нативная кнопка `request_contact` в 1 касание (`MAX_BOT_CONTACT`); шаг согласия `CROSS_CHANNEL_CONSENT` (`D19/D24`) выполняется до `openClientIntakeDraft` (`§1.4`), а при другом номере на вопросе `D80` `confirmNumberPrompt` возвращает `{ promptId, state: 'DISMISSED', replaced: false, replayed: boolean, maxNewProfileHint: true }` без вызова `replaceNumberWithPool`.
 
 #### 2.8.5. Трёхшаговый конструктор заявки `А2` + Превью и расчёт ориентира цены (`D114`)
 1. **Структура 3 шагов + Превью и точный маппинг DTO (`intake-wizard.ts`, `AC-P1-3`):** на каждом из трёх шагов ввода видны только 2 обязательных вопроса, а все дополнительные поля свёрнуты под нейтральной кнопкой **`➕ Добавить детали (по желанию)`**:
@@ -777,6 +778,7 @@ BEGIN
             AND received_at <= v_cutoff - p_pii_ttl
           ORDER BY received_at ASC
           LIMIT 500
+          FOR UPDATE SKIP LOCKED
      );
     GET DIAGNOSTICS v_scrubbed = ROW_COUNT;
 
@@ -788,6 +790,7 @@ BEGIN
                  OR (proof_method IS NULL AND sender_link_kind IS NULL AND text_key_id IS NULL))
           ORDER BY received_at ASC
           LIMIT 500
+          FOR UPDATE SKIP LOCKED
      );
     GET DIAGNOSTICS v_deleted = ROW_COUNT;
 
@@ -797,6 +800,7 @@ BEGIN
          SELECT token FROM foundation.channel_ui_actions
           WHERE expires_at <= v_cutoff - interval '1 day'
           ORDER BY expires_at ASC LIMIT 500
+          FOR UPDATE SKIP LOCKED
      );
     DELETE FROM foundation.channel_intake_builder_states
      WHERE id IN (
@@ -804,6 +808,7 @@ BEGIN
           WHERE expires_at <= v_cutoff
              OR (submitted_at IS NOT NULL AND submitted_at <= v_cutoff - interval '7 days')
           ORDER BY updated_at ASC LIMIT 500
+          FOR UPDATE SKIP LOCKED
      );
 
     RETURN QUERY SELECT v_scrubbed, v_deleted;
