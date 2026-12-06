@@ -4,7 +4,7 @@
 
 **Бизнес-дорожная карта R3.2 от 19.11.2026 сохранена.** Этапы **P01–P06** приняты владельцем в согласованном synthetic scope / изолированной композиции `T` (подробная хронология, SHA, номера CI runs и evidence — в [SUBTASKS-EVIDENCE](SUBTASKS-EVIDENCE.md) и профильных `P0*-AUDIT.md` / `P0*-EVIDENCE.md`; навигатор по всем документам — в [INDEX](INDEX.md)). Release composition `R` не регистрирует маршруты P05/P06/P07; рабочая БД не мигрировалась, реальных ПД нет. Критерии P01 — [Preflight P01](P01-PREFLIGHT.md); решения доступа, канальный контракт и AS-MAX-01 — [DECISIONS §20–§21](DECISIONS.md#20-решения-владельца-r32); исходники — [ТЗ](../info/ТЗ.md), [архитектура](ARCHITECTURE.md), [БД](DATABASE.md), [API](API.md).
 
-**Обновление 04.12.2026 — P07.** P07-01a/b/c, P07-02a/b и P07-03a/b (PR #6 `17737f8` + remediation) приняты и закоммичены в изолированной композиции T. **04.12.2026 владелец принял реализацию срезов `P07-04a/b/c`** (миграции `036`–`037`, [аудит P07-04](P07-04-AUDIT.md#10-приёмка-реализации-p07-04-04a--04b--04c--04122026)), **`P07-05a/b`** (миграции `038`–`039`, [аудит P07-05](P07-05-AUDIT.md#16-приёмка-реализации-p07-05-05a--05b--04122026)) и **`P07-06a/b/c`** (миграции `040`–`042`, P07-ADM/CRM/клиентские представления, [аудит P07-06](P07-06-AUDIT.md)) в изолированной композиции `T`. Прогресс принятых срезов P07 — **15 из 16 (`94%`)**. Локальные коммиты P07-04, P07-05 и P07-06 не создавались по [`COMMIT-PROTOCOL.md`](COMMIT-PROTOCOL.md) и ожидают отдельного указания владельца; **Документация `P07-STORE`, `P07-ADAPTER-CORE`, `P07-TG`, `P07-VK`, `P07-MAX` и `P07-MAX-LIVE` принята владельцем 04.12.2026** ([аудит P07-STORE](P07-STORE-AUDIT.md), [аудит каналов](P07-CHANNELS-AUDIT.md)); код `P07-STORE` (`043`), `P07-ADAPTER-CORE` (`044`), канальных адаптеров и live-приёмки не начат, release composition `R` их не включает. Подробный статус: [P07-PLAN](P07-PLAN.md), [SUBTASKS](SUBTASKS.md), [SUBTASKS-EVIDENCE](SUBTASKS-EVIDENCE.md).
+**Обновление 04.12.2026 — P07.** P07-01a/b/c, P07-02a/b и P07-03a/b (PR #6 `17737f8` + remediation) приняты и закоммичены в изолированной композиции T. **04.12.2026 владелец принял реализацию срезов `P07-04a/b/c`** (миграции `036`–`037`, [аудит P07-04](P07-04-AUDIT.md#10-приёмка-реализации-p07-04-04a--04b--04c--04122026)), **`P07-05a/b`** (миграции `038`–`039`, [аудит P07-05](P07-05-AUDIT.md#16-приёмка-реализации-p07-05-05a--05b--04122026)) и **`P07-06a/b/c`** (миграции `040`–`042`, P07-ADM/CRM/клиентские представления, [аудит P07-06](P07-06-AUDIT.md)) в изолированной композиции `T`. Прогресс принятых срезов P07 — **15 из 16 (`94%`)**. Реализация `04`/`05`/`06` закоммичена (`618d1e3`) по [`COMMIT-PROTOCOL.md`](COMMIT-PROTOCOL.md); **документация и реализация `P07-STORE` (`043`) и `P07-ADAPTER-CORE` (`044`) приняты владельцем** (код — `6034f05`; [аудит P07-STORE](P07-STORE-AUDIT.md), [аудит каналов](P07-CHANNELS-AUDIT.md)), ядро `P07` закрыто (16 из 16 срезов); канальные адаптеры `P07-VK`/`P07-MAX` и live-приёмка не начаты, `P07-TG` заморожен (`D115`), release composition `R` их не включает. Подробный статус: [P07-PLAN](P07-PLAN.md), [SUBTASKS](SUBTASKS.md), [SUBTASKS-EVIDENCE](SUBTASKS-EVIDENCE.md).
 
 ## 0. Реальный статус реализации и приёмки P01–P06 на 28.11.2026
 | Этап | Реализация | Приёмка владельцем | Что означает статус |
@@ -90,12 +90,12 @@ flowchart LR
   P04 --> P05[Requests Intake]
   P05 --> P06[CRM]
   P05 --> P07[Channels core]
-  P07 --> TG[P07-TG]
-  P07 --> VK[P07-VK]
+  P07 -. FROZEN / A-off D115 .-> TG[P07-TG]
+  P07 --> VK[P07-VK + VK Mini App]
   P07 --> MAX[P07-MAX Isolated adapter]
   P03 --> ADM[P07-ADM Настройки A–E]
   P07 --> ADM
-  ACC --> TG
+  ACC -. D115 .-> TG
   ACC --> VK
   ACC --> MAX
   MAX --> MLIVE[P07-MAX-LIVE Позднее подключение и live acceptance]
@@ -104,31 +104,31 @@ flowchart LR
   P05 --> A
   P06 --> B[P09B Dispatch]
   A --> B
-  P05 --> P08A[P08A Сайт и формы: engineering]
+  P05 --> P08A[P08A Сайт, PWA-книжка и формы: engineering]
   A --> P08A
   UX --> P08A
   P08A --> P08B[P08B Live и release приёмка сайта]
   RG{Release gate: >=1 опубликованный готовый messenger} --> P08B
   ADM -. готовность каталога требуется при release .-> RG
-  TG -. если TG публикуется .-> P08B
+  TG -. заморожен D115 .-> P08B
   VK -. если VK публикуется .-> P08B
   MAX -. если MAX публикуется .-> P08B
   MLIVE -. actual readiness только при публикации MAX .-> P08B
-  P02 --> P10[Telegram Mini App мастера]
+  P02 --> P10[P10 Рабочее PWA мастера и сотрудников]
   B --> P10
-  P02 --> MTG[P09B-MTG Менеджерский staff бот]
+  P02 --> MTG[P09B-MPWA Мобильное PWA менеджера]
   B --> MTG
   UX --> P10
   P04 --> QA[P11A Quote API и CRM]
   P05 --> QA
   P07 --> QA
-  QA --> QB[P11B Три канала сметы и Mini App UI]
+  QA --> QB[P11B Единый клиентский UI + чаты VK/MAX смет]
   P10 --> QB
   VK --> QB
   MAX -. если MAX включён в live scope смет .-> QB
   MLIVE -. actual MAX live acceptance только для MAX scope .-> QB
   QB --> P12[Reports Payments]
-  P12 --> P13[Close Revisit Analytics]
+  P12 --> P13[Close Revisit Guarantee Referral Analytics]
   P03 --> PRIV[P13P Retention и Privacy jobs]
   P13 --> P14[Security Load Restore]
   MLIVE -->|только полная live приёмка3 каналов| P14
@@ -140,13 +140,13 @@ flowchart LR
 
 Edges отражают engineering dependencies; MLIVE→P14 относится **только к полной live приёмке всех3**, не к началу P14 offline/security checks. P07-MAX-LIVE не зависимость core/TG/VK/MAX isolated/P08A UI/P11B offline или P12/P13: их можно разработать и проверить изолированно после отдельного разрешения, не выдавая это за live MAX. P08A — engineering, P08B — отдельная live/release приёмка; QB(P11B) также различает engineering и опубликованный provider scope. Пунктир MAX→P08B/QB означает условную зависимость **лишь если MAX публикуется**, не блокировку сайта/TG/VK. `P07-ADM` не engineering prerequisite P08A: во время интеграции контракт каталога тестируется синтетическими fixtures, но в production только реальный core (no mocks). Для P08B no-call release требуется каталог и хотя бы один A-enabled∧B∧C-tech∧C-live∧D messenger; если нет ни одного — только честное unavailable поведение, не приёмка no-call. Q24 отдельно регулирует намеренный callback-only release. Регистрация/moderation/token MAX в P00 не требуется и сейчас явно отложена. P11A не ждёт Mini App; его UI интегрируется P11B. P09A выделен **в этап1** целиком (выдача честных окон до живого сайта), P09B — этап2/ранний согласованный подэтап. R1 смешение P08/P09 устранено. Audit/outbox/backup строятся с foundations, этап4 их проверяет, не добавляет впервые.
 
-| Этап ТЗ | R3.2: ориентировочная группировка, учёт/приёмка по P-элементам |
+| Этап ТЗ | R3.2 + поворот от 06.12.2026 (`D115–D123`): ориентировочная группировка, учёт/приёмка по P-элементам |
 |---|---|
 | 0 | P00/UX/ACCESS: документы, решения/прототипы/evidence; **без миграций**, как прямо ограничил пользователь |
-| 1 | P01–P08A/B, P07-ADM/P09A: engineering3 каналов и admin selector без обязательного MAX token. Public/new intake только A-enabled∧actual B–D; полная live приёмкаMAX переносится в P07-MAX-LIVE, отдельно согласованный partial pilot не удаляет MAX из scope |
-| 2 | P09B/P10: реальное назначение/жизненный цикл и staff Telegram Mini App, не VK/MAX приложение мастера |
-| 3 | P11A/B/P12/P13: смета→согласие→отчёт→отметки оплаты→закрытие/повторы. P11A может начаться раньше параллельно |
-| 4 | P13P/P14/P15: privacy исполнение, нагрузка/security/restore, platform live acceptance, production handover |
+| 1 | P01–P08A/B, P07-ADM/P09A: Сайт + необязательное клиентское PWA «Сервисная книжка», VK (группа + VK Mini App), MAX и телефон; `P07-TG` заморожен (`FROZEN / A-off` по `D115`). Public/new intake только A-enabled∧actual B–D |
+| 2 | P09B/P09B-MPWA/P10: реальное назначение/жизненный цикл и единое рабочее PWA для мастера, менеджера и админа (`STAFF_PWA`, `D119`), без Telegram-ботов и TG Mini App; предвизитная наценка `D121` |
+| 3 | P11A/B/P12/P13: сметы с авто-округлёнными подпунктами и показательными скидками (`D121–D122`) → отчёты и оплаты → закрытие, Электронный гарантийный талон (`D120`) и двухрежимная реферальная программа (`D123`) |
+| 4 | P13P/P14/P15: privacy исполнение (`152-ФЗ`, локализация в РФ), нагрузка/security/restore, platform live acceptance активных каналов, production handover |
 
 Ничего из ТЗ не вырезано. Этапы0–4 — только ориентировочная группировка; учёт/приёмка по конкретным P-элементам, у каждого engineering/live/release outcome отдельно (m12), не один гигантский gate «этап1». Перенос по зависимостям и новые каналы явно требуют согласования. ВыборMAX недоступен в публичной форме до access gate, но это **не** завершение трёхканального требования.
 
@@ -329,39 +329,39 @@ HTTPS-браузерный сценарий. Локальный прогон з�
 - **Тесты:** dual proof/no forwarded-link auth, no duplicate account/endpoint grant, cross-channel competing actions one domain result, revoke vs pending send, re-route generation, wrong role/internal message, arbitrary payload denied; crash after external accepted before SENT допускает message duplicate но не booking/payment duplicate; stale worker lease fencing.
 - **Критерий:** каждый §11 event→approved template/audience/allowlist, unknown variable rejected; manager routing works с2 recipients и без duty assignee (CRM queue), cleanup raw inbox retains dedupe/domain IDs, fallback только explicit scoped grant, PHONE не включается от failure.
 - **Риски:** technical allow ошибочно равен consent, max best-effort dedupe объявлен exact, message accepted выдан за customer CONFIRM. No real functionality ready до adapter tests.
-- **`P07-STORE` (документы ред. 1.4 готовы к старту кода, код не начат):** [спецификация](P07-STORE-SPEC.md) и [контракт](P07-STORE-CONTRACT.md) фиксируют по `D100–D103`, `D108–D109` независимое внеплощадочное S3-дублирование критических событий безопасности и удаления (`04a` `RevocationJournalPort`, `P03-04 D`, `04c`, миграция `043`), вкладку CRM «Настройки → Облачный журнал безопасности» и автоматический кумулятивный манифест `generations[1..G]` в бакетах Яндекс Облака при сохранении существующих рабочих хранилищ `B1/P05/04c`, БД, бэкапов и `PayloadKeySlots`.
-- **`P07-ADAPTER-CORE` (`D108`, контракт ред. 0.11 готов к старту кода после `043`, код не начат):** выделенный базовый срез ([общий контракт адаптеров](P07-ADAPTER-CONTRACT.md)) с миграцией `044` (включая `D114` вилки цены по симптомам, `GET /api/v1/pricing/cities/{cityId}/faults` и порог `ЭКСПРЕСС`), общим пакетом `src/channels/shared/`, ядровыми дельтами, публичной страницей `/channels` (`D112`) и стильной 5-маршрутной шторкой фото `apps/miniapp` (`D113`), после которого адаптеры `VK`, `MAX` и `TG` разрабатываются независимо.
+- **`P07-STORE` (принят владельцем 06.12.2026, миграция `043`, композиция `T`):** [спецификация](P07-STORE-SPEC.md) и [контракт](P07-STORE-CONTRACT.md) фиксируют по `D100–D103`, `D108–D109` независимое внеплощадочное S3-дублирование критических событий безопасности и удаления (`04a` `RevocationJournalPort`, `P03-04 D`, `04c`, миграция `043`), вкладку CRM «Настройки → Облачный журнал безопасности» и автоматический кумулятивный манифест `generations[1..G]` в бакетах Яндекс Облака при сохранении существующих рабочих хранилищ `B1/P05/04c`, БД, бэкапов и `PayloadKeySlots`.
+- **`P07-ADAPTER-CORE` (принят владельцем 06.12.2026, `D108`, миграция `044`, композиция `T`):** выделенный базовый срез ([общий контракт адаптеров](P07-ADAPTER-CONTRACT.md)) с миграцией `044` (включая `D114` вилки цены по симптомам, `GET /api/v1/pricing/cities/{cityId}/faults` и порог `ЭКСПРЕСС`), общим пакетом `src/channels/shared/`, ядровыми дельтами, публичной страницей `/channels` (`D112`) и стильной 5-маршрутной шторкой фото `apps/miniapp` (`D113`), после которого адаптеры `VK`, `MAX` и `TG` разрабатываются независимо.
 
-### P07-TG — клиентский Telegram adapter
+### P07-TG — клиентский Telegram adapter (**FROZEN / DEFERRED по D115 от 06.12.2026**)
 
-- **Статус документов:** [спецификация](P07-TG-SPEC.md) и [контракт реализации](P07-TG-CONTRACT.md) редакции 1.4 (готовы к старту кода после `P07-ADAPTER-CORE`), общий [контракт адаптеров](P07-ADAPTER-CONTRACT.md) ред. 0.11; код не начат.
-- **Результат/модули:** BotFather config+verified webhook/start/help/callback renderer (`Single Living Card` на Bot API 10.5, 3-карточный конструктор `А2` с поиском и вилкой цены `D114` + маршруты `miniapp-files.ts` для `04c` по `D104`/`D113`)/permission updates для клиентского сценария; реализация на встроенных модулях Node.js 24 без сторонних бот-SDK (`D107`) поверх `P07-ADAPTER-CORE` (`044`, `D108`); Telegram adapter вызывает те же application commands. Служебная manager identity и bot flow выделены в P09B-MTG, а не являются клиентским grant; мастерский Mini App — P02-05/P10.
-- **Зависимости:** P07/P00-ACCESS-TG и актуальный Bot API contract для offline реализации; approved bot account/token secrets/HTTPS требуются только для реального подключения и live. Staff initData относится к P02-05, Mini App UI — P10.
+- **Статус (D115, 06.12.2026):** **FROZEN / DEFERRED** из-за блокировок и рисков трансграничной передачи ПДн по `152-ФЗ`. Код клиентского адаптера не начинается; в админке `P07-ADM` канал удерживается выключенным (`offer_enabled = false`, `A-off`). Документация ([спецификация](P07-TG-SPEC.md) и [контракт реализации](P07-TG-CONTRACT.md) редакции 1.4, общий [контракт адаптеров](P07-ADAPTER-CONTRACT.md) ред. 0.11) сохраняется в архивной готовности.
+- **Результат/модули (на случай будущего размораживания):** BotFather config+verified webhook/start/help/callback renderer (`Single Living Card` на Bot API 10.5, 3-карточный конструктор `А2` с поиском и вилкой цены `D114` + маршруты `miniapp-files.ts` для `04c` по `D104`/`D113`)/permission updates для клиентского сценария; реализация на встроенных модулях Node.js 24 без сторонних бот-SDK (`D107`) поверх `P07-ADAPTER-CORE` (`044`, `D108`); Telegram adapter вызывает те же application commands.
+- **Зависимости:** P07/P00-ACCESS-TG и отдельное решение владельца на разморозку.
 - **Тесты:** synthetic wrong/missing secret, update_id duplicate/reorder, token reissue/expiry, start required, callback query answer vs domain outcome, rate limits/403/429/timeouts. Real API и staging отдельно.
-- **Критерий offline:** adapter и общие команды проходят contract/stub tests без сети и PII в deep links/payload. **Критерий live:** после доступа и отдельного разрешения — staging customer bind/notifications и реальные confirm/reschedule/cancel после P09B, quote sample после готовности смет; исходные Telegram tests2/3/21 сохранены, secret rotation после cutoff rejects old.
-- **Риски:** индекс docs не security specification, stolen initData, stop не замечен, wrong bot namespace.
+- **Критерий offline:** adapter и общие команды проходят contract/stub tests без сети и PII в deep links/payload. **Критерий live:** выполняется только при отдельном решении о снятии заморозки.
+- **Риски:** блокировки платформы и риски трансграничной передачи по `152-ФЗ`.
 
-### P07-VK — сообщество VK
+### P07-VK — сообщество VK и клиентское VK Mini App
 
-- **Статус документов:** [спецификация](P07-VK-SPEC.md) и [контракт реализации](P07-VK-CONTRACT.md) редакции 1.4 (готовы к старту кода после `P07-ADAPTER-CORE`); код не начат.
-- **Результат/модули:** community token rights/events, Callback confirmation+secret/group/version, message_new/event/allow/deny normalization, `Single Living Card` (`messages.edit` в окне 24 ч + `format_data` UTF-16, `Anchor-Down Reissue` по `D104`/`D110–D111`), stable random_id retry, реализация без сторонних бот-SDK (`D107`). По `D105` и `D112` привязка `А1` и заявка `А2` строго заблокированы до живой проверки `Q22`, а кнопка `OPEN_LINK` ведёт клиента на страницу `/channels`.
-- **Зависимости:** P07/P00-ACCESS-VK и доступный актуальный API contract для offline реализации; Q22, реальный admin доступ/разрешения и фактические quotas/client_info — для проверки реального подключения, не для synthetic разработки.
-- **Тесты:** confirmation response не ordinary ok, wrong group/secret/schema, top-level event_id duplicates, object.event_id timely answer, ref не permission, allow/deny reorder fail-closed, send denied/privacy/rate limits/random_id same retry, no community join prerequisite.
-- **Критерий offline:** общие команды и VK adapter проходят fixtures/stub tests, без отдельных VK pricing/state rules. **Критерий live:** после доступа и отдельного разрешения — staging binding, сообщения и применимые client actions/updates; полные сценарии записи после P09B. Access/applicability evidence stored без secrets.
-- **Риски:** monthly limits/token model неопределённы, ref limit не найден, callback version меняется, bot policy блокирует канал.
+- **Статус документов:** [спецификация](P07-VK-SPEC.md) и [контракт реализации](P07-VK-CONTRACT.md) редакции 1.4 (готовы к старту кода после `P07-ADAPTER-CORE`), актуализированы решениями `D115–D118` от `06.12.2026` ([план разворота](PRODUCT-PIVOT-2026-12.md)).
+- **Результат/модули:** community token rights/events, Callback confirmation+secret/group/version, message_new/event/allow/deny normalization, лаконичные сервисные карточки и быстрые кнопки подтверждения в стандарте `D111` (`messages.edit` в окне 24 ч + `format_data` UTF-16, `Anchor-Down Reissue` по `D110`/`D118`), stable random_id retry, реализация без сторонних бот-SDK (`D107`). По `D117`/`D118` приоритетно проводится ранняя живая проверка `Q22` (`VKWebAppGetPhoneNumber` + `VKWebAppAllowMessagesFromGroup`), чтобы снять временный запрет `D105` и открыть единый визуальный интерфейс «Сервисной книжки» внутри VK Mini App.
+- **Зависимости:** P07/P00-ACCESS-VK и доступный актуальный API contract для offline реализации; Q22, реальный admin доступ/разрешения и фактические quotas/client_info — приоритетно для живой проверки номера.
+- **Тесты:** confirmation response не ordinary ok, wrong group/secret/schema, top-level event_id duplicates, object.event_id timely answer, ref не permission, allow/deny reorder fail-closed, send denied/privacy/rate limits/random_id same retry, verifyVkLaunchParams и подпись телефона `VKWebAppGetPhoneNumber`.
+- **Критерий offline:** общие команды и VK adapter проходят fixtures/stub tests, без отдельных VK pricing/state rules. **Критерий live:** после `Q22` и отдельного разрешения — staging binding через VK Mini App, уведомления в чат-след и применимые client actions/updates; полные сценарии записи после P09B. Access/applicability evidence stored без secrets.
+- **Риски:** monthly limits/token model неопределённы, расхождение признака верификации телефона до живой проверки `Q22`, callback version меняется.
 
 ### P07-MAX — изолированный MAX adapter по официальному API
 
-- **Статус документов:** [спецификация](P07-MAX-SPEC.md) и [контракт реализации](P07-MAX-CONTRACT.md) редакции 1.4 (готовы к старту кода после `P07-ADAPTER-CORE`); код не начат.
-- **Результат/модули:** schema/render/normalize/auth-header validation/permission/stop adapters к общим ports (`Single Living Card` через `PUT /messages`, `format: "markdown"`, `Anchor-Down Reissue`, 3-карточный конструктор `А2` с ориентиром цены и плашками `ЭКСПРЕСС/ВЕЧЕР/НОЧЬ`, `max.miniapp-files.ts`, SSRF-безопасное скачивание с CDN по `D104`, `D110–D114`, нулевые сторонние бот-SDK по `D107`) и contract tests. Работа по **AS-MAX-01**, без real connections/регистрации/токенов; не отдельная business logic.
+- **Статус документов:** [спецификация](P07-MAX-SPEC.md) и [контракт реализации](P07-MAX-CONTRACT.md) редакции 1.4 (готовы к старту кода после `P07-ADAPTER-CORE`), актуализированы `D115`, `D118` от `06.12.2026`.
+- **Результат/модули:** schema/render/normalize/auth-header validation/permission/stop adapters к общим ports (лаконичные сервисные карточки и быстрые кнопки через `PUT /messages`, `format: "markdown"`, `Anchor-Down Reissue`, единый визуальный интерфейс «Сервисной книжки» в мини-приложении/шторке MAX по `D118`, `max.miniapp-files.ts`, SSRF-безопасное скачивание с CDN по `D104`, `D110–D114`, нулевые сторонние бот-SDK по `D107`) и contract tests. Работа по **AS-MAX-01**, без real connections/регистрации/токенов; не отдельная business logic.
 - **Зависимости:** P07/P00-ACCESS documentary API contract, отдельное разрешение владельца начать код в будущем. **Нет зависимости от реального token, профиля/verification/moderation/договора MAX.** Это не разрешение разработки сейчас.
 - **Тесты:** isolated synthetic fixtures/stub transport с запретом network egress: HTTPS/TLS config validation, secret missing/wrong, durable inbox/30s protocol design, retry/unsubscribe/error200 parse, mid/callback/fingerprint strength, stopped events, peer rate-limit behavior. Fake только в tests, не в production adapter ветке.
-- **Критерий:** common commands/expected errors идентичны TG/VK, offline tests воспроизводимы; AS-MAX-01 не записан VERIFIED и MAX не опубликован/не отправляет. Report «adapter isolated-ready», не «MAX live-ready».
+- **Критерий:** common commands/expected errors идентичны VK/CORE, offline tests воспроизводимы; AS-MAX-01 не записан VERIFIED и MAX не опубликован/не отправляет. Report «adapter isolated-ready», не «MAX live-ready».
 - **Риски:** фактическая technical/API/config compatibility при позднем подключении может отличаться от fixtures; подмена test-ready real-ready недопустима. Это не повод заранее блокировать core/MAX adapter или повторять договорное исследование.
 
 ### P07-ADM — CRM управление клиентскими способами A–E
 
-- **Результат/модули:** «Настройки → Клиентские каналы и способы подтверждения»,3 равноправных option cards, draft/publish catalog/history/audit, future config без connection, computed readiness/blockers, public filtered list+single intake snapshot; Settings/Channels/Requests/CRM.
+- **Результат/модули:** UI-вкладка CRM «Настройки → Клиентские каналы и способы подтверждения» (поверх готового backend `06a`), option cards с удержанием Telegram в `offer_enabled = false` (`A-off`) и флагом отключения staff TG-входа `telegram-miniapp` по `D115`, draft/publish catalog/history/audit, future config без connection, computed readiness/blockers, public filtered list+single intake snapshot; Settings/Channels/Requests/CRM.
 - **Зависимости:** P03/P05/P07 + UX admin. Моделирование/isolated UI tests не требуют реальных токенов; public publication требует actual B–D/live per option.
 - **Тесты:** N01–N12, permissions/manage vs publish vs connections, concurrent publications/ETag, disabled/no credentials/expired readiness отсутствуют public; A-off сохраняет старые requests/consents, real suspend отдельно.
 - **Критерий:** enabled draft будущего MAX сохраняется без registration, publish enabled fail-closed; public только A∧B∧C∧D, а actual bind/send требует E. Intake принимает один channelSelection и snapshot versions; ни toggle, ни direct API не делает ready/verified/consent override.
@@ -394,68 +394,66 @@ HTTPS-браузерный сценарий. Локальный прогон з�
 - **Критерий:** максимум разрешённой capacity, no autoassign, один current visit per request по принятому Q05; confirmed/tech ACK обе текущие до depart; future cancel releases booking не теряя order, поздний STOP не заявляется выполненным до outcome. Technician summary совпадает с calendar/query definitions.
 - **Риски:** versioned actions без epoch, клиентская отмена обходит safe-stop, passive indefinite reservation.
 
-### P09B-MTG — оперативный Telegram-интерфейс менеджера и mobile web
+### P09B-MPWA (бывш. P09B-MTG) — Мобильное рабочее место менеджера в PWA и уведомления
 
-- **Место и границы:** отдельный согласуемый staff transport после P09B, не клиентский P07-TG и не Mini App мастера P10. Рекомендуется обычный служебный бот с inline-кнопками и адаптивная страница заявки существующей CRM; отдельный manager Mini App/мобильное приложение и мобильная аналитика вне scope. Проверить достаточность бота, не считать её доказанной. Общий контракт — [DECISIONS §21](DECISIONS.md#мобильное-распределение-менеджером-предложение-p02-01).
-- **Зависимости:** P02-02/03/04 и правила staff identity, P05/P06, P09A/P09B candidates/assign и утверждённые Q04/Q05/Q12/Q19; UX и согласованная процедура привязки. Не требуется реализация P10, клиентского P07-TG или подключение VK/MAX. Engineering без Telegram credentials допускается на synthetic fixtures/stub; для реального подключения и отправки — отдельное разрешение и staff bot access.
-- **Offline-критерий:** активный менеджер безопасно связывает Telegram с web-учётной записью через proposal с подтверждением обеих сторон; ID/пересланная ссылка/чужой subject не дают link. Сценарий уведомление → заявка → подходящие мастера → выбор → подтверждение вызывает ту же P09B операцию, что mobile web; список не резервирует мастера. Тесты проверяют scope/active/capability, eligibility, время/coverage/capacity, version/expiry/revoke, duplicate callbacks, одновременное назначение двумя менеджерами, audit/history, idempotency и отсутствие ПД в кнопках/логах. Deep link требует web login и проверки доступа; клиентские и staff identities изолированы. Блокировка/ошибка доставки сохраняют заявку и дают CRM/ops alert; uncertain send не считается точно недоставленным.
-- **Отдельная live-приёмка:** с реальным staff bot и тестовыми участниками проверить авторизованную привязку, защиту от пересланного challenge, сообщение, кнопки/ответы, назначение, конфликт и заблокированного бота, а также web-переход/авторизацию. Статус live ставится только после фактического результата; stub tests его не заменяют. Решения о TTL, допустимых данных уведомления и escalation без получателей согласуются до реализации соответствующих частей.
+- **Место и границы (`D115`, `D119`):** вместо служебного Telegram-бота `P09B-MTG` мобильное рабочее место менеджера строится внутри единого PWA `apps/web` (`/staff/manager/*`). Вызывает те же P09B-операции (кандидаты, назначение, перенос), а также приём голосового кода подтверждения номера (`D117` / `А1.2`) и задачи реферальных выплат (`D123`).
+- **Зависимости:** P02-02/03/04 и профиль сессии `STAFF_PWA` (первый вход по логину/паролю, далее постоянная скользящая сессия без повторного ввода пароля с мгновенным отзывом через `auth_version`), P05/P06, P09A/P09B candidates/assign и утверждённые Q04/Q05/Q12/Q19.
+- **Критерий:** уведомления идут через `Web Push` (VAPID, **строго без ПДн клиента в payload** по `152-ФЗ`) с опциональным дублем в личный аккаунт ВК или MAX сотрудника. Сценарий уведомление → заявка → подходящие мастера → выбор → подтверждение атомарно проходит под locks; тесты проверяют одновременное назначение двумя менеджерами, идемпотентность, права и отзыв сессии.
 
-### P08A — сайт и формы: инженерная готовность
+### P08A — сайт, клиентское PWA «Сервисная книжка» и формы: инженерная готовность
 
-- **Результат/модули:**10 блоков §4.2/mobile-first/7-step form, callback/detailed no-call, dynamic public channel catalog client и receipt/binding UI, coverage/slots, SEO из published content; никаких provider-specific бизнес-правил.
-- **Зависимости:** P03/P05/P09A/UX+стабильный catalog/binding API contract. Ни MAX adapter/token/live, ни P07-ADM как live stage не блокируют UI/изолированные integration tests. Test fixtures только в тестах; production использует реальный endpoint/core и текущую A–E политику.
-- **Тесты:**mobile/accessibility/валидация/сохранение шагов/network retry/no false success; все1/2/3/0 доступных способов каталога, ровно один выбор, whitelist public supportedActions, отсутствие ready/secret fields; callback только после самостоятельного выбора и phone allow; items:[] честно блокирует messenger submit без silent fallback.
-- **Критерий:** сборка+компонентные/контрактные tests пройдены, динамический каталог работает без жёсткой зависимости от существования MAX; это **не** live acceptance no-call и не публикация клиентам. Счётчик без legal основания отсутствует.
-- **Риски:** fake transport попал в production, design пустого списка ошибочно выдан за выполненный no-call requirement, hardcoded TG default.
+- **Результат/модули:** 10 блоков §4.2 / mobile-first / быстрая форма заявки, callback / detailed no-call, dynamic public channel catalog client, необязательное клиентское PWA **«Сервисная книжка»** (ярлык после оформления/закрытия без навязывания на входе по `D116`), экран голосового проверочного кода менеджеру и защищённая ссылка на гарантийный талон (`D117`), вход по реферальной ссылке/промокоду (`D123`), локализация шрифтов/ассетов в РФ по `152-ФЗ` (`D115`), coverage/slots, SEO из published content; никаких provider-specific бизнес-правил.
+- **Зависимости:** P03/P05/P09A/UX + стабильный catalog/binding API contract + [план разворота](PRODUCT-PIVOT-2026-12.md). Test fixtures только в тестах; production использует реальный endpoint/core и текущую A–E политику.
+- **Тесты:** mobile/accessibility/валидация/сохранение шагов/network retry/no false success; 0/1/2/3 доступных способов каталога, ровно один выбор, отсутствие ready/secret fields; проверка реферальной ссылки/промокода, локальной статики без зарубежных CDN, защищённой ссылки талона без утечки ПДн.
+- **Критерий:** сборка + компонентные/контрактные tests пройдены, динамический каталог работает с ВК/MAX и/или звонковым путём; это **не** live acceptance no-call и не публикация клиентам.
 
 ### P08B — live и release-приёмка клиентских путей
 
-- **Результат/модули:** реальный callback→CRM и detailed no-call→verified request grant→queue для каждого публикуемого provider; published catalog/admin controls, real content/legal/consents/Avito/контакты.
-- **Зависимости:** P08A/P07 core. Для no-call нужен **не менее одного опубликованного готового мессенджера** (A∧B∧C-tech∧C-live∧D), фактический адаптер и применимая E. MAX→P08B обязателен, если публикуется MAX. Для отдельного callback-only выпуска Q24 уже принято бизнес-решение. Нужны явное включение профиля и выпускная проверка пути сайт → CRM → обработка менеджером.
-- **Тесты:** original25/M/X/N применимые к сайту; live linking/confirm/notification, old snapshot after admin-off, screenshot+manual UX approval; нет индексации staging/CRM и ПД в аналитике.
-- **Критерий:** каждый предлагаемый путь работает. No-call проверяется с готовым мессенджером. Callback-only проверяется с пустым каталогом, явным выбором клиента и разрешением на звонок, повтором команды без дубликата, появлением в CRM и обработкой менеджером. Общая матрица из 69 сценариев сохраняется. Каналы, отложенные для выпуска, отмечаются отдельно.
-- **Риски:** admin toggle принимается за live permission; релиз с формально готовой UI, но ни одним usable каналом; ошибочная публикация незавершённого MAX.
+- **Результат/модули:** реальный callback→CRM, голосовой код менеджеру (`D117`) и detailed no-call→verified request grant→queue для активных российских каналов (ВК + VK Mini App / MAX); published catalog/admin controls, real content/legal/consents/Avito/контакты.
+- **Зависимости:** P08A/P07 core. Для no-call нужен **не менее одного опубликованного готового мессенджера** (ВК или MAX, A∧B∧C-tech∧C-live∧D), фактический адаптер и применимая E. Для отдельного callback-only выпуска Q24 уже принято бизнес-решение.
+- **Тесты:** original25/M/X/N применимые к сайту; live linking через VK Mini App / MAX / голосовой код, ярлык «Сервисной книжки» и талон, snapshot after admin-off, screenshot+manual UX approval; нет индексации staging/CRM и ПД в аналитике.
+- **Критерий:** каждый предлагаемый путь работает. Telegram остаётся выключенным (`A-off`, `D115`) и отмечается как замороженный. Общая матрица из 69 сценариев сохраняется.
+- **Риски:** admin toggle принимается за live permission; релиз с формально готовой UI, но ни одним usable каналом.
 
-### P10 — Telegram Mini App мастера
+### P10 — Рабочее PWA-приложение мастера и единая PWA-оболочка сотрудников (бывш. Telegram Mini App)
 
-- **Результат/модули:** verified initData exchange, Сегодня/Заказы/Расписание/Доступность/История/Профиль, ack/decline/depart/arrive/diagnostics/parts pause, private files; staff Telegram только.
-- **Зависимости:** P02/P03/P09B/UX/Q12 и проверенный официальный алгоритм staff initData; отдельный staff transport при необходимости, не клиентский P07-TG. Этот интерфейс не зависит от VK/MAX Mini Apps или менеджерского бота.
-- **Тесты:**forged/expired/future/replayed initData/session limit/revoke, unauthorized user не auto-register, чужие/current old assignments, PII temporal redaction, offline/loading/empty/retry, explicit customer confirm guard.
-- **Критерий:** активный назначенный мастер работает с реальным backend, не видит чужое/исторический полный адрес, не создаёт смену вне утверждения; expiry/exchange retries не создают бесконечные sessions.
-- **Риски:** initDataUnsafe, cookie/bearer cross-surface confusion, staff invitation только по украденному link, UI обещает ещё не готовую смету.
+- **Результат/модули (`D115`, `D119`, `D121`):** мобильный контур мастера `/staff/master/*` внутри единого PWA `apps/web` (и доступ админа в PWA для `/crm/*`): Сегодня/Заказы/Расписание/Доступность/История/Профиль, ack/decline/depart/arrive/diagnostics/parts pause, предвизитная наценка `%` на весь чек до первой сметы (`D121`), private files, офлайн-черновики и очередь доотправки фото; профиль сессии `STAFF_PWA` в `web-auth` для роли `TECHNICIAN` (первый вход по логину/паролю от админа, далее постоянная сессия на привязанном устройстве с мгновенным отзывом через `auth_version`), `Web Push` строго без ПДн + дубль в ВК/MAX.
+- **Зависимости:** P02/P03/P09B/UX/Q12 и расширение `web-auth` на `TECHNICIAN` (`STAFF_PWA`); не зависит от Telegram.
+- **Тесты:** перекрёстная изоляция `TECHNICIAN` от `/crm/*`, отзыв сессии при блокировке / смене `auth_version`, чужие/current old assignments, PII temporal redaction, запрет изменения `%` предвизитной наценки после показа сметы, offline/loading/empty/retry, explicit customer confirm guard, отсутствие ПДн в `Web Push` payload.
+- **Критерий:** активный назначенный мастер работает с реальным backend в PWA, не видит чужое/исторический полный адрес, не создаёт смену вне утверждения, не может поднять наценку после показа сметы.
+- **Риски:** cookie/session утечка на общем устройстве без отзыва, незафиксированная предвизитная наценка после показа сметы, ПДн в push payload.
 
 ### P11A — API/CRM смет (параллельно P10)
 
-- **Результат/модули:** cumulative quote revisions/lineage, header money breakdown+rounding trace, manager review/admin overlimit decisions, nonstandard work/parts, send/approve/decline/question/expire/new-version; Pricing/WorkOrders/CRM/common Channel command contracts.
-- **Зависимости:** P04/P05/P07/P09B contract, Q04/Q06–Q11; **не** весь Mini App.
-- **Тесты:** master price spoof, обязательные строки, overlimit/request decisions/current policy at send, old amount snapshot, expiry vs approval (deadline проверяется в command не job timing), accepted survives deadline, stale quote/cross-channel buttons, new revision pauses new work without erasing old debt.
-- **Критерий:** current approved quote и offered quote различаются явно, declined/question не repair/cancel автоматически; report work lineage даёт одну согласованную cumulative quantity across revisions; все monetary components воспроизводимы.
-- **Риски:** складывать totals ревизий, перенос approval на изменённую цену, silent diagnostics fee, stale deadline.
+- **Результат/модули:** cumulative quote revisions/lineage, предвизитная наценка мастера `%` на весь чек с авто-округлением каждого подпункта до шага админа и жёстким замком после первого показа сметы (`D121`), справочник жёстких кнопок скидок админа и свободное сложение со скидками и реферальными бонусами с полом `>= 0 ₽` (`D122`, `D123`), header money breakdown+rounding trace, прозрачная раскладка для CRM (база → `%` мастера → смета → скидки → итог), send/approve/decline/question/expire/new-version.
+- **Зависимости:** P04 (с расширением `P04-EXT` по `D120–D123`)/P05/P07/P09B contract, Q04/Q06–Q11.
+- **Тесты:** master price spoof, блокировка повышения `%` наценки после показа сметы, корректное округление каждой позиции (работы и запчасти), свободное сложение любых скидок и бонусов до пола `0 ₽`, old amount snapshot, expiry vs approval, stale quote/cross-channel buttons, new revision pauses new work without erasing old debt.
+- **Критерий:** current approved quote и offered quote различаются явно, клиент всегда видит ровные цены до ремонта, CRM видит полную раскладку наценки и скидок, все monetary components воспроизводимы.
+- **Риски:** попытка поднять наценку после согласования, округление на уровне итога вместо подпунктов, расхождение раскладки в CRM.
 
-### P11B — сметы в трёх каналах и Mini App
+### P11B — Сметы в едином клиентском UI (Сайт/PWA, VK Mini App, MAX) и чатах
 
-- **Результат/модули:** mobile quote UI+manager review, одинаковая детализация/action semantics TG/VK/MAX с versioned rendering и permission-aware delivery.
-- **Зависимости:** P11A/P10/3 isolated adapter contracts/P07-ADM/UX для engineering; actual adapter access нужен только live приёмке каждого provider, MAX в P07-MAX-LIVE позднее.
-- **Тесты:** engineering: isolated одинаковая детализация/actions3 providers, quote chunking/version/question/duplicates/allowlist. Live acceptance каждого provider — реальные permitted staging sends/decisions после actual prerequisites, отдельно от offline pass.
-- **Критерий:** одна application-команда/результат независимо от provider, callback UX pending не выдаётся за business completion; неполученный MAX доступ не заменяется fake.
-- **Риски:** разные суммы/состояния ботов, rate limits кнопок, template version drift.
+- **Результат/модули:** единый наглядный клиентский UI сметы в «Сервисной книжке» (Сайт/PWA + VK Mini App + MAX) + лаконичные карточки и кнопки согласования в чатах ВК и MAX (`D118`), а также мобильный экран сметы и показательных скидок в PWA мастера. Telegram остаётся замороженным (`D115`).
+- **Зависимости:** P11A/P10/VK & MAX isolated adapter contracts/P07-ADM/UX для engineering; actual adapter access нужен только live приёмке каждого активного provider, MAX в P07-MAX-LIVE позднее.
+- **Тесты:** engineering: одинаковая детализация/actions в едином UI и чатах ВК/MAX, quote chunking/version/question/duplicates/allowlist. Live acceptance каждого активного provider — реальные permitted staging sends/decisions.
+- **Критерий:** одна application-команда/результат независимо от интерфейса, перечёркнутая цена и экономия при скидке отображаются прозрачно, callback UX pending не выдаётся за business completion.
+- **Риски:** разные суммы/состояния в чате и визуальном UI, rate limits кнопок, template version drift.
 
 ### P12 — фактические отчёты и платёжные отметки
 
-- **Результат/модули:** immutable report revisions/one quote per revision/work lineage, no-repair outcomes, manager review/correction; ledger receipts/reversal/refund allocations/balance; WorkOrders/Payments/CRM/Mini App.
-- **Зависимости:** P11A/B engineering acceptance, Q07/Q08/Q09, approved payment methods. Deferred MAX live acceptance не блокирует разработку/изолированную проверку Reports/Payments; полный channel release gate остаётся P14/P15.
-- **Тесты:** mixed-request/quote lines DB rejection, cumulative qty across revisions/visits, finish visit releases reservation, document-only correction vs физическая доработка, receipt повтор/overpay/multiple payment/refund duplicate/cross account/net constraints, no due override.
-- **Критерий:** submit→TECHNICIAN_COMPLETED+visit FINISH+release+outbox атомарно; исправление не стирает accepted revision; payment записывает фактическую сумму не меняя quote; manager visible discrepancy.
-- **Риски:** report reopens finished visit, смешать версии cumulative works, ошибочный отрицательный баланс, выдавать mark за банковское подтверждение.
+- **Результат/модули:** immutable report revisions/one quote per revision/work lineage, применение при клиенте показательных кнопок скидок админа (`D122`) и списание бонусных рублей «Копилки» (`D123`), коррекция срока гарантии мастером/менеджером в рамках лимитов админа (`D120`), no-repair outcomes, manager review/correction; ledger receipts/reversal/refund allocations/balance; WorkOrders/Payments/CRM/PWA мастера.
+- **Зависимости:** P11A/B engineering acceptance, Q07/Q08/Q09, approved payment methods.
+- **Тесты:** mixed-request/quote lines DB rejection, cumulative qty across revisions/visits, finish visit releases reservation, применение скидки без отказа при наценке `0%` и с полом `0 ₽`, гарантийный срок строго в коридоре `min..max` админа, receipt повтор/overpay/multiple payment/refund duplicate/cross account/net constraints.
+- **Критерий:** submit→TECHNICIAN_COMPLETED+visit FINISH+release+outbox атомарно; скидки и гарантия фиксируются воспроизводимо; payment записывает фактическую сумму.
+- **Риски:** выход срока гарантии за коридор админа, отрицательный итог чека при сложении скидок, выдавать mark за банковское подтверждение.
 
-### P13 — закрытие, revisits, аналитика
+### P13 — закрытие, гарантийные талоны, реферальная программа, revisits и аналитика
 
-- **Результат/модули:** unique closure+amendments/as_of balance, REVISIT_REQUIRED parent/child workflow/guarantee policy, no master reopen, все KPI§9.7/definitions/cohorts/technician attribution/sources; Requests/WorkOrders/Payments/Analytics/CRM.
-- **Зависимости:** P09B–P12,Q05/Q07–Q09/Q14/Q15/Q19.
-- **Тесты:**concurrent close one record, unpaid closed debt retained, zero/no-charge evidence, linked revisit не наследует finance/grants автоматически/не двойной count, cancellation reasons, counts/average/cohorts/timezone/refund corrections, no divide zero.
-- **Критерий:** full order cycle работает; «сумма оплат, отмеченных в системе» не «банковская выручка»; warranty text/стоимость только approved; source/criteria consistent with dashboard.
-- **Риски:** дважды считать visits/order/money, бесплатность гарантий без решения, parent завис навечно.
+- **Результат/модули:** unique closure+amendments/as_of balance, автоматический расчёт срока гарантии `6–12 мес` по самой сложной работе из прайса + выпуск неизменяемого **Электронного гарантийного талона** в «Сервисную книжку» и чат ВК/MAX (`D120`), `REVISIT_REQUIRED` parent/child workflow (вход по кнопке *«Обратиться по гарантии»* в талоне), двухрежимная **реферальная программа** (`BONUS_WALLET` / `CASHBACK_PAYOUT`, snapshot при подаче заявки другом, начисление/задача выплаты после закрытия и полной оплаты, подсветка совпадения квартиры для менеджера при `CASHBACK_PAYOUT`, `D123`), все KPI§9.7/definitions/cohorts/technician attribution/sources; Requests/WorkOrders/Payments/Analytics/CRM.
+- **Зависимости:** P09B–P12, Q05/Q07–Q09/Q14/Q15/Q19.
+- **Тесты:** concurrent close one record, unpaid closed debt retained, автоматический подбор гарантии по max-сложности работ, запрет самоприглашения и повторного клиента в рефералке, сохранность обещанного типа награды при переключении тумблера в админке до закрытия заказа, несгораемость накопленных баллов, подсветка совпадения квартиры при `CASHBACK_PAYOUT`, linked revisit не наследует finance/grants автоматически/не двойной count.
+- **Критерий:** full order cycle работает; электронный талон доставляется и доступен по защищённой ссылке; реферальные начисления/выплаты срабатывают строго после закрытия и полной оплаты; «сумма оплат, отмеченных в системе» не «банковская выручка».
+- **Риски:** переключение режима рефералки ломает обещание по уже созданной заявке, двойной счёт гарантийных визитов, зависший parent.
 
 ### P13P — исполнение retention/обезличивания и восстановление ПД
 
