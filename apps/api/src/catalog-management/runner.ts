@@ -111,7 +111,8 @@ function domainFailure(error: unknown): never {
       case 'INVALID_INPUT': throw new BadRequestException();
       case 'NOT_FOUND': throw new NotFoundException();
       case 'STALE_VERSION': throw new HttpException('Precondition Failed', 412);
-      case 'CONFLICT': case 'ARCHIVED': case 'PRICE_NOT_CONFIGURED': throw new ConflictException();
+      case 'CONFLICT': case 'ARCHIVED': case 'PRICE_NOT_CONFIGURED':
+      case 'SCHEMA_UPGRADE_REQUIRED': throw new ConflictException();
       default: throw new InternalServerErrorException();
     }
   }

@@ -7,6 +7,10 @@ export const ITEM_KINDS = Object.freeze(['WORK', 'PART', 'MATERIAL', 'TRAVEL', '
 export type ItemKind = (typeof ITEM_KINDS)[number];
 export const PRICE_VISIBILITIES = Object.freeze(['TECHNICIAN', 'PUBLIC'] as const);
 export type PriceVisibility = (typeof PRICE_VISIBILITIES)[number];
+export const COMPLEXITY_TIERS = Object.freeze(['BASIC', 'STANDARD', 'COMPLEX', 'MAJOR'] as const);
+export type ComplexityTier = (typeof COMPLEXITY_TIERS)[number];
+export const WARRANTY_MODES = Object.freeze(['NONE', 'MONTHS'] as const);
+export type WarrantyMode = (typeof WARRANTY_MODES)[number];
 
 export interface CatalogReceipt {
   readonly id: string;
@@ -43,8 +47,27 @@ export type PublishItemInput = PublishDirectoryInput & {
   readonly technicianVisible: boolean;
   readonly publicVisible: boolean;
 } & (
-  | { readonly kind: 'WORK' | 'DIAGNOSTICS'; readonly durationMinutes: number }
-  | { readonly kind: 'PART' | 'MATERIAL' | 'TRAVEL'; readonly durationMinutes?: never }
+  | {
+      readonly kind: 'WORK';
+      readonly durationMinutes: number;
+      readonly complexityTier?: ComplexityTier | null;
+      readonly warrantyMode?: WarrantyMode;
+      readonly warrantyMonths?: number | null;
+    }
+  | {
+      readonly kind: 'DIAGNOSTICS';
+      readonly durationMinutes: number;
+      readonly complexityTier?: never;
+      readonly warrantyMode?: never;
+      readonly warrantyMonths?: never;
+    }
+  | {
+      readonly kind: 'PART' | 'MATERIAL' | 'TRAVEL';
+      readonly durationMinutes?: never;
+      readonly complexityTier?: never;
+      readonly warrantyMode?: never;
+      readonly warrantyMonths?: never;
+    }
 );
 
 export interface CreateMappingInput {
@@ -126,6 +149,9 @@ export interface ItemRevision extends RevisionMetadata {
   readonly durationMinutes: number | null;
   readonly technicianVisible: boolean;
   readonly publicVisible: boolean;
+  readonly complexityTier: ComplexityTier | null;
+  readonly warrantyMode: WarrantyMode;
+  readonly warrantyMonths: number | null;
 }
 
 export interface FixedPriceRevision {

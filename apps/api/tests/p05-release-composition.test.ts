@@ -43,7 +43,9 @@ const EXCLUDED = [
   'infrastructure/admission/registry', // control-DB launch registry
   'infrastructure/admission/control-contour', // control contour provisioning
   'infrastructure/cloud-witness', // P07-STORE cloud witness client & CRM controller (isolated T only)
+  'staff-notifications/alert-channels-bridge', // STAFF-PWA-CORE T-only MAX bridge (isolated T only)
   'bootstrap/t-main', // the T bootstrap entry point that mounts that subtree
+  'bootstrap/t-worker', // the T worker bootstrap entry point (isolated T only)
 ] as const;
 const EXCLUDED_DIRECTORIES = new Set([
   'form-session',
@@ -54,6 +56,7 @@ const EXCLUDED_DIRECTORIES = new Set([
   'contact-tasks',
   'files/client-files',
   'infrastructure/cloud-witness',
+  'staff-notifications/alert-channels-bridge',
 ]);
 
 /** The canonical P05 route surface, derived from the shared contract (16 routes). */

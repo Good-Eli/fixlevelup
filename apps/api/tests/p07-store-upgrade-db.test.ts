@@ -52,6 +52,8 @@ const HEAD = '20261207000100_p07_cloud_event_witness';
  * schema; the `043` artifacts are still proved absent before the upgrade.
  */
 const ADAPTER_HEAD = '20261208000100_p07_channel_adapter_runtime';
+const STAFF_PWA_HEAD = '20261209000100_staff_pwa_core';
+const P04_EXT_HEAD = '20261210000100_p04_ext_warranty_markup_referral';
 const SEED_REVISION = '00000000-0000-4000-8000-000000000431';
 /** The second revision the round trip must carry, so `active_generation > 1`. */
 const SECOND_REVISION = '00000000-0000-4000-8000-000000000432';
@@ -432,8 +434,8 @@ p07DatabaseIntegration('P07-STORE 043 upgrade from a populated 042 and archive r
 
   afterAll(async () => { await upgrade.close(); }, 60_000);
 
-  it('applies exactly migrations 043 and 044 on top of the populated 042 schema', () => {
-    expect(applied).toEqual([HEAD, ADAPTER_HEAD]);
+  it('applies migrations 043..046 on top of the populated 042 schema', () => {
+    expect(applied).toEqual([HEAD, ADAPTER_HEAD, STAFF_PWA_HEAD, P04_EXT_HEAD]);
     // 043 really was absent before the upgrade: no table, no function, no seed row.
     expect(beforeInventory.tables).toEqual([]);
     expect(beforeInventory.functions).toEqual([]);
@@ -452,9 +454,10 @@ p07DatabaseIntegration('P07-STORE 043 upgrade from a populated 042 and archive r
     expect(afterInventory.functions).toEqual([...FUNCTIONS].map((name) => `foundation.${name}()`).sort());
     // Nothing else appeared in the 043 namespace: 043 owns exactly five relations and six
     // functions. The same `continueChain()` call also applies 044 (six relations and ten
-    // functions), so the TOTAL counts grow by the sum of both slices.
-    expect(afterInventory.tableCount).toBe(beforeInventory.tableCount + 5 + 6);
-    expect(afterInventory.functionCount).toBe(beforeInventory.functionCount + 6 + 10);
+    // functions), 045 (five relations and six new functions) and 046 (column deltas only),
+    // so the TOTAL counts grow by the sum of the chain.
+    expect(afterInventory.tableCount).toBe(beforeInventory.tableCount + 5 + 6 + 5);
+    expect(afterInventory.functionCount).toBe(beforeInventory.functionCount + 6 + 10 + 6);
   });
 
   it('seeds the two cloud.witness.* catalogue rows on SYSTEM ADMIN at GLOBAL only', () => {
@@ -516,21 +519,35 @@ p07DatabaseIntegration('P07-STORE 043 upgrade from a populated 042 and archive r
     expect(afterRows.staff).toEqual(beforeRows.staff);
     expect(afterRows.roles).toEqual(beforeRows.roles);
     expect(afterRows.auditLogs).toEqual(beforeRows.auditLogs);
-    // The catalogue grows by exactly the two cloud.witness.* rows; every old row survives.
+    // The catalogue grows by 043 (`cloud.witness.*`) and 045 (`staff.*`); every old row survives.
     const beforeCodes = new Set(beforeRows.permissions.map((row) => row.code));
     const addedPermissions = afterRows.permissions.filter((row) => !beforeCodes.has(row.code));
-    expect(addedPermissions.map((row) => row.code)).toEqual(['cloud.witness.manage', 'cloud.witness.read']);
+    expect(addedPermissions.map((row) => row.code)).toEqual([
+      'cloud.witness.manage',
+      'cloud.witness.read',
+      'staff.credentials.manage',
+      'staff.self.alertchannels.manage',
+      'staff.self.push.manage',
+    ]);
     expect(afterRows.permissions.filter((row) => beforeCodes.has(row.code))).toEqual(beforeRows.permissions);
-    // The grant table grows by exactly the two SYSTEM ADMIN GLOBAL rows; the
-    // representative CUSTOM-role grant and every other pre-existing grant survive.
+    // The grant table grows by the two SYSTEM ADMIN GLOBAL `cloud.witness.*` rows plus the
+    // seven `045` (`staff.credentials.manage` on ADMIN + `staff.self.*` on system roles);
+    // the representative CUSTOM-role grant and every other pre-existing grant survive.
     const grantKey = (row: RolePermissionRowSnapshot): string => `${row.role_id}:${row.permission_code}`;
     const beforeGrants = new Set(beforeRows.rolePermissions.map(grantKey));
     const addedGrants = afterRows.rolePermissions.filter((row) => !beforeGrants.has(grantKey(row)));
-    expect(addedGrants).toHaveLength(2);
-    expect(addedGrants.map((row) => row.permission_code).sort()).toEqual(['cloud.witness.manage', 'cloud.witness.read']);
-    for (const row of addedGrants) {
+    expect(addedGrants).toHaveLength(9);
+    const addedWitnessGrants = addedGrants.filter((row) => row.permission_code.startsWith('cloud.witness.'));
+    expect(addedWitnessGrants.map((row) => row.permission_code).sort()).toEqual(['cloud.witness.manage', 'cloud.witness.read']);
+    for (const row of addedWitnessGrants) {
       expect(row).toMatchObject({ role_id: adminRoleId, scope_type: 'GLOBAL', enabled: true });
     }
+    expect(addedGrants.filter((row) => row.permission_code === 'staff.credentials.manage')).toEqual([
+      { role_id: adminRoleId, permission_code: 'staff.credentials.manage', scope_type: 'GLOBAL', enabled: true },
+    ]);
+    const addedSelfGrants = addedGrants.filter((row) => row.permission_code.startsWith('staff.self.'));
+    expect(addedSelfGrants).toHaveLength(6);
+    expect(addedSelfGrants.every((row) => row.scope_type === 'SELF' && row.enabled && row.role_id !== customRoleId)).toBe(true);
     expect(afterRows.rolePermissions.filter((row) => beforeGrants.has(grantKey(row))))
       .toEqual(beforeRows.rolePermissions);
     expect(afterRows.rolePermissions.some((row) => row.role_id === customRoleId

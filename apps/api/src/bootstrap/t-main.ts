@@ -34,6 +34,23 @@ import { RevocationReconciler, RevocationRuntimeGate } from '../history/revocati
 import {
   cloudWitnessModule, createCloudWitnessRuntime, createDeferredCloudWitnessAuthorization,
 } from '../infrastructure/cloud-witness/t-composition.js';
+import { createMaxTCompositionModule } from '../channels/max/index.js';
+import { createVkTCompositionModule } from '../channels/vk/index.js';
+import { ChannelAdminModule, createDeferredChannelAdminAuthorization } from '../channels/admin/channel-admin.module.js';
+import { createChannelOfferPorts } from '../channels/admin/ports.js';
+import type { ChannelEnvironment } from '../channels/admin/types.js';
+import {
+  assertLiveTlsPreflight,
+  createConnectionSecretProvider,
+  loadLiveLegalDocumentsForDigest,
+} from '../channels/live/index.js';
+import { assertQ182TextsDigest } from '../notifications/production-templates.js';
+import {
+  createMaxAlertChannelBindingPort,
+  createStaffAlertBridgeTModule,
+  loadMaxAlertConnectionsFromEnv,
+  tryConsumeStaffAlertLinkFromMax,
+} from '../staff-notifications/alert-channels-bridge/max-alert-bridge.js';
 import { CloudWitnessOperationError } from '../infrastructure/cloud-witness/errors.js';
 import type { WitnessCredential } from '../infrastructure/cloud-witness/composition.js';
 import { CLOUD_WITNESS_PROFILE_CODES } from '../infrastructure/cloud-witness/config.js';
@@ -247,6 +264,7 @@ try {
     // and the next `appendDeletionEvent` performs the idempotent catch-up that repairs it.
     logger.event('cloud_witness_unavailable');
   }
+  const revocationGate = new RevocationRuntimeGate();
   if (!verdict.blocked) {
     const mergedHistory = await runtime.restore.mergedHistory();
     const witnessed = mergedHistory.clientFileHistory;
@@ -263,7 +281,7 @@ try {
     // Validate the deletion ledger before reconciliation marks runtime ready. A local-ahead
     // publication remains retryable, while a missing or divergent local prefix requires restore.
     await new RevocationReconciler().reconcile(pool, runtime.revocationJournal,
-      new RevocationRuntimeGate(), {
+      revocationGate, {
         witness: {
           chain: () => runtime.restore.chain(),
           journal: () => Promise.resolve(mergedHistory.revocationJournal),
@@ -273,11 +291,81 @@ try {
   const witness = cloudWitnessModule(runtime, {
     authorizationService: witnessAuthorization, webAuthConfig: webAuth,
   });
-  const app = await createApi(config, logger, database, webAuth, telegramAuth, processAuthorization, [witness]);
+  const rawChannelEnv = process.env['FIXLEVELUP_CHANNEL_ENVIRONMENT']?.trim();
+  let channelEnvironment: ChannelEnvironment = 'SYNTHETIC';
+  if (rawChannelEnv !== undefined && rawChannelEnv.length > 0) {
+    if (rawChannelEnv !== 'SYNTHETIC' && rawChannelEnv !== 'LIVE') {
+      throw new Error('Invalid FIXLEVELUP_CHANNEL_ENVIRONMENT: expected SYNTHETIC or LIVE');
+    }
+    channelEnvironment = rawChannelEnv;
+  } else if (process.env['NODE_ENV'] === 'production') {
+    throw new Error('FIXLEVELUP_CHANNEL_ENVIRONMENT is required when NODE_ENV=production');
+  }
+  if (channelEnvironment === 'LIVE') {
+    assertLiveTlsPreflight({ env: process.env });
+    const legalClient = await pool.connect();
+    try {
+      const legalDocs = await loadLiveLegalDocumentsForDigest(legalClient);
+      assertQ182TextsDigest(process.env['FIXLEVELUP_Q18_2_TEXTS_DIGEST'], legalDocs);
+    } finally {
+      legalClient.release();
+    }
+  }
+  const channelOfferPorts = createChannelOfferPorts({ environment: channelEnvironment });
+  const channelSecretProvider = createConnectionSecretProvider({ env: process.env });
+  const channelAdminAuthorization = createDeferredChannelAdminAuthorization();
+  const channelAdmin = ChannelAdminModule.register({
+    authorizationService: channelAdminAuthorization,
+    webAuthConfig: webAuth,
+    pool,
+    env: process.env,
+    config: { environment: channelEnvironment, composition: 'T' },
+  });
+  const maxAlertConnections = loadMaxAlertConnectionsFromEnv(process.env);
+  const staffAlertBridge = createStaffAlertBridgeTModule(createMaxAlertChannelBindingPort(maxAlertConnections));
+  const maxChannel = createMaxTCompositionModule({
+    pool,
+    revocationGate,
+    revocationJournal: runtime.revocationJournal,
+    clientFileLedger: runtime.clientFileLedger,
+    logger,
+    env: process.env,
+    offerPorts: channelOfferPorts,
+    secretProvider: channelSecretProvider,
+    overrides: {
+      onStaffAlertLinkCode: (req) => tryConsumeStaffAlertLinkFromMax(pool, {
+        connectionId: req.connectionId,
+        externalSubject: req.subject,
+        text: req.text,
+        sendReply: req.sendReply,
+      }),
+    },
+  });
+  const vkChannel = createVkTCompositionModule({
+    pool,
+    env: process.env,
+    logger,
+    offerPorts: {
+      revocationGate,
+      revocationJournal: runtime.revocationJournal,
+      clientFileLedger: runtime.clientFileLedger,
+    },
+    secretProvider: channelSecretProvider,
+  });
+  const app = await createApi(
+    config,
+    logger,
+    database,
+    webAuth,
+    telegramAuth,
+    processAuthorization,
+    [witness, maxChannel, vkChannel, channelAdmin, staffAlertBridge],
+  );
   // Bind the REAL container authority the rest of the CRM uses (§4.3:244). `AuthorizationResources`
   // is the root-module provider that owns it; resolving the provider (not a fresh instance) keeps
-  // ONE authorization pool and ONE `withCloudWitness` policy for the whole process.
+  // ONE authorization pool and ONE `withCloudWitness` / `withChannelAdmin` policy for the whole process.
   witnessAuthorization.bind(app.get(AuthorizationResources).service);
+  channelAdminAuthorization.bind(app.get(AuthorizationResources).service);
   // The pools this process OWNS are released on shutdown AFTER `app.close()` drains HTTP:
   // neither the witness runtime nor the Nest container created them, so their lifetime is this
   // bootstrap's.

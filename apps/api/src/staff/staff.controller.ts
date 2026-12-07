@@ -8,6 +8,7 @@ import { StaffTelegramAuthGuard } from '../authz/telegram-auth.guard.js';
 import { RequireCapability } from '../authz/require-capability.decorator.js';
 import { authFailure, expectedVersion, mutation, proof, readOrigin, uuid } from '../authz/rbac-http.js';
 import type { RbacRequest } from '../authz/rbac-http.js';
+import { problemHttpException } from '../runtime/problem.filter.js';
 import { displayName } from './staff-policy.js';
 import { StaffService } from './staff.service.js';
 
@@ -35,7 +36,7 @@ function selfTarget(req: RbacRequest) {
  * neither the channel nor inherited route metadata implies an RBAC permission. */
 @Injectable()
 abstract class StaffHttpAdapter {
-  constructor(@Inject(StaffService) private readonly staff: StaffService, @Inject(WEB_AUTH_HTTP_CONFIG) private readonly config: WebAuthHttpConfig) {}
+  constructor(@Inject(StaffService) protected readonly staff: StaffService, @Inject(WEB_AUTH_HTTP_CONFIG) protected readonly config: WebAuthHttpConfig) {}
 
   @Get() @RequireCapability('staff.read') @Header('Cache-Control', 'no-store')
   async list(@Req() req: RbacRequest) {
@@ -90,9 +91,65 @@ abstract class StaffHttpAdapter {
   }
 }
 
+function credentialsBody(body: unknown) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw problemHttpException(400, 'INVALID_INPUT');
+  }
+  const obj = body as Record<string, unknown>;
+  const allowed = new Set(['mode', 'login', 'password', 'generatePassword', 'mustChangePassword', 'reason']);
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) { throw problemHttpException(400, 'INVALID_INPUT'); }
+  }
+  const mode = obj['mode'];
+  if (mode !== 'PROVISION' && mode !== 'RESET_PASSWORD') { throw problemHttpException(400, 'INVALID_INPUT'); }
+  const reason = obj['reason'];
+  if (typeof reason !== 'string') { throw problemHttpException(400, 'INVALID_INPUT'); }
+  const login = obj['login'];
+  if (login !== undefined && typeof login !== 'string') { throw problemHttpException(400, 'INVALID_INPUT'); }
+  const password = obj['password'];
+  if (password !== undefined && typeof password !== 'string') { throw problemHttpException(400, 'INVALID_INPUT'); }
+  const generatePassword = obj['generatePassword'];
+  if (generatePassword !== undefined && typeof generatePassword !== 'boolean') { throw problemHttpException(400, 'INVALID_INPUT'); }
+  const mustChangePassword = obj['mustChangePassword'];
+  if (mustChangePassword !== undefined && typeof mustChangePassword !== 'boolean') { throw problemHttpException(400, 'INVALID_INPUT'); }
+  return {
+    mode,
+    ...(login !== undefined ? { login } : {}),
+    ...(password !== undefined ? { password } : {}),
+    ...(generatePassword !== undefined ? { generatePassword } : {}),
+    ...(mustChangePassword !== undefined ? { mustChangePassword } : {}),
+    reason,
+  } as const;
+}
+
 @Controller('api/v1/staff')
 @UseGuards(StaffWebAuthGuard)
-export class StaffController extends StaffHttpAdapter {}
+export class StaffController extends StaffHttpAdapter {
+  @Post(':id/web-credentials') @RequireCapability('staff.credentials.manage') @Header('Cache-Control', 'no-store')
+  async provisionWebCredentials(@Req() req: RbacRequest, @Param('id') id: string, @Res({ passthrough: true }) res: ServerResponse) {
+    mutation(req, this.config);
+    const input = credentialsBody(req.body);
+    const result = await this.staff.provisionWebCredentials(proof(req), uuid(id), expectedVersion(req, 'staff'), input).catch(authFailure);
+    res.statusCode = result.created ? 201 : 200;
+    const payload = {
+      staffId: result.staffId,
+      login: result.login,
+      ...(result.generatedPassword !== undefined ? { generatedPassword: result.generatedPassword } : {}),
+      mustChangePassword: result.mustChangePassword,
+      authVersion: result.authVersion,
+      version: result.version,
+    };
+    return staffResult(res, payload);
+  }
+
+  @Post(':id/sessions/revoke') @HttpCode(200) @RequireCapability('staff.credentials.manage') @Header('Cache-Control', 'no-store')
+  async revokeSessions(@Req() req: RbacRequest, @Param('id') id: string, @Res({ passthrough: true }) res: ServerResponse) {
+    mutation(req, this.config);
+    const fields = bodyFields(req.body, ['reason']);
+    const result = await this.staff.revokeAllSessions(proof(req), uuid(id), expectedVersion(req, 'staff'), fields['reason'] ?? '').catch(authFailure);
+    return staffResult(res, result);
+  }
+}
 
 @Controller('api/v1/telegram/staff')
 @UseGuards(StaffTelegramAuthGuard)

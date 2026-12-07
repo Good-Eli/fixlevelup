@@ -32,7 +32,7 @@
 import type { PoolClient } from 'pg';
 
 /** Purpose vocabulary is closed: a consent for one purpose never authorizes another. */
-export const LEGAL_PURPOSES = ['REQUEST_PROCESSING', 'ADDRESS_COVERAGE', 'MARKETING'] as const;
+export const LEGAL_PURPOSES = ['REQUEST_PROCESSING', 'ADDRESS_COVERAGE', 'MARKETING', 'CROSS_CHANNEL_IDENTITY'] as const;
 export type LegalPurpose = (typeof LEGAL_PURPOSES)[number];
 
 /** A purpose can carry a policy and the actual consent form as separate documents. */

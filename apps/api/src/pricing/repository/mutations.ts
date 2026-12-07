@@ -1,9 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import { p046Columns } from '../../catalog/columns.js';
+import type { P046Columns } from '../../catalog/columns.js';
 import type { CatalogClient, CatalogReceipt } from '../../catalog/contracts.js';
 import { categoryRef, nextVersion, wrote } from '../../catalog/records.js';
 import { mutate } from '../../catalog/transaction.js';
-import { amountMinor, choice, currency, expectedVersion, flag, integer, optionalText, optionalUuid, record, refuse, slug, text, uuid } from '../../catalog/validation.js';
+import {
+  CatalogError, amountMinor, choice, currency, expectedVersion, flag, integer, optionalText, optionalUuid, record, refuse, slug, text, uuid,
+} from '../../catalog/validation.js';
+import type { ItemRoundingStepMinor, ReferralRewardMode, ReferralSameAddressPolicy } from '../engine/index.js';
 import { p044Columns } from './columns.js';
+import type { P044Columns } from './columns.js';
 import {
   BODY_KEYS, CLOCK, CLOSE_KEYS, SCHEDULE_KEYS, closeKey, lockCity, pricingAudit, revision, scheduleBody, scheduleKey, writeSchedule,
 } from './write-support.js';
@@ -12,6 +18,13 @@ import type { CloseTarget, NewVersion, ScheduleBody, ScheduleKey } from './write
 export const RULE_KINDS = Object.freeze(['EVENING', 'NIGHT', 'EXPRESS', 'SURCHARGE', 'DISCOUNT'] as const);
 export const RULE_BASES = Object.freeze(['WORKS', 'WORKS_AND_PARTS', 'ORDER_BASE'] as const);
 export const ROUNDING_MODES = Object.freeze(['HALF_UP', 'DOWN'] as const);
+export const ITEM_ROUNDING_STEPS = Object.freeze(['1', '100', '500', '1000', '5000', '10000', '50000'] as const);
+export const REFERRAL_REWARD_MODES = Object.freeze(['BONUS_WALLET', 'CASHBACK_PAYOUT'] as const);
+export const REFERRAL_SAME_ADDRESS_POLICIES = Object.freeze([
+  'WALLET_FREE_CASHBACK_REVIEW',
+  'ALLOW_BOTH',
+  'FORCE_WALLET_ON_MATCH',
+] as const);
 type RuleKind = (typeof RULE_KINDS)[number];
 type TemporalKind = Extract<RuleKind, 'EVENING' | 'NIGHT'>;
 type RuleBase = (typeof RULE_BASES)[number];
@@ -32,8 +45,30 @@ export type RuleBody = RuleDetails & (
   | { readonly method: 'FIXED'; readonly fixedMinor: string; readonly rateBps?: null }
   | { readonly method: 'RATE'; readonly fixedMinor?: null; readonly rateBps: number }
 ) & (
-  | { readonly kind: TemporalKind; readonly startMinute: number; readonly endMinute: number; readonly wrapsMidnight: boolean }
-  | { readonly kind: Exclude<RuleKind, TemporalKind>; readonly startMinute?: null; readonly endMinute?: null; readonly wrapsMidnight?: null }
+  | {
+      readonly kind: TemporalKind;
+      readonly startMinute: number;
+      readonly endMinute: number;
+      readonly wrapsMidnight: boolean;
+      readonly showcaseButtonEnabled?: never;
+      readonly showcaseButtonOrder?: never;
+    }
+  | {
+      readonly kind: 'EXPRESS' | 'SURCHARGE';
+      readonly startMinute?: null;
+      readonly endMinute?: null;
+      readonly wrapsMidnight?: null;
+      readonly showcaseButtonEnabled?: never;
+      readonly showcaseButtonOrder?: never;
+    }
+  | {
+      readonly kind: 'DISCOUNT';
+      readonly startMinute?: null;
+      readonly endMinute?: null;
+      readonly wrapsMidnight?: null;
+      readonly showcaseButtonEnabled?: boolean;
+      readonly showcaseButtonOrder?: number | null;
+    }
 );
 export type PublishRuleInput = RuleKey & RuleBody & ScheduleBody;
 export type CloseRuleInput = RuleKey & CloseTarget;
@@ -48,9 +83,33 @@ export interface PolicyBody {
   readonly compatibilities: readonly { readonly leftRuleId: string; readonly rightRuleId: string }[];
   /** `D114` minutes until a visit slot counts as `⚡ ЭКСПРЕСС`; `120` when omitted. */
   readonly expressThresholdMinutes?: number;
+  readonly warrantyMinMonths?: number | null;
+  readonly warrantyMaxMonths?: number | null;
+  readonly maxMasterMarkupBps?: number;
+  readonly itemRoundingStepMinor?: ItemRoundingStepMinor;
+  readonly referralEnabled?: boolean;
+  readonly referralRewardMode?: ReferralRewardMode;
+  readonly referralFriendDiscountMinor?: string;
+  readonly referralReferrerRewardMinor?: string;
+  readonly referralSameAddressPolicy?: ReferralSameAddressPolicy;
 }
-interface ParsedPolicyBody extends Omit<PolicyBody, 'expressThresholdMinutes'> {
+interface ParsedPolicyBody extends Omit<
+  PolicyBody,
+  | 'expressThresholdMinutes' | 'warrantyMinMonths' | 'warrantyMaxMonths'
+  | 'maxMasterMarkupBps' | 'itemRoundingStepMinor' | 'referralEnabled'
+  | 'referralRewardMode' | 'referralFriendDiscountMinor' | 'referralReferrerRewardMinor'
+  | 'referralSameAddressPolicy'
+> {
   readonly expressThresholdMinutes: number;
+  readonly warrantyMinMonths: number | null;
+  readonly warrantyMaxMonths: number | null;
+  readonly maxMasterMarkupBps: number;
+  readonly itemRoundingStepMinor: ItemRoundingStepMinor;
+  readonly referralEnabled: boolean;
+  readonly referralRewardMode: ReferralRewardMode;
+  readonly referralFriendDiscountMinor: string;
+  readonly referralReferrerRewardMinor: string;
+  readonly referralSameAddressPolicy: ReferralSameAddressPolicy;
 }
 export type PublishPolicyInput = ScheduleKey & PolicyBody & ScheduleBody;
 export type ClosePolicyInput = ScheduleKey & CloseTarget;
@@ -77,9 +136,11 @@ export type CloseEstimateInput = EstimateKey & CloseTarget;
 export type ReplaceEstimateInput = CloseEstimateInput & EstimateBody & Omit<ScheduleBody, 'validFrom'>;
 
 const RULE_FIELDS = ['kind','title','method','base','currency','fixedMinor','rateBps','minBase','maxBase','minDelta','maxDelta',
-  'startMinute','endMinute','wrapsMidnight','categoryIds'] as const;
+  'startMinute','endMinute','wrapsMidnight','categoryIds','showcaseButtonEnabled','showcaseButtonOrder'] as const;
 const POLICY_FIELDS = ['currency','taxDisplay','roundingMode','units','maxManualDeltaMinor','priorities','compatibilities',
-  'expressThresholdMinutes'] as const;
+  'expressThresholdMinutes','warrantyMinMonths','warrantyMaxMonths','maxMasterMarkupBps','itemRoundingStepMinor',
+  'referralEnabled','referralRewardMode','referralFriendDiscountMinor','referralReferrerRewardMinor',
+  'referralSameAddressPolicy'] as const;
 const ESTIMATE_FIELDS = ['title','currency','minMinor','maxMinor','conditions','disclaimer'] as const;
 type ScheduleMode = 'publish' | 'replace' | 'close';
 
@@ -173,7 +234,21 @@ function ruleBody(dto: Record<string, unknown>) {
   ordered(minBase,maxBase,'baseBounds'); ordered(minDelta,maxDelta,'deltaBounds');
   const categoryIds = boundedArray(dto['categoryIds'],32,'categoryIds').map(id => uuid(id,'categoryId')).sort();
   requireDistinct(categoryIds,'categoryIds');
+  let showcaseButtonEnabled = false;
+  let showcaseButtonOrder: number | null = null;
+  if (kind === 'DISCOUNT') {
+    showcaseButtonEnabled = dto['showcaseButtonEnabled'] === undefined
+      ? false : flag(dto['showcaseButtonEnabled'], 'showcaseButtonEnabled');
+    showcaseButtonOrder = showcaseButtonEnabled
+      ? integer(dto['showcaseButtonOrder'], 0, 99, 'showcaseButtonOrder')
+      : dto['showcaseButtonOrder'] === undefined || dto['showcaseButtonOrder'] === null
+        ? null : refuse('INVALID_INPUT', 'showcaseButtonOrder');
+  } else {
+    if ('showcaseButtonEnabled' in dto) { refuse('INVALID_INPUT', 'showcaseButtonEnabled'); }
+    if ('showcaseButtonOrder' in dto) { refuse('INVALID_INPUT', 'showcaseButtonOrder'); }
+  }
   return {kind,method,fixedMinor,rateBps,startMinute,endMinute,wrapsMidnight,minBase,maxBase,minDelta,maxDelta,categoryIds,
+    showcaseButtonEnabled,showcaseButtonOrder,
     title:text(dto['title'],160,'title'), base:choice(dto['base'],RULE_BASES,'base'), currency:currency(dto['currency'])};
 }
 
@@ -190,13 +265,22 @@ async function changeRule(client: CatalogClient, reviewedBy: string, input: unkn
   const end = mode === 'publish' ? null : closeKey(dto);
   if (mode === 'close') {return writeSchedule(client,actor,'rule',ruleId,key,end,null,notPublishing);}
   const schedule = scheduleBody(dto,end?.at), body = ruleBody(dto);
+  let cols046: P046Columns | undefined;
   return writeSchedule(client,actor,'rule',ruleId,key,end,{schedule, insert: async (v) => {
-    wrote((await client.query(`INSERT INTO foundation.price_rule_versions(id,series_id,city_id,city_version_id,version,
-      source_ref,reviewed_by,valid_from,valid_until,rule_id,kind,title,method,base,currency,fixed_minor,rate_bps,min_base,max_base,
-      min_delta,max_delta,start_minute,end_minute,wraps_midnight,scope_count)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
-    [...versionParameters(v,key,schedule,actor),ruleId,body.kind,body.title,body.method,body.base,body.currency,body.fixedMinor,
-      body.rateBps,body.minBase,body.maxBase,body.minDelta,body.maxDelta,body.startMinute,body.endMinute,body.wrapsMidnight,body.categoryIds.length])).rowCount);
+    const baseValues = [
+      ...versionParameters(v,key,schedule,actor),ruleId,body.kind,body.title,body.method,body.base,body.currency,body.fixedMinor,
+      body.rateBps,body.minBase,body.maxBase,body.minDelta,body.maxDelta,body.startMinute,body.endMinute,body.wrapsMidnight,body.categoryIds.length,
+    ];
+    wrote((await client.query(cols046?.ruleShowcase
+      ? `INSERT INTO foundation.price_rule_versions(id,series_id,city_id,city_version_id,version,
+        source_ref,reviewed_by,valid_from,valid_until,rule_id,kind,title,method,base,currency,fixed_minor,rate_bps,min_base,max_base,
+        min_delta,max_delta,start_minute,end_minute,wraps_midnight,scope_count,showcase_button_enabled,showcase_button_order)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`
+      : `INSERT INTO foundation.price_rule_versions(id,series_id,city_id,city_version_id,version,
+        source_ref,reviewed_by,valid_from,valid_until,rule_id,kind,title,method,base,currency,fixed_minor,rate_bps,min_base,max_base,
+        min_delta,max_delta,start_minute,end_minute,wraps_midnight,scope_count)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
+    cols046?.ruleShowcase ? [...baseValues, body.showcaseButtonEnabled, body.showcaseButtonOrder] : baseValues)).rowCount);
     if (body.categoryIds.length) {
       const { rowCount } = await client.query(`INSERT INTO foundation.price_rule_scopes(rule_version_id,category_id)
         SELECT $1,n FROM unnest($2::uuid[]) n`, [v.id,body.categoryIds]);
@@ -207,6 +291,10 @@ async function changeRule(client: CatalogClient, reviewedBy: string, input: unkn
     if (existing.archived) {refuse('ARCHIVED','ruleId');}
     if (existing.kind !== body.kind) {refuse('CONFLICT','kind');}
     for (const id of body.categoryIds) {await categoryRef(client,id,true);}
+    cols046 = await p046Columns(client);
+    if (!cols046.ruleShowcase && (body.showcaseButtonEnabled || body.showcaseButtonOrder !== null)) {
+      throw new CatalogError('SCHEMA_UPGRADE_REQUIRED');
+    }
   });
 }
 
@@ -246,9 +334,50 @@ function policyBody(dto: Record<string, unknown>): ParsedPolicyBody {
   requireDistinct(compatibilities.map(p=>`${p.leftRuleId}:${p.rightRuleId}`),'compatibilities');
   const expressThresholdMinutes = dto['expressThresholdMinutes'] === undefined
     ? 120 : integer(dto['expressThresholdMinutes'],15,1440,'expressThresholdMinutes');
+  const warrantyMinMonths = dto['warrantyMinMonths'] === undefined || dto['warrantyMinMonths'] === null
+    ? null : integer(dto['warrantyMinMonths'], 1, 60, 'warrantyMinMonths');
+  const warrantyMaxMonths = dto['warrantyMaxMonths'] === undefined || dto['warrantyMaxMonths'] === null
+    ? null : integer(dto['warrantyMaxMonths'], 1, 60, 'warrantyMaxMonths');
+  if ((warrantyMinMonths === null) !== (warrantyMaxMonths === null)
+      || (warrantyMinMonths !== null && warrantyMaxMonths !== null && warrantyMinMonths > warrantyMaxMonths)) {
+    refuse('INVALID_INPUT', 'warrantyCorridor');
+  }
+  const maxMasterMarkupBps = dto['maxMasterMarkupBps'] === undefined
+    ? 0 : integer(dto['maxMasterMarkupBps'], 0, 10_000, 'maxMasterMarkupBps');
+  const itemRoundingStepMinor = dto['itemRoundingStepMinor'] === undefined
+    ? '1' : choice(dto['itemRoundingStepMinor'], ITEM_ROUNDING_STEPS, 'itemRoundingStepMinor');
+  const referralEnabled = dto['referralEnabled'] === undefined
+    ? false : flag(dto['referralEnabled'], 'referralEnabled');
+  const referralRewardMode = dto['referralRewardMode'] === undefined
+    ? 'BONUS_WALLET' : choice(dto['referralRewardMode'], REFERRAL_REWARD_MODES, 'referralRewardMode');
+  const referralFriendDiscountMinor = dto['referralFriendDiscountMinor'] === undefined
+    ? '0' : amountMinor(dto['referralFriendDiscountMinor']);
+  const referralReferrerRewardMinor = dto['referralReferrerRewardMinor'] === undefined
+    ? '0' : amountMinor(dto['referralReferrerRewardMinor']);
+  const referralSameAddressPolicy = dto['referralSameAddressPolicy'] === undefined
+    ? 'WALLET_FREE_CASHBACK_REVIEW'
+    : choice(dto['referralSameAddressPolicy'], REFERRAL_SAME_ADDRESS_POLICIES, 'referralSameAddressPolicy');
+  if (referralEnabled && BigInt(referralFriendDiscountMinor) === 0n && BigInt(referralReferrerRewardMinor) === 0n) {
+    refuse('INVALID_INPUT', 'referralEnabled');
+  }
   return {currency:currency(dto['currency']), taxDisplay:text(dto['taxDisplay'],200,'taxDisplay'),
     roundingMode:choice(dto['roundingMode'],ROUNDING_MODES,'roundingMode'), units,
-    maxManualDeltaMinor:amountMinor(dto['maxManualDeltaMinor']), priorities,compatibilities, expressThresholdMinutes};
+    maxManualDeltaMinor:amountMinor(dto['maxManualDeltaMinor']), priorities,compatibilities, expressThresholdMinutes,
+    warrantyMinMonths, warrantyMaxMonths, maxMasterMarkupBps, itemRoundingStepMinor,
+    referralEnabled, referralRewardMode, referralFriendDiscountMinor, referralReferrerRewardMinor,
+    referralSameAddressPolicy};
+}
+
+function hasNonDefaultPolicyExt(body: ParsedPolicyBody): boolean {
+  return body.warrantyMinMonths !== null
+    || body.warrantyMaxMonths !== null
+    || body.maxMasterMarkupBps !== 0
+    || body.itemRoundingStepMinor !== '1'
+    || body.referralEnabled
+    || body.referralRewardMode !== 'BONUS_WALLET'
+    || body.referralFriendDiscountMinor !== '0'
+    || body.referralReferrerRewardMinor !== '0'
+    || body.referralSameAddressPolicy !== 'WALLET_FREE_CASHBACK_REVIEW';
 }
 
 async function changePolicy(client: CatalogClient, reviewedBy: string, input: unknown, mode: ScheduleMode) {
@@ -256,22 +385,42 @@ async function changePolicy(client: CatalogClient, reviewedBy: string, input: un
   const key = scheduleKey(dto,mode==='publish'), end = mode==='publish' ? null : closeKey(dto);
   if (mode === 'close') {return writeSchedule(client,actor,'policy',null,key,end,null,notPublishing);}
   const schedule = scheduleBody(dto,end?.at), body = policyBody(dto);
-  // `express_threshold_minutes` is an additive `044` column (D114); on a pre-`044`
-  // database the policy keeps the documented `120` default from its DTO projection.
-  const columns = await p044Columns(client);
+  let cols044: P044Columns | undefined;
+  let cols046: P046Columns | undefined;
   return writeSchedule(client,actor,'policy',null,key,end,{schedule,insert:async(v) => {
-    const values = [...versionParameters(v,key,schedule,actor),body.currency,body.taxDisplay,body.roundingMode,JSON.stringify(body.units),
+    const baseValues = [...versionParameters(v,key,schedule,actor),body.currency,body.taxDisplay,body.roundingMode,JSON.stringify(body.units),
       body.maxManualDeltaMinor,body.priorities.length,body.compatibilities.length];
-    wrote((await client.query(columns.policyExpressThresholdMinutes
-      ? `INSERT INTO foundation.pricing_policy_versions(id,series_id,city_id,city_version_id,version,
-        source_ref,reviewed_by,valid_from,valid_until,currency,tax_display,rounding_mode,units,max_manual_delta_minor,priority_count,
-        compatibility_count,express_threshold_minutes)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17)`
-      : `INSERT INTO foundation.pricing_policy_versions(id,series_id,city_id,city_version_id,version,
-        source_ref,reviewed_by,valid_from,valid_until,currency,tax_display,rounding_mode,units,max_manual_delta_minor,priority_count,
-        compatibility_count)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16)`,
-    columns.policyExpressThresholdMinutes ? [...values, body.expressThresholdMinutes] : values)).rowCount);
+    const extraCols: string[] = [];
+    const extraVals: (string | number | boolean | null)[] = [];
+    // `express_threshold_minutes` is an additive `044` column (D114); on a pre-`044`
+    // database the policy keeps the documented `120` default from its DTO projection.
+    if (cols044?.policyExpressThresholdMinutes) {
+      extraCols.push('express_threshold_minutes');
+      extraVals.push(body.expressThresholdMinutes);
+    }
+    if (cols046?.policyP04Ext) {
+      extraCols.push(
+        'warranty_min_months','warranty_max_months','max_master_markup_bps','item_rounding_step_minor',
+        'referral_enabled','referral_reward_mode','referral_friend_discount_minor',
+        'referral_referrer_reward_minor','referral_same_address_policy',
+      );
+      extraVals.push(
+        body.warrantyMinMonths, body.warrantyMaxMonths, body.maxMasterMarkupBps, body.itemRoundingStepMinor,
+        body.referralEnabled, body.referralRewardMode, body.referralFriendDiscountMinor,
+        body.referralReferrerRewardMinor, body.referralSameAddressPolicy,
+      );
+    }
+    const placeholders = [
+      '$1','$2','$3','$4','$5','$6','$7','$8','$9','$10','$11','$12','$13::jsonb','$14','$15','$16',
+      ...extraVals.map((_, index) => `$${String(17 + index)}`),
+    ];
+    const colList = [
+      'id','series_id','city_id','city_version_id','version','source_ref','reviewed_by','valid_from','valid_until',
+      'currency','tax_display','rounding_mode','units','max_manual_delta_minor','priority_count','compatibility_count',
+      ...extraCols,
+    ].join(',');
+    wrote((await client.query(`INSERT INTO foundation.pricing_policy_versions(${colList}) VALUES(${placeholders.join(',')})`,
+      [...baseValues, ...extraVals])).rowCount);
     if (body.priorities.length) {
       const {rowCount}=await client.query(`INSERT INTO foundation.price_rule_priorities(policy_version_id,rule_id,priority)
         SELECT $1,rule_id,priority FROM unnest($2::uuid[],$3::int[]) AS u(rule_id,priority)`,
@@ -284,8 +433,14 @@ async function changePolicy(client: CatalogClient, reviewedBy: string, input: un
       [v.id,body.compatibilities.map(p=>p.leftRuleId),body.compatibilities.map(p=>p.rightRuleId)]);
       if (rowCount !== body.compatibilities.length) {refuse('CONFLICT','compatibilities');}
     }
-  }},() => checkRuleRefs(client,[...new Set([...body.priorities.map(p=>p.ruleId),
-    ...body.compatibilities.flatMap(p=>[p.leftRuleId,p.rightRuleId])])]));
+  }},async () => {
+    await checkRuleRefs(client,[...new Set([...body.priorities.map(p=>p.ruleId),
+      ...body.compatibilities.flatMap(p=>[p.leftRuleId,p.rightRuleId])])]);
+    [cols044, cols046] = await Promise.all([p044Columns(client), p046Columns(client)]);
+    if (!cols046.policyP04Ext && hasNonDefaultPolicyExt(body)) {
+      throw new CatalogError('SCHEMA_UPGRADE_REQUIRED');
+    }
+  });
 }
 export async function publishPolicy(client: CatalogClient, actor: string, input: PublishPolicyInput) {
   return revision(await changePolicy(client,actor,input,'publish'));

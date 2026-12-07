@@ -10,6 +10,7 @@ import {
 import type { CanActivate, ExecutionContext } from '@nestjs/common';
 import type { IncomingMessage } from 'node:http';
 import { Reflector } from '@nestjs/core';
+import { problemHttpException } from '../runtime/problem.filter.js';
 import { WEB_AUTH_SERVICE } from '../auth/web-auth.controller.js';
 import type { WebAuthServiceApi } from '../auth/web-auth.controller.js';
 import { WebAuthError } from '../auth/web-auth.service.js';
@@ -32,7 +33,8 @@ function mapAuthError(error: unknown): never {
   if (error instanceof WebAuthError) {
     switch (error.code) {
       case 'UNAUTHORIZED': throw new UnauthorizedException();
-      case 'RATE_LIMITED': throw new HttpException('Too Many Requests', 429);
+      case 'RATE_LIMITED': throw problemHttpException(429, 'RATE_LIMITED');
+      case 'PASSWORD_CHANGE_REQUIRED': throw problemHttpException(403, 'PASSWORD_CHANGE_REQUIRED');
       case 'INVALID_INPUT': throw new BadRequestException();
       case 'STALE': throw new HttpException('Precondition Failed', 412);
       default: throw new InternalServerErrorException();
@@ -42,6 +44,7 @@ function mapAuthError(error: unknown): never {
     switch (error.code) {
       case 'UNAUTHORIZED': throw new UnauthorizedException();
       case 'FORBIDDEN': throw new ForbiddenException();
+      case 'PASSWORD_CHANGE_REQUIRED': throw problemHttpException(403, 'PASSWORD_CHANGE_REQUIRED');
       default: throw new InternalServerErrorException();
     }
   }
@@ -69,7 +72,18 @@ export class StaffWebAuthGuard implements CanActivate {
     let principal: StaffWebPrincipal;
     try {
       const identity = await this.auth.authenticate(token);
-      principal = { kind: 'staff-web', staffId: identity.staffId, role: identity.role, authVersion: identity.authVersion };
+      if (identity.mustChangePassword === true) {
+        throw new AuthorizationError('PASSWORD_CHANGE_REQUIRED');
+      }
+      principal = {
+        kind: 'staff-web',
+        staffId: identity.staffId,
+        role: identity.role,
+        authVersion: identity.authVersion,
+        ...(identity.sessionId !== undefined ? { sessionId: identity.sessionId } : {}),
+        ...(identity.channel !== undefined ? { channel: identity.channel } : {}),
+        ...(identity.mustChangePassword !== undefined ? { mustChangePassword: identity.mustChangePassword } : {}),
+      };
     } catch (error) { return mapAuthError(error); }
     try {
       await this.authorization.authorize(principal, capability, staffScope(capability, principal.staffId));

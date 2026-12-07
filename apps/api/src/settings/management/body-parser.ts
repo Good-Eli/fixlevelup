@@ -76,9 +76,14 @@ export function readBoundedJson(req: StaffRequest, res: ServerResponse, next: Ne
   function onEnd(): void {
     try {
       const buffer = Buffer.concat(chunks, bytes);
-      const value = options.decode === null ? buffer : options.decode(buffer);
-      if (value === null || typeof value !== 'object') { throw new BadRequestException(); }
-      req.body = value;
+      if (options.decode === null) {
+        (req as StaffRequest & { rawBody?: Buffer }).rawBody = buffer;
+        req.body = buffer;
+      } else {
+        const value = options.decode(buffer);
+        if (value === null || typeof value !== 'object') { throw new BadRequestException(); }
+        req.body = value;
+      }
     } catch (error) {
       finish(error instanceof HttpException && error.getStatus() === 413 ? error : new BadRequestException());
       return;
@@ -107,8 +112,8 @@ export function boundedJson(req: StaffRequest, res: ServerResponse, next: Next):
       if (error === undefined) { next(); return; }
       const status = error.getStatus();
       family.problem(status, res);
-    }, { limit: p03BodyLimit(method, path),
-      decode: (value): unknown => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(value)) });
+    }, { limit: family.bodyLimit ?? p03BodyLimit(method, path),
+      decode: family.rawBody ? null : (value): unknown => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(value)) });
     return;
   }
   const p04 = method === 'POST' ? matchP04Route(method, path) : null;

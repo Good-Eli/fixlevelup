@@ -12,12 +12,12 @@ import { catalogEntry, checkReplacement } from '../src/roles/role-policy.js';
 import type { RoleGrant } from '../src/roles/role-policy.js';
 
 describe('server permission contracts are not grants', () => {
-  it('keeps thirteen staff, five geography, eighteen P03 and nine disjoint P04 codes', () => {
-    expect(new Set(STAFF_CAPABILITIES).size).toBe(13);
+  it('keeps sixteen staff, five geography, eighteen P03 and nine disjoint P04 codes', () => {
+    expect(new Set(STAFF_CAPABILITIES).size).toBe(16);
     expect(GEO_CAPABILITIES).toEqual(['geography.read', 'geography.manage', 'geography.publish',
       'staff.geography.read', 'staff.geography.manage']);
     expect(P03_CAPABILITIES).toHaveLength(18);
-    expect(new Set(PERMISSION_CODES).size).toBe(53);
+    expect(new Set(PERMISSION_CODES).size).toBe(56);
     // P07-06a: the ten human channels.* codes are a separate contract, never PermissionCode.
     expect(CHANNEL_ADMIN_CAPABILITIES).toHaveLength(10);
     expect(CHANNEL_ADMIN_CAPABILITIES.some((code) => isPermissionCode(code)
@@ -117,7 +117,7 @@ function geoRows(grants: { code: string; scope: string }[]) {
 }
 function webIdentity(role: 'ADMIN' | 'MANAGER') {
   return [
-    { contains: 'FROM foundation.web_sessions WHERE token_hash=$1 AND channel=$2', rows: [{ staff_id: staffId, telegram_link_id: null }] },
+    { contains: 'FROM foundation.web_sessions WHERE token_hash=$1 AND channel IN', rows: [{ staff_id: staffId, channel: 'CRM', telegram_link_id: null }] },
     { contains: 'FROM foundation.staff WHERE id=$1', rows: [{ id: staffId, role, auth_version: 0 }] },
     { contains: 'SELECT id FROM foundation.web_sessions', rows: [{ id: 'session' }] },
     freshClock,
@@ -297,7 +297,7 @@ describe('withGeography is the single authority for geography', () => {
     expect(fx.statements).toHaveLength(0);
   });
   it('maps a stale session to UNAUTHORIZED before any policy or city read', async () => {
-    const stale = pool([{ contains: 'FROM foundation.web_sessions WHERE token_hash=$1 AND channel=$2', rows: [] }]);
+    const stale = pool([{ contains: 'FROM foundation.web_sessions WHERE token_hash=$1 AND channel', rows: [] }]);
     await expect(stale.service.withGeography(web, 'read', 'geography.read', null, () => Promise.resolve('no')))
       .rejects.toBeInstanceOf(AuthorizationError);
     expect(stale.statements).toHaveLength(1);

@@ -24,6 +24,15 @@ import { CatalogManagementController } from './catalog-management/controller.js'
 import { CatalogManagementRunner } from './catalog-management/runner.js';
 import { GeographyController, TechnicianTerritoryController } from './settings/geography/geography.controller.js';
 import { PermissionsController, RolesController, RolesService, TelegramPermissionsController, TelegramRolesController } from './roles/index.js';
+import {
+  loadStaffWebPushConfig,
+  PublicWarrantyCardController,
+  STAFF_PUSH_CONFIG,
+  StaffAlertChannelsController,
+  StaffAlertChannelsService,
+  StaffPushController,
+  StaffPushService,
+} from './staff-notifications/index.js';
 import { ConfigurationError } from './runtime/config.js';
 
 function requireAdmission(admission: ProcessAuthorization | undefined, database: DatabaseConfig): ProcessAuthorization {
@@ -50,10 +59,11 @@ export class AppModule {
     // admission gate; a database without an admission constructs nothing (fail closed).
     if (database) { requireAdmission(admission, database); }
     const controllers = webAuth
-      ? [HealthController, WebAuthController, AccessController, StaffController, RolesController,
+      ? [HealthController, PublicWarrantyCardController, WebAuthController, AccessController,
+          StaffPushController, StaffAlertChannelsController, StaffController, RolesController,
           PermissionsController, GeographyController, ManagementController, CatalogManagementController,
           ...(telegramAuth ? [TelegramAuthController, TelegramStaffController, TelegramRolesController, TelegramPermissionsController, TechnicianTerritoryController] : [])]
-      : [HealthController];
+      : [HealthController, PublicWarrantyCardController];
     const providers = [
       // Without a database the RuntimeDatabase is the inert always-unready
       // object (health-only boots; /ready fails honestly); with a database it
@@ -62,6 +72,8 @@ export class AppModule {
         useFactory: () => new RuntimeDatabase(database, Boolean(webAuth), database ? requireAdmission(admission, database) : undefined) },
       ...(webAuth && database ? [
         StaffService, RolesService, GeoRunner, ManagementRunner, CatalogManagementRunner,
+        StaffPushService, StaffAlertChannelsService,
+        { provide: STAFF_PUSH_CONFIG, useFactory: () => loadStaffWebPushConfig(process.env) },
         // Explicit DI registration makes missing security dependencies a startup failure.
         StaffWebAuthGuard,
         { provide: WebAuthResources, useFactory: () => new WebAuthResources(database, webAuth, requireAdmission(admission, database)) },

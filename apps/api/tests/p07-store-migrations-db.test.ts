@@ -54,10 +54,9 @@ p07DatabaseIntegration('P07-STORE migration 043', () => {
     expect(P07_MIGRATIONS).toContain(MIGRATION_043);
     expect(P07_MIGRATIONS.at(-1)).toBe(P07_HEAD);
     expect(P07_EXPECTED_MIGRATION_COUNT).toBe(24 + P07_MIGRATIONS.length);
-    expect(P07_EXPECTED_MIGRATION_COUNT).toBe(44);
-    // 043 immediately precedes the head, so the slice owns exactly one migration between
-    // the P07-06 head (042) and `P07_HEAD`.
-    expect(P07_MIGRATIONS.indexOf(MIGRATION_043) + 1).toBe(P07_MIGRATIONS.length - 1);
+    expect(P07_EXPECTED_MIGRATION_COUNT).toBe(46);
+    // 043 sits between 042 and 044..046 (`P07_HEAD`), so three migrations follow it.
+    expect(P07_MIGRATIONS.indexOf(MIGRATION_043) + 3).toBe(P07_MIGRATIONS.length - 1);
     const measured = await asRuntime((client) => readP07Metadata(client));
     expect(measured).toEqual({ compatible: true, ...P07_PROFILE_PINS });
     expect(P07_PROFILE_PINS.metadata).toMatch(/^[0-9a-f]{64}$/);

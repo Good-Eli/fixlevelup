@@ -1,3 +1,5 @@
+import { p046Columns } from '../catalog/columns.js';
+import type { P046Columns } from '../catalog/columns.js';
 import { ITEM_KINDS } from '../catalog/contracts.js';
 import type { CatalogClient, DirectoryKind } from '../catalog/contracts.js';
 import { CatalogInternalError, MAX_VERSION, optionalUuid, refuse, uuid } from '../catalog/validation.js';
@@ -35,10 +37,17 @@ interface Temporal {
   readonly join?: string;
 }
 
-/** SQL text, or a function of the `044` column availability of the current pool. */
-type SqlFragment = string | ((columns: P044Columns) => string);
+type ReadColumns = P044Columns & P046Columns;
 
-function resolveSql(fragment: SqlFragment, columns: P044Columns): string {
+async function readColumns(client: CatalogClient): Promise<ReadColumns> {
+  const [c044, c046] = await Promise.all([p044Columns(client), p046Columns(client)]);
+  return { ...c044, ...c046 };
+}
+
+/** SQL text, or a function of the `044`/`046` column availability of the current pool. */
+type SqlFragment = string | ((columns: ReadColumns) => string);
+
+function resolveSql(fragment: SqlFragment, columns: ReadColumns): string {
   return typeof fragment === 'function' ? fragment(columns) : fragment;
 }
 
@@ -51,7 +60,7 @@ interface Resource {
   readonly subject?: 'id' | 'cityId' | 'itemId' | 'ruleId' | 'estimateId';
   readonly subjectColumn?: 'item_id' | 'rule_id';
   readonly identityJoin?: SqlFragment;
-  readonly revision?: { readonly table: string; readonly parent: string; readonly summary: string; readonly detail: string; readonly typed?: boolean };
+  readonly revision?: { readonly table: string; readonly parent: string; readonly summary: string; readonly detail: SqlFragment; readonly typed?: boolean };
   readonly temporal?: Temporal;
 }
 
@@ -71,25 +80,36 @@ function directory(kind: DirectoryKind): Resource {
 const FIXED_DETAIL = `'itemId',v.item_id,'itemVersionId',v.item_version_id,'amountMinor',v.amount_minor::text,
   'currency',v.currency,'zeroBasis',v.zero_basis,'sourceRef',v.source_ref`;
 const RULE_VERSION_SUMMARY = `'ruleId',v.rule_id,'kind',v.kind,'title',v.title`;
-const RULE_VERSION_DETAIL = `'method',v.method,'base',v.base,'currency',v.currency,'fixedMinor',v.fixed_minor::text,
+const RULE_VERSION_DETAIL = (columns: ReadColumns): string => `'method',v.method,'base',v.base,'currency',v.currency,'fixedMinor',v.fixed_minor::text,
   'rateBps',v.rate_bps,'minBase',v.min_base::text,'maxBase',v.max_base::text,'minDelta',v.min_delta::text,
   'maxDelta',v.max_delta::text,'startMinute',v.start_minute,'endMinute',v.end_minute,'wrapsMidnight',v.wraps_midnight,
   'categoryIds',coalesce((SELECT jsonb_agg(s.category_id ORDER BY s.category_id)
-    FROM foundation.price_rule_scopes s WHERE s.rule_version_id=v.id),'[]'::jsonb),'sourceRef',v.source_ref`;
+    FROM foundation.price_rule_scopes s WHERE s.rule_version_id=v.id),'[]'::jsonb),'sourceRef',v.source_ref,
+  'showcaseButtonEnabled',${columns.ruleShowcase ? 'v.showcase_button_enabled' : 'false'},
+  'showcaseButtonOrder',${columns.ruleShowcase ? 'v.showcase_button_order' : 'NULL::integer'}`;
 // `fault_id` (and its label) only exist after migration `044`; before it the projection
 // reports the documented `NULL` fallback instead of failing on an unknown column.
 const FAULT_LABEL = (alias: string): string => `(SELECT fv.title FROM foundation.catalog_directory_entries f
   JOIN foundation.catalog_directory_versions fv ON (fv.entry_id,fv.id)=(f.id,f.current_version_id)
   WHERE f.id=${alias}.fault_id AND f.kind='FAULT')`;
-const ESTIMATE_IDENTITY = (columns: P044Columns): string => `${CODED_ID},'cityId',e.city_id,'categoryId',e.category_id,
+const ESTIMATE_IDENTITY = (columns: ReadColumns): string => `${CODED_ID},'cityId',e.city_id,'categoryId',e.category_id,
   'faultId',${columns.estimateFaultId ? 'e.fault_id' : 'NULL::uuid'},
   'faultLabel',${columns.estimateFaultId ? FAULT_LABEL('e') : 'NULL::text'}`;
-const ESTIMATE_DETAIL = (columns: P044Columns): string => `'conditions',v.conditions,'disclaimer',v.disclaimer,'sourceRef',v.source_ref,
+const ESTIMATE_DETAIL = (columns: ReadColumns): string => `'conditions',v.conditions,'disclaimer',v.disclaimer,'sourceRef',v.source_ref,
   'faultId',${columns.estimateFaultId ? 'e.fault_id' : 'NULL::uuid'},
   'faultLabel',${columns.estimateFaultId ? FAULT_LABEL('e') : 'NULL::text'}`;
-const POLICY_DETAIL = (columns: P044Columns): string => `'taxDisplay',v.tax_display,'roundingMode',v.rounding_mode,'units',v.units,
+const POLICY_DETAIL = (columns: ReadColumns): string => `'taxDisplay',v.tax_display,'roundingMode',v.rounding_mode,'units',v.units,
   'maxManualDeltaMinor',v.max_manual_delta_minor::text,'sourceRef',v.source_ref,
   'expressThresholdMinutes',${columns.policyExpressThresholdMinutes ? 'coalesce(v.express_threshold_minutes,120)' : '120'},
+  'warrantyMinMonths',${columns.policyP04Ext ? 'v.warranty_min_months' : 'NULL::integer'},
+  'warrantyMaxMonths',${columns.policyP04Ext ? 'v.warranty_max_months' : 'NULL::integer'},
+  'maxMasterMarkupBps',${columns.policyP04Ext ? 'v.max_master_markup_bps' : '0'},
+  'itemRoundingStepMinor',${columns.policyP04Ext ? 'v.item_rounding_step_minor::text' : `'1'::text`},
+  'referralEnabled',${columns.policyP04Ext ? 'v.referral_enabled' : 'false'},
+  'referralRewardMode',${columns.policyP04Ext ? 'v.referral_reward_mode' : `'BONUS_WALLET'::text`},
+  'referralFriendDiscountMinor',${columns.policyP04Ext ? 'v.referral_friend_discount_minor::text' : `'0'::text`},
+  'referralReferrerRewardMinor',${columns.policyP04Ext ? 'v.referral_referrer_reward_minor::text' : `'0'::text`},
+  'referralSameAddressPolicy',${columns.policyP04Ext ? 'v.referral_same_address_policy' : `'WALLET_FREE_CASHBACK_REVIEW'::text`},
   'priorities',coalesce((SELECT jsonb_agg(${obj(`'ruleId',r.rule_id,'priority',r.priority`)} ORDER BY r.rule_id)
     FROM foundation.price_rule_priorities r WHERE r.policy_version_id=v.id),'[]'::jsonb),
   'compatibilities',coalesce((SELECT jsonb_agg(${obj(`'leftRuleId',r.left_rule_id,'rightRuleId',r.right_rule_id`)}
@@ -104,7 +124,10 @@ const RESOURCES = {
     revision: {
       table: 'catalog_item_versions', parent: 'item_id', typed: true,
       summary: `${COMMON_REVISION},'itemId',v.item_id,'kind',v.kind`,
-      detail: `'description',v.description,'durationMinutes',v.duration_minutes,'technicianVisible',v.technician_visible,'publicVisible',v.public_visible`,
+      detail: (columns: ReadColumns) => `'description',v.description,'durationMinutes',v.duration_minutes,'technicianVisible',v.technician_visible,'publicVisible',v.public_visible,`
+        + `'complexityTier',${columns.itemWarranty ? 'v.complexity_tier' : 'NULL::text'},`
+        + `'warrantyMode',${columns.itemWarranty ? 'v.warranty_mode' : `'NONE'::text`},`
+        + `'warrantyMonths',${columns.itemWarranty ? 'v.warranty_months' : 'NULL::integer'}`,
     },
   },
   mapping: {
@@ -222,7 +245,7 @@ async function selectExact(client: CatalogClient, values: SqlValues, fields: str
 async function readIdentity(client: CatalogClient, operation: string, params: Params, raw: unknown, name: ResourceName,
   resource: Resource, cityId: string | undefined, list: boolean) {
   if (resource.identity === undefined) {throw new CatalogInternalError();}
-  const columns = await p044Columns(client);
+  const columns = await readColumns(client);
   const identity = resolveSql(resource.identity, columns);
   const from = `foundation.${resource.table} e ${resource.identityJoin === undefined ? '' : resolveSql(resource.identityJoin, columns)}`;
   const values = new SqlValues();
@@ -255,7 +278,8 @@ async function readRevision(client: CatalogClient, operation: string, params: Pa
   const from = `${identity} JOIN foundation.${revision.table} v ON v.${revision.parent}=e.id${revision.typed === true ? ' AND v.kind=e.kind' : ''}`;
   if (!list) {
     managementPageQuery(raw, {}, []);
-    return selectExact(client, values, `${revision.summary},${revision.detail}`, from,
+    const columns = await readColumns(client);
+    return selectExact(client, values, `${revision.summary},${resolveSql(revision.detail, columns)}`, from,
       `${match} AND v.id=${values.add(uuid(params['versionId'], 'versionId'))}::uuid`, 'versionId');
   }
   const page = managementPageQuery(raw, { order: 'version', includeArchived: true }, scopeKey(operation, params, null));
@@ -279,7 +303,7 @@ async function readTemporal(client: CatalogClient, operation: string, params: Pa
   name: ResourceName, resource: Resource, cityId: string, list: boolean) {
   const temporal = resource.temporal;
   if (temporal === undefined) {throw new CatalogInternalError();}
-  const columns = await p044Columns(client);
+  const columns = await readColumns(client);
   const detail = resolveSql(temporal.detail, columns);
   const values = new SqlValues();
   const field = resource.subject ?? 'id';
@@ -374,8 +398,28 @@ async function discover(client: CatalogClient, operation: string, params: Params
   }
   if (!Object.hasOwn(LABELS, operation)) {throw new CatalogInternalError();}
   const cityId = boundCity(bound, authorized);
-  const page = managementPageQuery(raw, { order: 'code' }, scopeKey(operation, bound, [cityId]));
+  const page = managementPageQuery(raw, { order: 'code', ...(operation === 'cityRules' ? { showcaseOnly: true } : {}) }, scopeKey(operation, bound, [cityId]));
   await existingCity(client, cityId, true);
+  if (operation === 'cityRules' && page.showcaseOnly) {
+    const { ruleShowcase } = await p046Columns(client);
+    if (!ruleShowcase) {
+      return { items: [], pageInfo: { nextCursor: null } };
+    }
+    const cityParam = values.add(cityId);
+    const showcaseFields = `'id',e.id,'code',e.code,'kind',e.kind,'activeShowcase',${obj(
+      `'versionId',v.id,'title',v.title,'method',v.method,'base',v.base,'currency',v.currency,` +
+      `'fixedMinor',v.fixed_minor::text,'rateBps',v.rate_bps,'showcaseButtonOrder',v.showcase_button_order`,
+    )}`;
+    const showcaseFrom = `foundation.price_rules e
+      JOIN foundation.price_rule_series s ON (s.city_id,s.rule_id)=(${cityParam}::uuid,e.id)
+      JOIN foundation.price_rule_periods p ON (p.series_id,p.city_id)=(s.id,s.city_id) AND ${effectiveNow('p')}
+      JOIN foundation.price_rule_versions v ON (v.id,v.series_id,v.city_id,v.rule_id,v.kind)=(p.version_id,p.series_id,p.city_id,e.id,e.kind)
+        AND v.showcase_button_enabled=true`;
+    const showcaseWhere = `e.kind='DISCOUNT' AND e.archived_at IS NULL AND EXISTS (SELECT 1 FROM foundation.service_cities c
+      JOIN foundation.service_city_versions cv ON (cv.city_id,cv.id)=(c.id,c.current_version_id)
+      WHERE c.id=${cityParam}::uuid AND c.lifecycle='ACTIVE')`;
+    return selectPage(client, values, page, 'showcase', showcaseFields, showcaseFrom, showcaseWhere, 'e.id', 'v.showcase_button_order');
+  }
   const { fields, from, where } = LABELS[operation as keyof typeof LABELS];
   // The route city is checked for active, authorized existence before use of these company-owned labels.
   // Rebind it in the page snapshot as well (CITY picks never fall back to another or a default city).

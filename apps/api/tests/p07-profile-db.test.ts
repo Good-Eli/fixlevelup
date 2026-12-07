@@ -70,7 +70,7 @@ p07DatabaseIntegration('P07 physical profile', () => {
     // The history question belongs to the migrator connection: the runtime has no
     // privilege on `_prisma_migrations`, and that refusal is part of the contract.
     expect(await p07HistoryHeadMatches(fixture.migrator)).toBe(true);
-    expect(P07_HEAD).toBe('20261208000100_p07_channel_adapter_runtime');
+    expect(P07_HEAD).toBe('20261210000100_p04_ext_warranty_markup_referral');
     // The expected count is derived from the chain list, not written twice.
     expect(P07_EXPECTED_MIGRATION_COUNT).toBe(24 + P07_MIGRATIONS.length);
     // The physical question is answered on the runtime connection.
@@ -214,6 +214,8 @@ END $$`);
         '20261206000200_p07_channel_evidence',
         '20261206000300_p07_channel_admin_acl',
         '20261207000100_p07_cloud_event_witness',
+        '20261208000100_p07_channel_adapter_runtime',
+        '20261209000100_staff_pwa_core',
         P07_HEAD,
       ]);
       expect(await p07HistoryHeadMatches(capped.migrator)).toBe(true);

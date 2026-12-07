@@ -6,6 +6,8 @@ import { AppModule } from '../app.module.js';
 import type { DatabaseConfig } from '../infrastructure/database/runtime-database.js';
 import { loadPreliminaryKeyAvailability } from '../infrastructure/database/preliminary-maintenance.js';
 import { WorkerModule } from '../worker.module.js';
+import type { OutboxNotificationPort } from '../infrastructure/outbox/outbox-worker.js';
+import { createStaffNotificationPort, loadStaffWebPushConfig } from '../staff-notifications/index.js';
 import { ConfigurationError } from '../runtime/config.js';
 import type { RuntimeConfig } from '../runtime/config.js';
 import { SafeLogger } from '../runtime/safe-logger.js';
@@ -48,12 +50,20 @@ export async function createApi(config: RuntimeConfig, logger: SafeLogger, datab
   }
 }
 
-export async function createWorker(logger: SafeLogger, database?: DatabaseConfig, admission?: ProcessAuthorization) {
+export async function createWorker(logger: SafeLogger, database?: DatabaseConfig, admission?: ProcessAuthorization,
+  extraPorts: readonly OutboxNotificationPort[] = []) {
   // P05-01 §7: the worker's DB consumers exist only behind the launch admission.
   if (database && !admission) { throw new ConfigurationError(['LAUNCH_PROOF_TOKEN']); }
   const preliminaryKeys = admission?.admission.binding.profile === 'P07'
     ? loadPreliminaryKeyAvailability(process.env) : undefined;
+  let notificationPorts: readonly OutboxNotificationPort[] = extraPorts;
+  if (database) {
+    const pushConfig = loadStaffWebPushConfig(process.env);
+    const allowTestLoopback = process.env['NODE_ENV'] === 'test' && process.env['STAFF_WEB_PUSH_TEST_LOOPBACK'] === '1';
+    const staffPort = createStaffNotificationPort({ pushConfig, allowTestLoopback });
+    notificationPorts = [staffPort, ...extraPorts];
+  }
   // Same structural Nest options contract as create() above.
   // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment
-  return NestFactory.createApplicationContext(WorkerModule.register(database, admission, preliminaryKeys), { logger, abortOnError: false });
+  return NestFactory.createApplicationContext(WorkerModule.register(database, admission, preliminaryKeys, notificationPorts), { logger, abortOnError: false });
 }

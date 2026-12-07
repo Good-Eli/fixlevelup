@@ -29,6 +29,7 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly maintenancePool: GuardedPool | undefined;
   private nextMaintenanceAt = 0;
   private readonly handlers: ReadonlyMap<string, OutboxHandler>;
+  private readonly notificationPorts: readonly OutboxNotificationPort[];
   private readonly abort = new AbortController();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private pending: Promise<void> | undefined;
@@ -38,8 +39,14 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
   constructor(config: DatabaseConfig | undefined, private readonly logger: SafeLogger,
     handlers: ReadonlyMap<string, OutboxHandler> = new Map(), authorization?: ProcessAuthorization,
     private readonly preliminaryKeys?: PreliminaryKeyAvailability,
-    private readonly notifications?: OutboxNotificationPort) {
+    notifications?: OutboxNotificationPort | readonly OutboxNotificationPort[]) {
     const merged = new Map(handlers);
+    const ports: readonly OutboxNotificationPort[] = notifications === undefined
+      ? []
+      : Array.isArray(notifications)
+        ? notifications
+        : [notifications];
+    this.notificationPorts = ports;
     if (config) {
       // P05-01 §7: the worker's DB consumers exist only behind a COMPLETED
       // process admission (launcher-approved); the branded authorization
@@ -48,8 +55,11 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
       requireRuntimeAuthorization(authorization, 'WORKER', config);
       this.database = new RuntimeDatabase(config, false, authorization, 'WORKER');
       this.store = new OutboxStore(config, authorization);
-      if (notifications) {
-        for (const [eventType, handler] of notifications.bind(this.store)) {
+      for (const port of ports) {
+        for (const [eventType, handler] of port.bind(this.store)) {
+          if (merged.has(eventType)) {
+            throw new Error(`Duplicate outbox handler for eventType: ${eventType}`);
+          }
           merged.set(eventType, handler);
         }
       }
@@ -86,17 +96,21 @@ export class OutboxWorker implements OnApplicationBootstrap, OnModuleDestroy {
     if (!this.database || !this.store) { return; }
     if (!await this.database.ready()) { this.logger.event('outbox_unavailable'); return; }
     if (this.closing) { return; }
+    const ports = this.notificationPorts;
     if (this.maintenancePool && Date.now() >= this.nextMaintenanceAt) {
       this.nextMaintenanceAt = Date.now() + 60_000;
       try { await runPreliminaryMaintenance(this.maintenancePool, 50, this.preliminaryKeys); }
       catch { this.logger.event('intake_maintenance_unavailable'); }
-      if (this.notifications) {
-        try { await this.notifications.sweep(this.maintenancePool); }
+      for (const port of ports) {
+        try { await port.sweep(this.maintenancePool); }
         catch { this.logger.event('notification_maintenance_unavailable'); }
       }
     }
     if (this.isClosing()) { return; }
-    const lease = await this.store.claim(this.owner, [...this.handlers.keys()], this.notifications?.leaseMs ?? 30_000);
+    const leaseMs = ports.length === 0
+      ? 30_000
+      : Math.max(...ports.map(port => port.leaseMs ?? 30_000));
+    const lease = await this.store.claim(this.owner, [...this.handlers.keys()], leaseMs);
     if (!lease) { return; }
     // Shutdown can race the claim commit. Leave that lease to expire; never
     // execute a new handler after closing starts or mark it successful.

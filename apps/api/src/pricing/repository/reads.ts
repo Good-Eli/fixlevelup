@@ -1,21 +1,38 @@
+import { p046Columns } from '../../catalog/columns.js';
+import type { P046Columns } from '../../catalog/columns.js';
 import type { CatalogClient } from '../../catalog/contracts.js';
 import { CatalogInternalError } from '../../catalog/validation.js';
-import { normalizePricingInput, PricingError } from '../engine/index.js';
-import type { PricingInput } from '../engine/index.js';
+import { normalizePricingInput, normalizePricingInputV2, PricingError } from '../engine/index.js';
+import type { PricingInput, PricingInputV2 } from '../engine/index.js';
 import { p044Columns } from './columns.js';
 import {
   containsAt, effectiveEnd, estimateRequest, estimateResult, invalid, MAX_ESTIMATES, MAX_RULES, pricingRequest,
-  queryAfterFence, SNAPSHOT_CTES, SNAPSHOT_STATUS, utc, wall,
+  pricingRequestV2, queryAfterFence, SNAPSHOT_CTES, SNAPSHOT_STATUS, utc, wall,
 } from './read-support.js';
-import type { EffectiveEstimate, ReadEffectiveEstimatesInput, ReadPricingInput } from './read-support.js';
+import type { EffectiveEstimate, ReadEffectiveEstimatesInput, ReadPricingInput, ReadPricingInputV2 } from './read-support.js';
 
-export type { EffectiveEstimate, PricingSelection, ReadEffectiveEstimatesInput, ReadPricingInput } from './read-support.js';
+export type { EffectiveEstimate, PricingSelection, ReadEffectiveEstimatesInput, ReadPricingInput, ReadPricingInputV2 } from './read-support.js';
 
 // All SQL fragments are private literals or expressions over these private aliases.
 const SOURCES = `'id', v.id, 'cityId', v.city_id, 'cityVersionId', v.city_version_id,
   'validFrom', ${utc('p.valid_from')}, 'effectiveUntil', ${utc(effectiveEnd('p'))}`;
 
-const PRICING_SQL = `WITH ${SNAPSHOT_CTES},
+const policyExtFields = (cols: P046Columns | null): string => cols === null ? '' : `,
+  'warrantyMinMonths',${cols.policyP04Ext ? 'v.warranty_min_months' : 'NULL::integer'},
+  'warrantyMaxMonths',${cols.policyP04Ext ? 'v.warranty_max_months' : 'NULL::integer'},
+  'maxMasterMarkupBps',${cols.policyP04Ext ? 'v.max_master_markup_bps' : '0'},
+  'itemRoundingStepMinor',${cols.policyP04Ext ? 'v.item_rounding_step_minor::text' : `'1'::text`},
+  'referralEnabled',${cols.policyP04Ext ? 'v.referral_enabled' : 'false'},
+  'referralRewardMode',${cols.policyP04Ext ? 'v.referral_reward_mode' : `'BONUS_WALLET'::text`},
+  'referralFriendDiscountMinor',${cols.policyP04Ext ? 'v.referral_friend_discount_minor::text' : `'0'::text`},
+  'referralReferrerRewardMinor',${cols.policyP04Ext ? 'v.referral_referrer_reward_minor::text' : `'0'::text`},
+  'referralSameAddressPolicy',${cols.policyP04Ext ? 'v.referral_same_address_policy' : `'WALLET_FREE_CASHBACK_REVIEW'::text`}`;
+
+const ruleExtFields = (cols: P046Columns | null): string => cols === null ? '' : `,
+  'showcaseButtonEnabled',${cols.ruleShowcase ? 'v.showcase_button_enabled' : 'false'},
+  'showcaseButtonOrder',${cols.ruleShowcase ? 'v.showcase_button_order' : 'NULL::integer'}`;
+
+const pricingSql = (cols: P046Columns | null): string => `WITH ${SNAPSHOT_CTES},
 policy_versions AS MATERIALIZED (
   SELECT v.*, p.valid_from AS period_start, ${effectiveEnd('p')} AS period_end
   FROM city
@@ -29,7 +46,7 @@ policy_versions AS MATERIALIZED (
     jsonb_build_object('id',v.id,'cityId',v.city_id,'cityVersionId',v.city_version_id,'currency',v.currency,
       'taxDisplay',v.tax_display,'roundingMode',v.rounding_mode,'units',v.units,
       'maxManualDeltaMinor',v.max_manual_delta_minor::text,'priorities',priorities.rows,'compatibilities',compatibilities.rows,
-      'validFrom',${utc('v.period_start')},'effectiveUntil',${utc('v.period_end')}) AS source
+      'validFrom',${utc('v.period_start')},'effectiveUntil',${utc('v.period_end')}${policyExtFields(cols)}) AS source
   FROM policy_versions v
   CROSS JOIN LATERAL (
     SELECT coalesce(jsonb_agg(jsonb_build_object('ruleId',r.rule_id,'priority',r.priority) ORDER BY r.rule_id),'[]'::jsonb) AS rows
@@ -54,7 +71,7 @@ policy_versions AS MATERIALIZED (
       'title',v.title,'method',v.method,'base',v.base,'currency',v.currency,'fixedMinor',v.fixed_minor::text,'rateBps',v.rate_bps,
       'minBase',v.min_base::text,'maxBase',v.max_base::text,'minDelta',v.min_delta::text,'maxDelta',v.max_delta::text,
       'startMinute',v.start_minute,'endMinute',v.end_minute,'wrapsMidnight',v.wraps_midnight,'categoryIds',scopes.rows,
-      'validFrom',${utc('v.period_start')},'effectiveUntil',${utc('v.period_end')}) AS source
+      'validFrom',${utc('v.period_start')},'effectiveUntil',${utc('v.period_end')}${ruleExtFields(cols)}) AS source
   FROM rule_versions v
   CROSS JOIN LATERAL (
     SELECT coalesce(jsonb_agg(r.category_id ORDER BY r.category_id),'[]'::jsonb) AS rows
@@ -104,6 +121,8 @@ SELECT ${SNAPSHOT_STATUS} AS status,
       ORDER BY line_id),'[]'::jsonb) FROM items) AS items
 FROM tx LEFT JOIN city ON true`;
 
+const PRICING_SQL = pricingSql(null);
+
 interface ConfigRow { childrenOk: boolean; source: unknown }
 interface ItemRow { invalidField: 'itemId' | 'categoryId' | 'unit' | 'visibility' | null; priceCount: number; source: unknown }
 interface PricingRow {
@@ -118,13 +137,7 @@ function ambiguous(field: string): never {
   throw new PricingError('PRICING_CONFIGURATION_AMBIGUOUS', field);
 }
 
-/** One caller-owned READ COMMITTED transaction fence; then one current-pricing snapshot. */
-export async function readPricingInput(client: CatalogClient, input: ReadPricingInput): Promise<PricingInput> {
-  const r = pricingRequest(input);
-  // JSON is built only from copied DTO primitives, before allowing callers to run again.
-  const row = await queryAfterFence<PricingRow>(client, PRICING_SQL, [
-    r.cityId, r.cityVersionId, JSON.stringify(r.selections), r.tariffAt, r.express, r.visibility, r.calculationId,
-  ]);
+function checkedSnapshotRow(row: PricingRow, selectionCount: number) {
   if (row.policies.length > 1) {
     return ambiguous('policy');
   }
@@ -138,7 +151,7 @@ export async function readPricingInput(client: CatalogClient, input: ReadPricing
   if (!policy.childrenOk || row.rules.some(({ childrenOk }) => !childrenOk)) {
     return invalid('priceConfiguration');
   }
-  if (row.items.length !== r.selections.length) {
+  if (row.items.length !== selectionCount) {
     throw new CatalogInternalError();
   }
   for (const item of row.items) {
@@ -149,10 +162,43 @@ export async function readPricingInput(client: CatalogClient, input: ReadPricing
       return ambiguous('price');
     }
   }
+  return policy;
+}
+
+/** One caller-owned READ COMMITTED transaction fence; then one current-pricing snapshot. */
+export async function readPricingInput(client: CatalogClient, input: ReadPricingInput): Promise<PricingInput> {
+  const r = pricingRequest(input);
+  // JSON is built only from copied DTO primitives, before allowing callers to run again.
+  const row = await queryAfterFence<PricingRow>(client, PRICING_SQL, [
+    r.cityId, r.cityVersionId, JSON.stringify(r.selections), r.tariffAt, r.express, r.visibility, r.calculationId,
+  ]);
+  const policy = checkedSnapshotRow(row, r.selections.length);
   // A zero row builds a null price, intentionally distinct from malformed sources.
   return normalizePricingInput({ context: row.context, policy: policy.source,
     rules: row.rules.map(({ source }) => source), items: row.items.map(({ source }) => source),
     adjustments: r.adjustments, evidence: r.evidence });
+}
+
+/** One caller-owned READ COMMITTED transaction fence; then one current-pricing v2 snapshot with pre-046 defaults. */
+export async function readPricingInputV2(client: CatalogClient, input: ReadPricingInputV2): Promise<PricingInputV2> {
+  const r = pricingRequestV2(input);
+  const columns = await p046Columns(client);
+  const row = await queryAfterFence<PricingRow>(client, pricingSql(columns), [
+    r.cityId, r.cityVersionId, JSON.stringify(r.selections), r.tariffAt, r.express, r.visibility, r.calculationId,
+  ]);
+  const policy = checkedSnapshotRow(row, r.selections.length);
+  return normalizePricingInputV2({
+    context: row.context,
+    policy: policy.source,
+    rules: row.rules.map(({ source }) => source),
+    items: row.items.map(({ source }) => source),
+    masterMarkupBps: r.masterMarkupBps,
+    showcaseDiscountRuleIds: r.showcaseDiscountRuleIds,
+    adjustments: r.adjustments,
+    evidence: r.evidence,
+    referralDiscountMinor: r.referralDiscountMinor,
+    bonusWalletRedeemMinor: r.bonusWalletRedeemMinor,
+  });
 }
 
 // `fault_id` is an additive `044` column (D114): without it the read still projects the

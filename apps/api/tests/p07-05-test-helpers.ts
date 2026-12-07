@@ -22,7 +22,8 @@ import { LocalDurableRevocationJournal } from '../src/history/revocation/port.js
 import { RevocationReconciler, RevocationRuntimeGate } from '../src/history/revocation/reconciler.js';
 import { OutboxStore } from '../src/infrastructure/outbox/outbox-store.js';
 import { OutboxWorker, type OutboxHandler, type OutboxNotificationPort } from '../src/infrastructure/outbox/outbox-worker.js';
-import { createSyntheticTemplates, type Adapter, type AdapterRegistryPort } from '../src/notifications/ports.js';
+import type { Adapter, AdapterRegistryPort } from '../src/notifications/ports.js';
+import { createSyntheticTemplates } from '../src/notifications/synthetic-templates.js';
 import { loadKeyring, type KeyringConfig } from '../src/requests/crypto/keyring.js';
 import { sealManagedPayload } from '../src/requests/crypto/payload-cipher.js';
 import type { PayloadKeySlotRef, PayloadKeySlots, PayloadKeyWrap } from '../src/requests/crypto/payload-key-directory.js';
@@ -119,7 +120,7 @@ export function createTestOutboxWorker(
     abort,
     closing: false,
     logger,
-    ...(options?.notifications ? { notifications: options.notifications } : {}),
+    notificationPorts: options?.notifications ? [options.notifications] : [],
   };
   Object.assign(worker, internals);
   return {

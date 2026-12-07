@@ -34,7 +34,7 @@
 | **D18** | **утверждено** | Клиент получает только номер заявки, внутренний UUID не передаётся до P07-04 |
 | **D19** | **утверждено: вариант B** | MAX ограничивает использование номера взаимодействием с текущим ботом. Владелец выбрал **отдельное согласие клиента**: при первом обращении из MAX клиент видит отдельный текст и явно разрешает использовать подтверждённый номер для доступа к истории во всех каналах. Без этого согласия привязка MAX работает в режиме `LOCAL_ONLY` — клиент видит только заявки, созданные из этого же аккаунта. Механика — §2.6 и §2.7 |
 | **D20** | **утверждено фактом** | Telegram: доказательство принимается только при `contact.user_id === message.from.id`. Отсутствие `user_id` — отказ, не неявное подтверждение. Тест на Android/iOS/Desktop выполняется **перед запуском бота**, не перед началом кода |
-| **D21** | **утверждено фактом** | VK: `VK_MINIAPP_CONTACT` зарезервирован схемой, но отклоняется ограничением БД |
+| **D21** | **утверждено фактом** | VK: `VK_MINIAPP_CONTACT` зарезервирован схемой, но отклоняется ограничением БД в базовом срезе `025`/`D105` (разблокируется аддитивной миграцией `047` в Срезе 2 [`P07-VK-ACTIVE`](P07-VK-CONTRACT.md#82-контракт-снятия-временного-запрета-d105-после-живой-проверки-q22-срез-2-p07-vk-active) только после закрытия `Q22` и отдельного решения владельца) |
 | **D22** | **утверждено** | VK не участвует в оформлении заявки из бота в первой версии. Заявка от VK-пользователя создаётся только через сайт, как обычная веб-заявка с F-сессией. Оформление в VK-боте — отдельный подэтап после живого теста признака верификации |
 | **D23** | **утверждено** | Порядок работ: сначала завершаются документы, код не начинается. P07-01a стартует только после отдельного разрешения владельца |
 | **D24** | **утверждено, риск принят** | MAX: собственного согласия клиента считается достаточным для межканального использования номера. Официальные источники MAX такого основания **не подтверждают**, но владелец принял риск. Приватный режим `LOCAL_ONLY` остаётся значением по умолчанию; общая история включается только при явном согласии |
@@ -287,7 +287,7 @@ CREATE TABLE foundation.channel_proofs (
         REFERENCES foundation.channel_endpoints(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     CONSTRAINT channel_proofs_method_check CHECK (method IN
         ('TG_CONTACT_REQUEST','MAX_BOT_CONTACT','MAX_MINIAPP_CONTACT','VK_MINIAPP_CONTACT','SYNTHETIC_TEST')),
-    -- VK-метод зарезервирован схемой, но не принимается: см. §2.5.
+    -- VK-метод зарезервирован схемой и отклоняется в 025/D105; разблокируется в аддитивной миграции 047 (P07-VK-ACTIVE §8.2) после Q22.
     CONSTRAINT channel_proofs_vk_disabled_check CHECK (method <> 'VK_MINIAPP_CONTACT'),
     CONSTRAINT channel_proofs_digest_check CHECK (octet_length(number_digest) = 32),
     CONSTRAINT channel_proofs_sha_check CHECK (payload_sha256 ~ '^[0-9a-f]{64}$'),
@@ -387,7 +387,7 @@ export type ChannelProofMethod =
   | 'TG_CONTACT_REQUEST'   // разрешён
   | 'MAX_BOT_CONTACT'      // разрешён
   | 'MAX_MINIAPP_CONTACT'  // разрешён
-  | 'VK_MINIAPP_CONTACT'   // ЗАРЕЗЕРВИРОВАН, не принимается (см. §2.5)
+  | 'VK_MINIAPP_CONTACT'   // зарезервирован в D105 (§2.5); разблокируется миграцией 047 в P07-VK-ACTIVE после Q22
   | 'SYNTHETIC_TEST';      // только environment='SYNTHETIC'
 
 export interface ChannelProof {
@@ -466,9 +466,9 @@ export type SenderLinkEvidence =
 
 Поэтому:
 
-1. `VK_MINIAPP_CONTACT` **не входит** в разрешённые методы. Доказательство с этим методом отклоняется с `CHANNEL_PROOF_REQUIRED`.
-2. По правилам `P07-03` и решению `D105` VK не принимает ни `А1` (привязка из F-сессии), ни `А2` (самостоятельная заявка в боте) — обе команды блокируются fail-closed с `CHANNEL_NOT_READY` / `CHANNEL_PROOF_REQUIRED` до живой проверки номера `Q22` и отдельного решения владельца.
-3. Метод включается отдельным решением после воспроизводимого теста (`Q22`): собственный номер и чужой номер, на целевых клиентах, с записью версии клиента и разбором фактического ответа. Отсутствующий или неизвестный признак верификации **не** трактуется как `true`.
+1. В базовом срезе (`025` / Срез 1 `P07-VK`, режим `D105`) `VK_MINIAPP_CONTACT` **не входит** в разрешённые методы: доказательство отклоняется с `CHANNEL_PROOF_REQUIRED`.
+2. По правилам `P07-03` и решению `D105` до закрытия `Q22` VK не принимает ни `А1` (привязка из F-сессии), ни `А2` (самостоятельная заявка в боте) — обе команды блокируются fail-closed с `CHANNEL_NOT_READY` / `CHANNEL_PROOF_REQUIRED` до живой проверки номера `Q22` и отдельного решения владельца.
+3. Метод разблокируется отдельным решением владельца после воспроизводимого теста (`VK-L5 / Q22`) аддитивной миграцией **`047`** в Срезе 2 [`P07-VK-ACTIVE`](P07-VK-CONTRACT.md#82-контракт-снятия-временного-запрета-d105-после-живой-проверки-q22-срез-2-p07-vk-active) (`senderLink: { kind: 'VK_MINIAPP_SIGN', signVerified: true, userId }`, сверка `userId === subject` и платформо-зависимая политика `VkPhoneVerifiedPolicy`). Отсутствующий или неизвестный признак верификации никогда не трактуется как `true` без доказанного инварианта `SIGN_ONLY_FOR_VERIFIED`.
 
 ### 2.6. Ограничение MAX на использование номера (решение D19)
 
@@ -518,7 +518,7 @@ ALTER TABLE foundation.endpoint_bindings ADD CONSTRAINT endpoint_bindings_consen
 |---|---|---|---|
 | Telegram | `ALLOWED` | `PLATFORM_UNRESTRICTED` | не требуется и запрещено |
 | MAX | `CONSENT_REQUIRED` | `CUSTOMER_CONSENT` | обязательно, `CROSS_CHANNEL_IDENTITY` |
-| VK | не участвует в первой версии | — | — |
+| VK | `LOCAL_ONLY` (до `Q22` / `047`); после `047` (`P07-VK-ACTIVE`) — `ALLOWED` (`PLATFORM_UNRESTRICTED`) либо `CONSENT_REQUIRED` (`CUSTOMER_CONSENT`) по вердикту `vkCrossChannelPolicyVerdict` в `VK-L5` ([`P07-VK-CONTRACT` §8.2](P07-VK-CONTRACT.md#82-контракт-снятия-временного-запрета-d105-после-живой-проверки-q22-срез-2-p07-vk-active)) | по вердикту `Q22` (`047`) | при `CUSTOMER_CONSENT` — `CROSS_CHANNEL_IDENTITY` |
 
 Режим и основание **не имеют `DEFAULT`** и обязаны передаваться при вставке. Значение по умолчанию `LOCAL_ONLY` было дефектом: оно делало Telegram-привязку локальной, если вставка не указала режим явно, — то есть Telegram-пользователь не видел историю из других каналов, хотя таблица выше обещает обратное. Отсутствие значения теперь ловится ограничением `NOT NULL`, а не молчаливым `LOCAL_ONLY`.
 
@@ -1275,6 +1275,9 @@ OR EXISTS (
 | 042 | Append-only и guard-триггеры (включая `TRUNCATE` и запечатывание опубликованных каталогов `channel_offer_catalog_entries`), составные FK принадлежности результата прогону и версии конфигурации, каталожные записи и сидирование прав `channels.*` только для `SYSTEM ADMIN`, **поколоночный** ACL контура P07-ADM, колоночные гранты `INSERT`/`UPDATE(state)` на `channel_connections` и проверка `has_table_privilege = false` (включая `MAINTAIN`) (P07-06a, `20261206000300_p07_channel_admin_acl`) | Профиль проб P07, `P07_CATALOG_PIN` и `expectedP07Steps` обновляются в том же срезе |
 | 043 | Независимое внеплощадочное дублирование критических событий (P07-STORE, `20261207000100_p07_cloud_event_witness`, D100–D103, D108–D109): таблицы `cloud_witness_profile_revisions`, `cloud_witness_generations`, `cloud_witness_probes`, `cloud_witness_state`, `cloud_witness_command_results` ([контракт P07-STORE §6](P07-STORE-CONTRACT.md#6-ddl-миграции-043-20261207000100_p07_cloud_event_witness)) | Только новые таблицы; синхронное дублирование событий из 04a (`RevocationJournalPort`), P03-04 D и 04c, вкладка CRM и кумулятивный манифест поколений без изменения существующих рабочих хранилищ |
 | 044 | Общий runtime канальных адаптеров (`P07-ADAPTER-CORE`, `20261208000100_p07_channel_adapter_runtime`, D104, D106, D108, D114): таблицы `channel_inbox` (с retention/scrub ПД), `channel_permission_events`, `channel_endpoint_permissions`, `channel_living_cards`, `channel_ui_actions`, `channel_intake_builder_states`, дельта `channel_binding_consent_changes` (`ADD COLUMN action` `'GIVEN'|'REVOKED'|'DECLINED'`, nullable `consent_id` для `'DECLINED'`, `CHECK`s, `GRANT SELECT(action), INSERT(action)`), обновление `request_effect_guard()` через `p07_is_isolated_binding_lineage()`, а также аддитивная дельта `D114` (`public_price_estimate_series.fault_id` + `fault_kind`, `pricing_policy_versions.express_threshold_minutes`) ([контракт адаптеров §5.1](P07-ADAPTER-CONTRACT.md#51-миграция-044-20261208000100_p07_channel_adapter_runtime)) | Новые таблицы, функции `channel_inbox_purge_retention`, `channel_intake_builder_scrub_or_delete` и `p07_is_isolated_binding_lineage`, плюс аддитивные дельты `channel_binding_consent_changes` (`DECLINED` в MAX) и расчёта вилки цены / порога `ЭКСПРЕСС` (`D114`); адаптеры TG/VK/MAX опираются на этот срез независимо друг от друга (`D108`) |
+| 045 | Базовый контур единого PWA сотрудников и «Сервисной книжки» (`STAFF-PWA-CORE`, `20261209000100_staff_pwa_core`, D115–D119; в рабочем дереве без коммита): `staff_push_subscriptions`, `staff_channel_alert_link_tokens`, `staff_channel_alert_links`, `staff_notification_deliveries`, `staff_notification_throttle_buckets`, профиль сессии `STAFF_PWA` ([контракт](STAFF-PWA-CORE-CONTRACT.md)) | Только аддитивные таблицы и расширение сессий сотрудников; `001`–`044` и профили `S0–S3` не изменяются |
+| 046 | Расширение каталога и политик города `P04` (`P04-EXT`, `20261210000100_p04_ext_warranty_markup_referral`, D120–D123; в рабочем дереве без коммита): гарантия `6–12 мес`, потолок наценки мастера и шаг авто-округления, кнопки скидок и двухрежимная реферальная программа ([контракт](P04-EXT-CONTRACT.md)) | Аддитивные колонки и таблицы каталога/политик P04 с `p046Columns` совместимостью; `001`–`045` не переписываются |
+| 047 *(план)* | Разблокировка активного канала VK (`P07-VK-ACTIVE`, `20261211000100_p07_vk_active_unblock`, D117–D118; код не начат): снятие `channel_proofs_vk_disabled_check`, добавление `('VK_MINIAPP_CONTACT', 'VK_MINIAPP_SIGN')` в `channel_proofs` и `channel_inbox`, добавление `'API_SYNC'` в `channel_perm_events_source_check` и обновление `endpoint_bindings_guard()` в ветке `PLATFORM_UNRESTRICTED` по вердикту `Q22` ([контракт P07-VK §8.2](P07-VK-CONTRACT.md#82-контракт-снятия-временного-запрета-d105-после-живой-проверки-q22-срез-2-p07-vk-active)) | Аддитивная миграция строго после `046` без новых таблиц/RLS/грантов; обновляет `P07_HEAD`, `P07_MIGRATIONS`, `P07_HISTORY_MANIFEST_DIGEST`, `P07_PROFILE_PINS` и smoke-пины цепочки |
 
 **Номер 037 больше не свободен.** Прежняя редакция резервировала его «для среза, который потребует изменения между 04 и 05». Аудит готовности 04 отнёс к нему контур 04c — приём и выдачу файлов заявок канала ([аудит 04](P07-04-AUDIT.md)). Это техническое уточнение объёма, а не новое продуктовое решение: приём файлов остаётся требованием [спецификации 04](P07-04-SPEC.md), меняется только срез, в котором оно реализуется. Причина выделения: F-сессия пронизывает весь файловый цикл, а точная проба схемы `request_files` ([authorization.ts:361-380](../apps/api/src/files/file-lifecycle/authorization.ts#L361)) сравнивает полный набор колонок и ограничений, поэтому расширение существующей relation переводит профиль в `DRIFTED` и роняет приёмку вложений P05. Нумерация 038–044 не сдвигается.
 

@@ -17,6 +17,13 @@ export interface ReadPricingInput {
   readonly visibility?: PriceVisibility;
 }
 
+export interface ReadPricingInputV2 extends ReadPricingInput {
+  readonly masterMarkupBps?: number;
+  readonly showcaseDiscountRuleIds?: readonly string[];
+  readonly referralDiscountMinor?: string;
+  readonly bonusWalletRedeemMinor?: string;
+}
+
 export interface PricingSelection {
   readonly lineId: string;
   readonly itemId: string;
@@ -192,9 +199,7 @@ function evidenceRecord(value: unknown): PricingEvidence {
     decision: choice(r.get('decision'), ['WITHIN_LIMIT', 'OVER_LIMIT_APPROVED'], 'decision') };
 }
 
-/** Bounded copies contain only owned primitive values before the first await. */
-export function pricingRequest(value: unknown) {
-  const r = record(value, [...CITY_KEYS, 'calculationId', 'tariffAt', 'express', 'selections', 'adjustments', 'evidence', 'visibility'], 'input');
+function basePricingRequest(r: ReadonlyMap<string, unknown>) {
   const express = r.get('express');
   if (typeof express !== 'boolean') {
     return invalid('express');
@@ -209,6 +214,36 @@ export function pricingRequest(value: unknown) {
     adjustments: list(r.get('adjustments'), 0, MAX_MANUAL_RECORDS, 'adjustments', adjustment),
     evidence: list(r.get('evidence'), 0, MAX_MANUAL_RECORDS, 'evidence', evidenceRecord),
     visibility: visibility === undefined ? null : choice(visibility, ['TECHNICIAN', 'PUBLIC'], 'visibility') };
+}
+
+/** Bounded copies contain only owned primitive values before the first await. */
+export function pricingRequest(value: unknown) {
+  const r = record(value, [...CITY_KEYS, 'calculationId', 'tariffAt', 'express', 'selections', 'adjustments', 'evidence', 'visibility'], 'input');
+  return basePricingRequest(r);
+}
+
+/** Bounded copies for v2 pricing snapshot reads, with safe defaults for optional v2 fields. */
+export function pricingRequestV2(value: unknown) {
+  const r = record(value, [
+    ...CITY_KEYS, 'calculationId', 'tariffAt', 'express', 'selections', 'adjustments', 'evidence', 'visibility',
+    'masterMarkupBps', 'showcaseDiscountRuleIds', 'referralDiscountMinor', 'bonusWalletRedeemMinor',
+  ], 'input');
+  const base = basePricingRequest(r);
+  const rawMarkup = r.get('masterMarkupBps');
+  const masterMarkupBps = rawMarkup === undefined
+    ? 0
+    : typeof rawMarkup === 'number' && Number.isSafeInteger(rawMarkup) && !Object.is(rawMarkup, -0)
+      && rawMarkup >= 0 && rawMarkup <= 10_000
+      ? rawMarkup : invalid('masterMarkupBps');
+  const rawShowcase = r.get('showcaseDiscountRuleIds');
+  const showcaseDiscountRuleIds = rawShowcase === undefined
+    ? []
+    : list(rawShowcase, 0, MAX_RULES, 'showcaseDiscountRuleIds', (el) => uuid(el, 'showcaseDiscountRuleIds'));
+  const rawReferral = r.get('referralDiscountMinor');
+  const referralDiscountMinor = rawReferral === undefined ? '0' : minor(rawReferral, 'referralDiscountMinor');
+  const rawBonus = r.get('bonusWalletRedeemMinor');
+  const bonusWalletRedeemMinor = rawBonus === undefined ? '0' : minor(rawBonus, 'bonusWalletRedeemMinor');
+  return { ...base, masterMarkupBps, showcaseDiscountRuleIds, referralDiscountMinor, bonusWalletRedeemMinor };
 }
 
 export function estimateRequest(value: unknown): ReadEffectiveEstimatesInput {

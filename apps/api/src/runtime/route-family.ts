@@ -17,6 +17,10 @@
 export interface RouteFamilyPolicy {
   /** The absolute path prefix this policy owns (matched on a segment boundary). */
   readonly prefix: string;
+  /** Optional body byte limit override for this route family (defaults to P03 policy). */
+  readonly bodyLimit?: number | undefined;
+  /** Keep raw unparsed UTF-8 bytes in `req.body` / `req.rawBody` (for >53-bit int64 or HMAC verification). */
+  readonly rawBody?: boolean | undefined;
   /**
    * Decorate EVERY response of the family, including parser failures.
    *

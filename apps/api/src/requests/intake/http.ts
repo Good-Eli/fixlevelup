@@ -14,6 +14,8 @@ import { F_MAX_COOKIE_BYTES, FormSessionError } from '../../form-session/contrac
 import { formatHostCookie } from '../../form-session/cookies.js';
 import { FormSessionAuthError } from '../../form-session/service.js';
 import { boundedJsonForFormSession } from '../../form-session/body-parser.js';
+import { P05_F_BODY_LIMIT_BYTES } from '../../form-session/routes.js';
+import { registerRouteFamilyPolicy } from '../../runtime/route-family.js';
 import { closeAfterProblem, readBoundedJson } from '../../settings/management/body-parser.js';
 import { parseRegistryQuery } from '../registry/filters.js';
 import type { CrmContractVersion } from '../registry/store.js';
@@ -22,6 +24,7 @@ import { SEARCH_BODY_BYTES } from '../search/contract.js';
 import { parseDashboardLink } from '../dashboard/contract.js';
 import { deny, RequestFailure } from './errors.js';
 import { PRELIMINARY_QUEUE_LIMIT } from './preliminary.js';
+import type { CreatePreliminaryInput } from './preliminary.js';
 import type { FProof, RequestIntake, StaffCommand, WriteInput, WriteResult } from './service.js';
 
 interface Readiness {
@@ -66,6 +69,45 @@ function isRegistrySearch(method: string, target: string): boolean {
 function isDashboard(method: string, target: string): boolean {
   return method === 'GET' && target === '/api/v1/crm/dashboard';
 }
+
+type PublicPreliminaryRoute =
+  | { readonly kind: 'create' }
+  | { readonly kind: 'status'; readonly preliminaryId: string };
+
+function publicPreliminaryRoute(method: string, target: string): PublicPreliminaryRoute | null {
+  if (method === 'POST' && target === '/api/v1/public/preliminary-intakes') {
+    return { kind: 'create' };
+  }
+  if (method === 'GET') {
+    const match = /^\/api\/v1\/public\/preliminary-intakes\/([^/?#]+)\/status$/.exec(target);
+    if (match?.[1]) { return { kind: 'status', preliminaryId: match[1] }; }
+  }
+  return null;
+}
+
+export function registerPublicPreliminaryRouteFamilyPolicy(): void {
+  registerRouteFamilyPolicy({
+    prefix: '/api/v1/public/preliminary-intakes',
+    bodyLimit: P05_F_BODY_LIMIT_BYTES,
+    rawBody: true,
+    decorate: (res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+    },
+    problem: (proposedStatus, res) => {
+      const mapped = CLOSED_CODES[proposedStatus];
+      const status = mapped === undefined ? 500 : proposedStatus;
+      const code = mapped ?? 'INTERNAL_ERROR';
+      res.statusCode = status;
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Content-Type', 'application/problem+json');
+      res.end(JSON.stringify({ type: 'about:blank', title: code, status, code, requestId: randomUUID() }));
+    },
+  });
+}
+
+registerPublicPreliminaryRouteFamilyPolicy();
 
 type CrmPreliminaryRoute =
   | { readonly kind: 'list'; readonly query: string }
@@ -290,7 +332,23 @@ export function intakeBody(readiness: Readiness) {
     const detail = crmDetail(method,target);
     const search = isRegistrySearch(method,target);
     const preliminary = crmPreliminaryRoute(method,target);
+    const publicPreliminary = publicPreliminaryRoute(method,target);
     const contactTask = crmContactTaskRoute(method,target);
+    if (publicPreliminary !== null) {
+      void Promise.all([readiness.requestEffectsReady(), readiness.formSessionReady()]).then(([effectsReady, formReady]) => {
+        if (!effectsReady || !formReady) { return deny('NOT_READY'); }
+        if (!res.destroyed) {
+          readBoundedJson(req, res, next, {
+            limit: P05_F_BODY_LIMIT_BYTES,
+            decode: null,
+            forbidBody: method === 'GET',
+          });
+        }
+      }).catch(() => {
+        if (!res.destroyed) { closeAfterProblem(req, res); next(new RequestFailure('NOT_READY')); }
+      });
+      return;
+    }
     if (registryQueryString(method,target) === null && !isRegistryOptions(method,target) && !isDashboard(method,target)
       && !search && !detail && preliminary === null && contactTask === null && !matchP05Route(method,target)) {
       form(req,res,next); return;
@@ -360,7 +418,7 @@ function conditional(req: StaffRequest): string | undefined {
 export class RequestIntakeController {
   constructor(@Inject(REQUEST_INTAKE_HTTP) private readonly deps: HttpDependencies) {}
 
-  @All(['public/callback-requests','public/repair-requests','public/request-session','public/request-session/contact-mode',
+  @All(['public/callback-requests','public/repair-requests','public/preliminary-intakes','public/preliminary-intakes/:id/status','public/request-session','public/request-session/contact-mode',
     'public/request-session/phone-permissions','public/request-session/cancel','requests','requests/:id','requests/:id/commands/:command',
     'requests/search','requests/:id/card','requests/:id/events','requests/:id/comments','requests/:id/contact-details','crm/dashboard',
     'crm/preliminary-intakes','crm/preliminary-intakes/matches','crm/preliminary-intakes/:id/redeem','crm/preliminary-intakes/:id/cancel',
@@ -379,8 +437,9 @@ export class RequestIntakeController {
     const dashboard = isDashboard(method,target);
     const detail = crmDetail(method,target);
     const preliminary = crmPreliminaryRoute(method,target);
+    const publicPreliminary = publicPreliminaryRoute(method,target);
     const contactTask = crmContactTaskRoute(method,target);
-    if (matched === null && registry === null && !options && !search && !dashboard && detail === null && preliminary === null && contactTask === null) {
+    if (matched === null && registry === null && !options && !search && !dashboard && detail === null && preliminary === null && publicPreliminary === null && contactTask === null) {
       return deny('NOT_FOUND');
     }
     if (!await this.deps.readiness.requestEffectsReady()) { return deny('NOT_READY'); }
@@ -389,6 +448,64 @@ export class RequestIntakeController {
     if (cookies && Buffer.byteLength(cookies,'utf8') > F_MAX_COOKIE_BYTES) { return deny('BODY_TOO_LARGE'); }
     if (header(req,'authorization') !== undefined) { throw new AuthorizationError('UNAUTHORIZED'); }
     const service = this.deps.service;
+    if (publicPreliminary !== null) {
+      if (!await this.deps.readiness.formSessionReady()) { return deny('NOT_READY'); }
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      const origin = header(req, 'origin');
+      if (publicPreliminary.kind === 'status') {
+        if (origin !== undefined && origin !== this.deps.origin) { return deny('FORBIDDEN'); }
+        if (['x-csrf-token', 'idempotency-key', 'if-match', 'if-none-match'].some(key => header(req, key) !== undefined)) {
+          return deny('INVALID_REQUEST');
+        }
+        const proof: FProof = {
+          selector: header(req, 'x-form-session-id'),
+          csrf: undefined,
+          cookieHeader: cookies,
+          source: req.socket.remoteAddress ?? '',
+        };
+        const statusData = await service.readPreliminaryStatus(proof, publicPreliminary.preliminaryId);
+        sendJson(res, 200, statusData);
+        return;
+      }
+      if (origin !== this.deps.origin) { return deny('FORBIDDEN'); }
+      if (!/^application\/json(?:\s*;\s*charset\s*=\s*utf-8)?$/i.test(header(req, 'content-type') ?? '')) {
+        return deny('INVALID_REQUEST');
+      }
+      if (header(req, 'if-match') !== undefined || header(req, 'if-none-match') !== undefined) {
+        return deny('INVALID_REQUEST');
+      }
+      const key = header(req, 'idempotency-key') ?? '';
+      const rawBody = parseJsonObject(req);
+      assertAllowedKeys(rawBody, ['draft'], ['publicationIds']);
+      const rawDraft = rawBody['draft'];
+      if (rawDraft === null || typeof rawDraft !== 'object' || Array.isArray(rawDraft)) {
+        return deny('INVALID_REQUEST');
+      }
+      const rawPubs = rawBody['publicationIds'];
+      if (rawPubs !== undefined && (!Array.isArray(rawPubs) || rawPubs.some((v) => typeof v !== 'string'))) {
+        return deny('INVALID_REQUEST');
+      }
+      const proof: FProof = {
+        selector: header(req, 'x-form-session-id'),
+        csrf: header(req, 'x-csrf-token'),
+        cookieHeader: cookies,
+        source: req.socket.remoteAddress ?? '',
+      };
+      const result = await service.createPreliminary(proof, {
+        key,
+        draft: rawDraft as CreatePreliminaryInput['draft'],
+        ...(rawPubs === undefined ? {} : { publicationIds: rawPubs as readonly string[] }),
+      });
+      sendJson(res, result.replayed ? 200 : 201, {
+        preliminaryId: result.preliminaryId,
+        code: result.code,
+        version: result.version,
+        replayed: result.replayed,
+        expiresAt: result.expiresAt,
+        serviceNumber: result.serviceNumber,
+      });
+      return;
+    }
     if (search) {
       // JSON plus a non-simple header and an exact Origin bind this sensitive POST to the web app.
       if (header(req,'origin') !== this.deps.staff.origin || header(req,'x-auth-request') !== '1') { return deny('FORBIDDEN'); }
@@ -726,14 +843,19 @@ export class IntakeProblemFilter implements ExceptionFilter {
       status = { MALFORMED:400,ORIGIN:403,CSRF:403,UNAUTHENTICATED:401,FORBIDDEN:403,NOT_FOUND:404,
         CONFLICT:409,PAYLOAD_TOO_LARGE:413,UNSUPPORTED_MEDIA:415,UNPROCESSABLE:422,QUOTA:429,UNAVAILABLE:503,PII_REJECTED:400 }[error.code];
     }
-    if (error instanceof AuthorizationError) { status = error.code === 'UNAUTHORIZED' ? 401 : error.code === 'FORBIDDEN' ? 403 : 503; }
+    if (error instanceof AuthorizationError) {
+      status = error.code === 'UNAUTHORIZED' ? 401
+        : (error.code === 'FORBIDDEN' || error.code === 'PASSWORD_CHANGE_REQUIRED') ? 403 : 503;
+    }
     if (error instanceof FormSessionAuthError && error.clearCookieName !== null) {
       res.setHeader('Set-Cookie',formatHostCookie(error.clearCookieName,'',0));
     }
     const mapped = CLOSED_CODES[status];
     if (mapped === undefined) { status = 500; }
-    const code = error instanceof RequestFailure && Object.hasOwn(P05_PROBLEM_STATUS,error.code)
-      ? error.code : mapped ?? 'INTERNAL_ERROR';
+    const code = error instanceof AuthorizationError && error.code === 'PASSWORD_CHANGE_REQUIRED'
+      ? 'PASSWORD_CHANGE_REQUIRED'
+      : error instanceof RequestFailure && Object.hasOwn(P05_PROBLEM_STATUS,error.code)
+        ? error.code : mapped ?? 'INTERNAL_ERROR';
     res.statusCode=status;
     res.setHeader('Cache-Control','no-store');
     res.setHeader('Content-Type','application/problem+json');

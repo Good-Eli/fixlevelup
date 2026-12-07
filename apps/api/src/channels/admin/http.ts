@@ -107,6 +107,9 @@ export class ChannelAdminProblemFilter implements ExceptionFilter {
       } else if (exception.code === 'FORBIDDEN') {
         status = 403;
         code = CHANNEL_EVIDENCE_FORBIDDEN;
+      } else if (exception.code === 'PASSWORD_CHANGE_REQUIRED') {
+        status = 403;
+        code = 'PASSWORD_CHANGE_REQUIRED';
       }
     } else if (exception instanceof HttpException) {
       const proposed = exception.getStatus();
@@ -144,12 +147,16 @@ export class ChannelAdminController {
   private runRead<T>(
     req: StaffRequest,
     capability: ChannelAdminCapability,
-    fn: (ctx: ChannelAdminContext) => Promise<T>,
+    fn: (ctx: ChannelAdminContext, params: URLSearchParams) => Promise<T>,
+    allowedQuery: readonly string[] = [],
   ): Promise<T> {
     assertNoGetBody(req);
     expectExactOrigin(req, this.webConfig.origin);
     const token = sessionToken(req);
-    return this.authz.withChannelAdmin({ kind: 'staff-web', token }, [capability], fn);
+    return this.authz.withChannelAdmin({ kind: 'staff-web', token }, [capability], (ctx) => {
+      const params = queryParams(req, allowedQuery);
+      return fn(ctx, params);
+    });
   }
 
   private runMutation<B>(
@@ -164,6 +171,7 @@ export class ChannelAdminController {
     const token = sessionToken(req);
     requireMutation(req, token, this.webConfig);
     return this.authz.withChannelAdmin({ kind: 'staff-web', token }, [capability], async (ctx) => {
+      queryParams(req, []);
       const ref = targetRef();
       const headers = {
         idempotencyKey: header(req, 'idempotency-key'),
@@ -180,7 +188,6 @@ export class ChannelAdminController {
   @Get('channel-connections')
   async listConnections(@Req() req: StaffRequest, @Res() res: ServerResponse): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const dto = await this.runRead(req, 'channels.connections.read', (ctx) =>
       listChannelConnections(ctx.client, this.config));
     sendJson(res, 200, dto);
@@ -189,7 +196,6 @@ export class ChannelAdminController {
   @Get('channel-connections/:id')
   async readConnection(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const dto = await this.runRead(req, 'channels.connections.read', (ctx) =>
       readChannelConnection(ctx.client, this.config, uuidValue(idParam)));
     sendJson(res, 200, dto, etagOf(dto.rowVersion));
@@ -198,7 +204,6 @@ export class ChannelAdminController {
   @Post('channel-connections')
   async createConnection(@Req() req: StaffRequest, @Res() res: ServerResponse): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.connections.manage', 'CreateChannelConnection',
       () => 'new', false, parseCreateConnection,
       (ctx, cmd) => createChannelConnection(ctx.client, { staffId: ctx.staffId }, cmd));
@@ -208,7 +213,6 @@ export class ChannelAdminController {
   @Post('channel-connections/:id/configurations')
   async reviseConfiguration(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.connections.manage', 'ReviseChannelConnectionConfiguration',
       () => uuidValue(idParam), true, parseReviseConfiguration,
       (ctx, cmd) => reviseChannelConnectionConfiguration(ctx.client, { staffId: ctx.staffId }, cmd.targetRef, cmd));
@@ -218,7 +222,6 @@ export class ChannelAdminController {
   @Post('channel-connections/:id/check-runs')
   async requestCheckRuns(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.readiness.run', 'RequestChannelReadinessChecks',
       () => uuidValue(idParam), true, parseCheckRuns,
       (ctx, cmd) => requestChannelReadinessChecks(ctx.client, { staffId: ctx.staffId }, cmd.targetRef, cmd));
@@ -228,7 +231,6 @@ export class ChannelAdminController {
   @Post('channel-connections/:id/capability-evidence')
   async recordCapabilityEvidence(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.evidence.attest', 'RecordChannelCapabilityEvidence',
       () => uuidValue(idParam), true, parseCapabilityEvidence,
       (ctx, cmd) => recordChannelCapabilityEvidence(ctx.client, { staffId: ctx.staffId }, cmd.targetRef, cmd));
@@ -238,7 +240,6 @@ export class ChannelAdminController {
   @Post('channel-capability-evidence/:id/revocations')
   async revokeCapabilityEvidence(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.evidence.attest', 'RevokeChannelCapabilityEvidence',
       () => uuidValue(idParam), false, parseReason,
       (ctx, cmd) => revokeChannelCapabilityEvidence(ctx.client, { staffId: ctx.staffId }, cmd.targetRef, cmd));
@@ -248,7 +249,6 @@ export class ChannelAdminController {
   @Post('channel-connections/:id/live-acceptance-runs')
   async startLiveAcceptance(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.live.acceptance.run', 'StartChannelLiveAcceptance',
       () => uuidValue(idParam), true, parseStartLive,
       (ctx, cmd) => startChannelLiveAcceptance(ctx.client, { staffId: ctx.staffId }, this.config, cmd.targetRef, cmd));
@@ -258,7 +258,6 @@ export class ChannelAdminController {
   @Post('channel-live-acceptance-runs/:id/abort')
   async abortLiveAcceptance(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.live.acceptance.run', 'AbortChannelLiveAcceptanceRun',
       () => uuidValue(idParam), false, parseReason,
       (ctx, cmd) => abortChannelLiveAcceptanceRun(ctx.client, { staffId: ctx.staffId }, cmd.targetRef, cmd));
@@ -268,7 +267,6 @@ export class ChannelAdminController {
   @Post('channel-live-acceptances/:id/revocations')
   async revokeLive(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.live.acceptance.run', 'RevokeLiveAcceptance',
       () => uuidValue(idParam), false, parseRevokeLive,
       (ctx, cmd) => revokeLiveAcceptance(ctx.client, { staffId: ctx.staffId }, cmd.targetRef, cmd));
@@ -278,7 +276,6 @@ export class ChannelAdminController {
   @Post('channel-connections/:id/maintenance')
   async setMaintenance(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.maintenance.manage', 'SetChannelMaintenance',
       () => uuidValue(idParam), true, parseMaintenance,
       (ctx, cmd) => setChannelMaintenance(ctx.client, { staffId: ctx.staffId }, cmd.targetRef, cmd));
@@ -288,7 +285,6 @@ export class ChannelAdminController {
   @Post('channel-connections/:id/suspensions')
   async suspendConnection(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.connections.manage', 'SuspendChannelConnection',
       () => uuidValue(idParam), true, parseReason,
       (ctx, cmd) => setChannelConnectionState(ctx.client, { staffId: ctx.staffId }, cmd.targetRef, 'SUSPENDED', cmd));
@@ -298,7 +294,6 @@ export class ChannelAdminController {
   @Post('channel-connections/:id/resumptions')
   async resumeConnection(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('id') idParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.connections.manage', 'ResumeChannelConnection',
       () => uuidValue(idParam), true, parseReason,
       (ctx, cmd) => setChannelConnectionState(ctx.client, { staffId: ctx.staffId }, cmd.targetRef, 'ACTIVE', cmd));
@@ -308,29 +303,28 @@ export class ChannelAdminController {
   @Get('settings/customer-channel-options')
   async readOptionsCatalog(@Req() req: StaffRequest, @Res() res: ServerResponse): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    const params = queryParams(req, ['purpose']);
-    const purpose = params.get('purpose');
-    if (purpose !== null && purpose !== 'REQUEST_CONFIRMATION') { refuse('CHANNEL_EVIDENCE_INVALID'); }
-    const dto = await this.runRead(req, 'channels.options.read', (ctx) =>
-      readChannelOptionsCatalog(ctx.client, this.config));
+    const dto = await this.runRead(req, 'channels.options.read', (ctx, params) => {
+      const purpose = params.get('purpose');
+      if (purpose !== null && purpose !== 'REQUEST_CONFIRMATION') { refuse('CHANNEL_EVIDENCE_INVALID'); }
+      return readChannelOptionsCatalog(ctx.client, this.config);
+    }, ['purpose']);
     sendJson(res, 200, dto, etagOf(dto.rowVersion));
   }
 
   @Get('settings/customer-channel-options/history')
   async readOptionsHistory(@Req() req: StaffRequest, @Res() res: ServerResponse): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    const params = queryParams(req, ['limit', 'cursor']);
-    const limit = parsePositiveIntQuery(params.get('limit'), 1, 100) ?? 20;
-    const cursor = parsePositiveIntQuery(params.get('cursor'), 1, Number.MAX_SAFE_INTEGER);
-    const dto = await this.runRead(req, 'channels.options.read', (ctx) =>
-      readChannelOptionsHistory(ctx.client, limit, cursor));
+    const dto = await this.runRead(req, 'channels.options.read', (ctx, params) => {
+      const limit = parsePositiveIntQuery(params.get('limit'), 1, 100) ?? 20;
+      const cursor = parsePositiveIntQuery(params.get('cursor'), 1, Number.MAX_SAFE_INTEGER);
+      return readChannelOptionsHistory(ctx.client, limit, cursor);
+    }, ['limit', 'cursor']);
     sendJson(res, 200, dto);
   }
 
   @Post('settings/customer-channel-options/:provider/drafts')
   async createOptionDraft(@Req() req: StaffRequest, @Res() res: ServerResponse, @Param('provider') providerParam: string): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.options.manage', 'CreateChannelOptionDraft',
       () => parseProvider(providerParam), false, parseCreateDraft,
       (ctx, cmd) => createChannelOptionDraft(ctx.client, { staffId: ctx.staffId }, parseProvider(providerParam), cmd));
@@ -345,7 +339,6 @@ export class ChannelAdminController {
     @Param('id') idParam: string,
   ): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.options.manage', 'UpdateChannelOptionDraft',
       () => `${parseProvider(providerParam)}/${uuidValue(idParam)}`, true, parseUpdateDraft,
       (ctx, cmd) => updateChannelOptionDraft(ctx.client, { staffId: ctx.staffId },
@@ -356,10 +349,10 @@ export class ChannelAdminController {
   @Post('settings/customer-channel-options/publications/validate')
   async validatePublication(@Req() req: StaffRequest, @Res() res: ServerResponse): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const token = sessionToken(req);
     requireMutation(req, token, this.webConfig);
     const dto = await this.authz.withChannelAdmin({ kind: 'staff-web', token }, ['channels.options.read'], async (ctx) => {
+      queryParams(req, []);
       if (header(req, 'idempotency-key') !== undefined || header(req, 'if-match') !== undefined) {
         refuse('CHANNEL_EVIDENCE_INVALID');
       }
@@ -372,7 +365,6 @@ export class ChannelAdminController {
   @Post('settings/customer-channel-options/publications')
   async publishCatalog(@Req() req: StaffRequest, @Res() res: ServerResponse): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.options.publish', 'PublishChannelCatalog',
       () => 'catalog', true, parsePublish,
       (ctx, cmd) => publishChannelCatalog(ctx.client, { staffId: ctx.staffId }, this.config, cmd));
@@ -382,7 +374,6 @@ export class ChannelAdminController {
   @Get('settings/customer-channels/policy')
   async readPolicy(@Req() req: StaffRequest, @Res() res: ServerResponse): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const dto = await this.runRead(req, 'channels.options.read', (ctx) => readChannelPolicy(ctx.client));
     sendJson(res, 200, dto, etagOf(dto.rowVersion));
   }
@@ -390,7 +381,6 @@ export class ChannelAdminController {
   @Post('settings/customer-channels/policy-versions')
   async updatePolicy(@Req() req: StaffRequest, @Res() res: ServerResponse): Promise<void> {
     res.setHeader('Cache-Control', 'no-store');
-    queryParams(req, []);
     const outcome = await this.runMutation(req, 'channels.settings.manage', 'UpdateChannelPolicy',
       () => 'policy', true, parsePolicy,
       (ctx, cmd) => updateChannelPolicy(ctx.client, { staffId: ctx.staffId }, cmd));

@@ -119,8 +119,12 @@ function authorizationFixture(options: GrantOptions = {}) {
     if (sql.startsWith('BEGIN') || sql.includes('pg_advisory_xact_lock') || sql === 'COMMIT' || sql === 'ROLLBACK'
       || sql === 'SET LOCAL synchronous_commit=on') {
       // plumbing only
-    } else if (sql.startsWith('SELECT staff_id, telegram_link_id')) {
-      rows = [{ staff_id: staffId, telegram_link_id: options.telegram ? 'link' : null }];
+    } else if (sql.startsWith('SELECT staff_id, channel, telegram_link_id')) {
+      rows = [{
+        staff_id: staffId,
+        channel: options.telegram ? 'STAFF_TELEGRAM' : 'CRM',
+        telegram_link_id: options.telegram ? 'link' : null,
+      }];
     } else if (sql.startsWith('SELECT id, role, auth_version')) {
       rows = [{ id: staffId, role: marker, auth_version: 8 }];
     } else if (sql.startsWith('SELECT id FROM foundation.web_sessions')) {

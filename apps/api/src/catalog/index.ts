@@ -1,5 +1,5 @@
 export type * from './contracts.js';
-export { DIRECTORY_KINDS, ITEM_KINDS, PRICE_VISIBILITIES } from './contracts.js';
+export { COMPLEXITY_TIERS, DIRECTORY_KINDS, ITEM_KINDS, PRICE_VISIBILITIES, WARRANTY_MODES } from './contracts.js';
 export { CatalogError, CatalogInternalError } from './validation.js';
 export type { CatalogErrorCode } from './validation.js';
 export { archiveDirectory, createDirectory, publishDirectory } from './directory.js';

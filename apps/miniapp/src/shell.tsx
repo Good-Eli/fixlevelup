@@ -3,7 +3,7 @@ import { App } from './App.js';
 import { FilesSheet } from './files-sheet.js';
 import { RequestSheet } from './request-sheet.js';
 import { resolveSheetRoute, SHEET_TEXT } from './sheet-protocol.js';
-import { readyPlatformSheet } from './webapp.js';
+import { applyPlatformTheme, readyPlatformSheet } from './webapp.js';
 
 /**
  * D113: оболочка Mini App. Технический стенд P01 (`App`) рендерится **только** на `/`
@@ -19,7 +19,11 @@ export function MiniAppShell({ pathname }: { readonly pathname?: string }) {
   useEffect(() => {
     if (routeKind === 'FILES') { document.title = SHEET_TEXT.filesTitle; }
     if (routeKind === 'REQUEST') { document.title = SHEET_TEXT.requestTitle; }
-    if (routeProvider !== null) { readyPlatformSheet(routeProvider); }
+    if (routeProvider !== null) {
+      readyPlatformSheet(routeProvider);
+      return applyPlatformTheme(routeProvider);
+    }
+    return undefined;
   }, [routeKind, routeProvider]);
 
   switch (route.kind) {

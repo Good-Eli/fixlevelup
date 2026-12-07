@@ -12,7 +12,7 @@
  * the message, so a validation error can never leak a body, a legal basis or a
  * raw session token.
  */
-import { LegalPortError } from './legal-contract.js';
+import { LEGAL_PURPOSES, LegalPortError } from './legal-contract.js';
 import type {
   CreateLegalDocumentInput,
   LegalDocumentKind, LegalPurpose, PublishLegalDocumentVersionInput, SessionProof,
@@ -34,7 +34,7 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const TOKEN = /^[A-Za-z0-9_-]{16,512}$/;
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 
-const PURPOSES: readonly LegalPurpose[] = ['REQUEST_PROCESSING', 'ADDRESS_COVERAGE', 'MARKETING'];
+const PURPOSES: readonly LegalPurpose[] = LEGAL_PURPOSES;
 const KINDS: readonly LegalDocumentKind[] = ['POLICY', 'CONSENT_FORM', 'OPT_IN_NOTICE'];
 
 function invalid(): never {

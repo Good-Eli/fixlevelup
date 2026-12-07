@@ -3,12 +3,18 @@ import { type P04Body } from '@fixlevelup/p03-contracts/p04';
 import { Text } from '../management-ui';
 import { P04Form } from './shared';
 import {
-  estimateCreateFields, estimateFields, fixedFields, POLICY_LIMITS, policyFields, RULE_BASES, RULE_METHODS, ROUNDING_MODES,
-  ruleFields, schedule, utc, type CityFault, type Label, type PolicyRows, type RuleKind,
+  estimateCreateFields, estimateFields, fixedFields, formatBpsPercent, formatMinorRubles, ITEM_ROUNDING_STEP_LABELS,
+  ITEM_ROUNDING_STEPS, percentToBps, POLICY_LIMITS, policyFields, previewMarkupRounding, REFERRAL_REWARD_MODE_LABELS,
+  REFERRAL_REWARD_MODES, REFERRAL_SAME_ADDRESS_LABELS, REFERRAL_SAME_ADDRESS_POLICIES, ROUNDING_MODES,
+  rublesToMinor, RULE_BASES, RULE_METHODS, ruleFields, schedule, utc,
+  type CityFault, type Label, type PolicyRows, type RoundingMode, type RuleKind,
 } from './city-wires';
 
-export function Option({ name, label, options }: { name: string; label: string; options: readonly string[] }) {
-  return <label>{label}<select aria-label={label} name={name} required defaultValue=""><option value="">Выберите…</option>
+export function Option({ name, label, options, onChange }: {
+  name: string; label: string; options: readonly string[]; onChange?: (value: string) => void;
+}) {
+  return <label>{label}<select aria-label={label} name={name} required defaultValue=""
+    onChange={onChange ? e => { onChange(e.currentTarget.value); } : undefined}><option value="">Выберите…</option>
     {options.map(option => <option key={option}>{option}</option>)}
   </select></label>;
 }
@@ -108,6 +114,12 @@ export function RuleForm({ kind, categories, ...props }: FormBindings<ReturnType
         <option value="">Выберите…</option><option value="yes">Да</option><option value="no">Нет</option>
       </select></label>
     </>}
+    {kind === 'DISCOUNT' && <fieldset>
+      <legend>Показательная кнопка скидки (D122)</legend>
+      <label><input name="showcaseButtonEnabled" type="checkbox"/>Показывать мастером как кнопку скидки при клиенте</label>
+      <label>Порядок кнопки (0–99)<input name="showcaseButtonOrder" inputMode="numeric" pattern="0|[1-9][0-9]?" maxLength={2}/></label>
+      <small>Задайте порядок от 0 до 99 только при включённой показательной скидке.</small>
+    </fieldset>}
   </TemporalForm>;
 }
 
@@ -120,8 +132,23 @@ function Rows({ label, section, count, min = 0, change, render }: {
       <button type="button" disabled={count <= min} onClick={() => { change(count - 1); }}>Удалить последнюю: {label}</button></div>
   </fieldset>;
 }
+function renderMarkupPreview(baseText: string, markupText: string, stepMinor: string, roundingMode: RoundingMode): string {
+  try {
+    const baseMinor = rublesToMinor(baseText.trim() || '0');
+    const markupBps = markupText.trim() === '' ? 0 : percentToBps(markupText);
+    const preview = previewMarkupRounding(baseMinor, markupBps, stepMinor, roundingMode);
+    return `База каталога: ${formatMinorRubles(preview.catalogBaseMinor)} · С наценкой (${formatBpsPercent(markupBps)}): ${formatMinorRubles(preview.rawMarkedUpMinor)} · Клиенту: ${formatMinorRubles(preview.presentedMinor)} · Дельта округления: ${formatMinorRubles(preview.roundingDeltaMinor)}`;
+  } catch {
+    return 'Введите корректные значения базы (₽), потолка наценки (0–100% с шагом 0.5%) и шага для предпросмотра.';
+  }
+}
+
 export function PolicyForm({ rules, ...props }: FormBindings<ReturnType<typeof policyFields>> & { rules: readonly Label[] }) {
   const [rows, setRows] = useState<PolicyRows>({ units: 1, priorities: 0, compatibilities: 0 });
+  const [previewBase, setPreviewBase] = useState('1500');
+  const [previewMarkup, setPreviewMarkup] = useState('');
+  const [previewStep, setPreviewStep] = useState('1');
+  const [previewMode, setPreviewMode] = useState<RoundingMode>('HALF_UP');
   const change = (section: keyof PolicyRows) => (count: number) => { setRows(previous => ({ ...previous, [section]: count })); };
   return <TemporalForm {...props} noun="политику" parse={form => policyFields(form, rows, rules)} restore={form => {
     function count(prefix: string, max: number) {
@@ -131,12 +158,55 @@ export function PolicyForm({ rules, ...props }: FormBindings<ReturnType<typeof p
     }
     setRows({ units: Math.max(1, count('unit', POLICY_LIMITS.units)), priorities: count('priority-rule', POLICY_LIMITS.priorities),
       compatibilities: count('left-rule', POLICY_LIMITS.compatibilities) });
+    const markup = form.get('maxMasterMarkupBps');
+    const step = form.get('itemRoundingStepMinor');
+    setPreviewMarkup(typeof markup === 'string' ? markup : '');
+    setPreviewStep(typeof step === 'string' ? step : '1');
+    setPreviewMode(ROUNDING_MODES.find(mode => mode === form.get('roundingMode')) ?? 'HALF_UP');
   }}>
     <Currency/><Text name="taxDisplay" label="Отображение налога" max={200}/>
-    <Option name="roundingMode" label="Округление" options={ROUNDING_MODES}/>
+    <Option name="roundingMode" label="Округление" options={ROUNDING_MODES} onChange={selected => {
+      const mode = ROUNDING_MODES.find(entry => entry === selected);
+      if (mode !== undefined) { setPreviewMode(mode); }
+    }}/>
     <Minor name="maxManualDeltaMinor" label="Максимальная ручная дельта (минорные единицы)"/>
     <Text name="expressThresholdMinutes" label="Порог ЭКСПРЕСС (минуты)" max={4} pattern="[0-9]+" required={false}/>
     <small>Порог ЭКСПРЕСС: 15–1440 минут; по умолчанию 120. Пустое поле сохраняет значение по умолчанию.</small>
+    <fieldset>
+      <legend>Гарантийный коридор (D120)</legend>
+      <label>Мин. месяцев (1–60)<input name="warrantyMinMonths" inputMode="numeric" pattern="[1-9][0-9]?" maxLength={2}/></label>
+      <label>Макс. месяцев (1–60)<input name="warrantyMaxMonths" inputMode="numeric" pattern="[1-9][0-9]?" maxLength={2}/></label>
+      <small>Укажите обе границы (мин ≤ макс) или оставьте оба поля пустыми, если коридор ещё не настроен.</small>
+    </fieldset>
+    <fieldset>
+      <legend>Наценка мастера и округление сметы (D121)</legend>
+      <label>Потолок наценки (%)<input name="maxMasterMarkupBps" inputMode="decimal" placeholder="0" maxLength={5} onChange={e => { setPreviewMarkup(e.currentTarget.value); }}/></label>
+      <small>От 0 до 100% с шагом 0.5%. Пустое поле сохраняет 0% (выключено).</small>
+      <label>Шаг авто-округления позиций<select aria-label="Шаг авто-округления позиций" name="itemRoundingStepMinor" defaultValue="1" onChange={e => { setPreviewStep(e.currentTarget.value); }}>
+        {ITEM_ROUNDING_STEPS.map(step => <option key={step} value={step}>{ITEM_ROUNDING_STEP_LABELS[step]}</option>)}
+      </select></label>
+      <div>
+        <label>Пример базовой цены для предпросмотра (₽)<input inputMode="decimal" value={previewBase} onChange={e => { setPreviewBase(e.currentTarget.value); }}/></label>
+        <p data-preview="markup-rounding">{renderMarkupPreview(previewBase, previewMarkup, previewStep, previewMode)}</p>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Реферальная программа (D123)</legend>
+      <label><input name="referralEnabled" type="checkbox"/>Включить реферальную программу в городе</label>
+      <div>
+        <span>Режим награды пригласившему:</span>
+        {REFERRAL_REWARD_MODES.map(mode => <label key={mode}>
+          <input type="radio" name="referralRewardMode" value={mode} defaultChecked={mode === 'BONUS_WALLET'}/>
+          {REFERRAL_REWARD_MODE_LABELS[mode]}
+        </label>)}
+      </div>
+      <label>Скидка другу (₽)<input name="referralFriendDiscountMinor" inputMode="decimal" placeholder="0" maxLength={19}/></label>
+      <label>Награда пригласившему (₽)<input name="referralReferrerRewardMinor" inputMode="decimal" placeholder="0" maxLength={19}/></label>
+      <label>Правило при совпадении адреса<select aria-label="Правило при совпадении адреса" name="referralSameAddressPolicy" defaultValue="WALLET_FREE_CASHBACK_REVIEW">
+        {REFERRAL_SAME_ADDRESS_POLICIES.map(policy => <option key={policy} value={policy}>{REFERRAL_SAME_ADDRESS_LABELS[policy]}</option>)}
+      </select></label>
+      <small>Изменение настроек не затрагивает ранее выданные обещания при подаче заявки и не сжигает накопленные бонусные рубли.</small>
+    </fieldset>
     <Rows label="Точность единиц" section="units" count={rows.units} min={1} change={change('units')} render={i => <>
       <Text name={`unit-${String(i)}`} label="Код единицы" max={24} pattern="[a-z][a-z0-9]*(?:-[a-z0-9]+)*"/>
       <Text name={`scale-${String(i)}`} label="Шкала (0–6)" max={1} pattern="[0-6]"/>

@@ -1,6 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { ConflictException, ForbiddenException, HttpException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import type { PoolClient } from 'pg';
+import { problemHttpException } from '../runtime/problem.filter.js';
+import { hashPassword, isValidPassword } from './password.js';
 import { AUTHORIZATION_SERVICE } from '../authz/authorization.resources.js';
 import { AuthorizationError, isSystemAdmin } from '../authz/authorization.service.js';
 import type { AuthorizationServiceApi, EffectiveRole, SessionProof, StaffWriteContext } from '../authz/authorization.service.js';
@@ -70,7 +72,7 @@ async function requireDelegable(ctx: StaffWriteContext, roleId: string): Promise
      JOIN foundation.roles r ON r.id=rp.role_id
      WHERE rp.role_id=$1 AND rp.enabled
        AND (rp.permission_code=ANY($2::text[]) OR (p.active
-         AND NOT (p.code IN ('staff.self.read','staff.self.update','staff.self.deactivate')
+         AND NOT (p.code IN ('staff.self.read','staff.self.update','staff.self.deactivate','staff.self.push.manage','staff.self.alertchannels.manage')
            AND rp.scope_type='SELF' AND NOT p.protected)))`, [roleId, [...P03_CAPABILITIES, ...P04_CAPABILITIES, ...P05_CAPABILITIES, ...CHANNEL_ADMIN_CAPABILITIES, ...CLOUD_WITNESS_CAPABILITIES]])).rows;
   const globalGeo = new Set((ctx.geoPermissions ?? []).filter((g) => g.scope === 'GLOBAL').map((g) => g.code));
   for (const row of rows) {
@@ -221,6 +223,209 @@ export class StaffService {
       await ctx.client.query('UPDATE foundation.staff SET role=$2,auth_version=auth_version+1 WHERE id=$1', [row.id, marker]);
       await record(ctx.client, 'STAFF_ROLE_ASSIGNED', { by: ctx.staffId, target: row.id, oldRoleId: row.role_id, newRoleId: roleId });
       return acknowledgement(ctx, target, expected + 1);
+    });
+  }
+
+  provisionWebCredentials(
+    proof: SessionProof,
+    id: string,
+    expected: number,
+    input: {
+      readonly mode: 'PROVISION' | 'RESET_PASSWORD';
+      readonly login?: string;
+      readonly password?: string;
+      readonly generatePassword?: boolean;
+      readonly mustChangePassword?: boolean;
+      readonly reason: string;
+    },
+  ): Promise<{
+    readonly created: boolean;
+    readonly staffId: string;
+    readonly login: string;
+    readonly generatedPassword?: string;
+    readonly mustChangePassword: boolean;
+    readonly authVersion: number;
+    readonly version: number;
+  }> {
+    const LOGIN_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,254}$/;
+    const mustChange = input.mustChangePassword ?? true;
+    const reason = input.reason.trim();
+    if (!reason || Array.from(reason).length > 500 || /[\p{Cc}\p{Cf}\p{Cs}]/u.test(input.reason)) {
+      throw problemHttpException(400, 'INVALID_INPUT');
+    }
+    if (input.mode === 'PROVISION') {
+      if (typeof input.login !== 'string' || !LOGIN_RE.test(input.login)) {
+        throw problemHttpException(400, 'INVALID_INPUT');
+      }
+    } else if (input.login !== undefined) {
+      throw problemHttpException(400, 'INVALID_INPUT');
+    }
+    const wantsGenerated = input.generatePassword === true;
+    if (wantsGenerated && input.password !== undefined) {
+      throw problemHttpException(400, 'INVALID_INPUT');
+    }
+    let plainPassword: string;
+    let generatedPassword: string | undefined;
+    if (wantsGenerated) {
+      generatedPassword = randomBytes(18).toString('base64url');
+      plainPassword = generatedPassword;
+    } else {
+      if (!isValidPassword(input.password)) {
+        throw problemHttpException(400, 'INVALID_INPUT');
+      }
+      plainPassword = input.password;
+    }
+    const target: StaffTarget = { kind: 'general', id };
+    return (async () => {
+      const passwordHash = await hashPassword(plainPassword);
+      return this.auth.authorizeForWrite(proof, 'staff.credentials.manage', GLOBAL_SCOPE, async (ctx) => {
+        if (!isSystemAdmin(ctx.role)) { throw new ForbiddenException(); }
+        const row = await loadTarget(ctx, target, true);
+        if ((row.role_type === 'SYSTEM' && row.role === 'ADMIN') || row.channel_marker === 'ADMIN') {
+          throw problemHttpException(409, 'ADMIN_TARGET_FORBIDDEN');
+        }
+        if (row.employment_state !== 'ACTIVE') {
+          throw problemHttpException(409, 'TARGET_INACTIVE');
+        }
+        if (row.auth_version + row.profile_version !== expected) {
+          throw new HttpException('Precondition Failed', 412);
+        }
+        const existing = await ctx.client.query<{ login: string }>(
+          'SELECT login FROM foundation.staff_web_credentials WHERE staff_id=$1 FOR UPDATE',
+          [row.id],
+        );
+        let finalLogin: string;
+        if (input.mode === 'PROVISION') {
+          if (existing.rowCount !== 0) {
+            throw new ConflictException();
+          }
+          finalLogin = input.login as string;
+          const dup = await ctx.client.query(
+            'SELECT 1 FROM foundation.staff_web_credentials WHERE login=$1',
+            [finalLogin],
+          );
+          if (dup.rowCount !== 0) {
+            throw problemHttpException(409, 'LOGIN_TAKEN');
+          }
+          try {
+            await ctx.client.query(
+              `INSERT INTO foundation.staff_web_credentials (staff_id, login, password_hash, must_change_password, updated_at)
+               VALUES ($1, $2, $3, $4, clock_timestamp())`,
+              [row.id, finalLogin, passwordHash, mustChange],
+            );
+          } catch (error) {
+            if (error && typeof error === 'object' && 'code' in error && error.code === '23505') {
+              throw problemHttpException(409, 'LOGIN_TAKEN');
+            }
+            throw error;
+          }
+        } else {
+          const existingRow = existing.rows[0];
+          if (!existingRow) {
+            throw new ConflictException();
+          }
+          finalLogin = existingRow.login;
+          await ctx.client.query(
+            `UPDATE foundation.staff_web_credentials
+             SET password_hash=$2, must_change_password=$3, updated_at=clock_timestamp()
+             WHERE staff_id=$1`,
+            [row.id, passwordHash, mustChange],
+          );
+        }
+        const updatedStaff = await ctx.client.query<{ auth_version: number; profile_version: number }>(
+          'UPDATE foundation.staff SET auth_version=auth_version+1 WHERE id=$1 RETURNING auth_version, profile_version',
+          [row.id],
+        );
+        const nextStaff = updatedStaff.rows[0];
+        if (!nextStaff) { throw new AuthorizationError('FAILED'); }
+        await ctx.client.query(
+          'UPDATE foundation.web_sessions SET revoked_at=clock_timestamp() WHERE staff_id=$1 AND revoked_at IS NULL',
+          [row.id],
+        );
+        const hasPush = await ctx.client.query<{ present: boolean }>(
+          "SELECT to_regclass('foundation.staff_push_subscriptions') IS NOT NULL AS present",
+        );
+        if (hasPush.rows[0]?.present === true) {
+          await ctx.client.query(
+            `UPDATE foundation.staff_push_subscriptions
+             SET state='REVOKED', revoked_at=clock_timestamp(), revoked_reason='ADMIN_REVOKED'
+             WHERE staff_id=$1 AND state='ACTIVE'`,
+            [row.id],
+          );
+        }
+        await record(ctx.client, input.mode === 'PROVISION' ? 'STAFF_WEB_CREDENTIALS_PROVISIONED' : 'STAFF_WEB_CREDENTIALS_RESET', {
+          by: ctx.staffId,
+          target: row.id,
+          mustChangePassword: mustChange ? 1 : 0,
+          reason,
+        });
+        return {
+          created: input.mode === 'PROVISION',
+          staffId: row.id,
+          login: finalLogin,
+          ...(generatedPassword !== undefined ? { generatedPassword } : {}),
+          mustChangePassword: mustChange,
+          authVersion: nextStaff.auth_version,
+          version: nextStaff.auth_version + nextStaff.profile_version,
+        };
+      });
+    })();
+  }
+
+  revokeAllSessions(
+    proof: SessionProof,
+    id: string,
+    expected: number,
+    reasonInput: string,
+  ): Promise<{ readonly staffId: string; readonly authVersion: number; readonly version: number; readonly revokedCount: number }> {
+    const reason = reasonInput.trim();
+    if (!reason || Array.from(reason).length > 500 || /[\p{Cc}\p{Cf}\p{Cs}]/u.test(reasonInput)) {
+      throw new BadRequestException();
+    }
+    const target: StaffTarget = { kind: 'general', id };
+    return this.auth.authorizeForWrite(proof, 'staff.credentials.manage', GLOBAL_SCOPE, async (ctx) => {
+      if (!isSystemAdmin(ctx.role)) { throw new ForbiddenException(); }
+      const row = await loadTarget(ctx, target, true);
+      if ((row.role_type === 'SYSTEM' && row.role === 'ADMIN') || row.channel_marker === 'ADMIN') {
+        throw problemHttpException(409, 'ADMIN_TARGET_FORBIDDEN');
+      }
+      if (row.auth_version + row.profile_version !== expected) {
+        throw new HttpException('Precondition Failed', 412);
+      }
+      const updatedStaff = await ctx.client.query<{ auth_version: number; profile_version: number }>(
+        'UPDATE foundation.staff SET auth_version=auth_version+1 WHERE id=$1 RETURNING auth_version, profile_version',
+        [row.id],
+      );
+      const nextStaff = updatedStaff.rows[0];
+      if (!nextStaff) { throw new AuthorizationError('FAILED'); }
+      const revoked = await ctx.client.query(
+        'UPDATE foundation.web_sessions SET revoked_at=clock_timestamp() WHERE staff_id=$1 AND revoked_at IS NULL',
+        [row.id],
+      );
+      const hasPush = await ctx.client.query<{ present: boolean }>(
+        "SELECT to_regclass('foundation.staff_push_subscriptions') IS NOT NULL AS present",
+      );
+      if (hasPush.rows[0]?.present === true) {
+        await ctx.client.query(
+          `UPDATE foundation.staff_push_subscriptions
+           SET state='REVOKED', revoked_at=clock_timestamp(), revoked_reason='ADMIN_REVOKED'
+           WHERE staff_id=$1 AND state='ACTIVE'`,
+          [row.id],
+        );
+      }
+      const revokedCount = revoked.rowCount ?? 0;
+      await record(ctx.client, 'STAFF_SESSIONS_REVOKED', {
+        by: ctx.staffId,
+        target: row.id,
+        revokedCount,
+        reason,
+      });
+      return {
+        staffId: row.id,
+        authVersion: nextStaff.auth_version,
+        version: nextStaff.auth_version + nextStaff.profile_version,
+        revokedCount,
+      };
     });
   }
 }

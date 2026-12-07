@@ -325,6 +325,7 @@ export const VK_CAPABILITIES: LivingCardCapabilities = Object.freeze({
   supportsRichBlocks: false,
   supportsCompactTable: false,
   supportsExpandableBlocks: false,
+  supportsCopyButton: false,
   editWindowSeconds: 86_400,
   maxButtonsPerRow: 5,
   maxRows: 6,
@@ -335,7 +336,7 @@ export const VK_CAPABILITIES: LivingCardCapabilities = Object.freeze({
 export const MAX_CAPABILITIES: LivingCardCapabilities = Object.freeze({
   ...TELEGRAM_CAPABILITIES,
   supportsCopyButton: false,
-  supportsButtonStyles: false,
+  supportsButtonStyles: true,
   maxButtonsPerRow: 7,
   maxRows: 30,
   maxTotalButtons: null,

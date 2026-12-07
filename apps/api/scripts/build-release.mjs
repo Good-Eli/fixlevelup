@@ -18,6 +18,9 @@ const prohibited = [
   'infrastructure/cloud-witness',
   // The T bootstrap entry point mounts that subtree, so it is T-only as well.
   'bootstrap/t-main.js',
+  // STAFF-PWA-CORE: T-only MAX alert bridge and T worker entrypoint.
+  'staff-notifications/alert-channels-bridge',
+  'bootstrap/t-worker.js',
 ];
 
 /** tsc never removes files excluded by a new build config. Refuse to certify a

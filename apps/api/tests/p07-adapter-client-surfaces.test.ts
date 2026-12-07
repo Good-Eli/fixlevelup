@@ -228,7 +228,9 @@ describe('D113 · канонический транспорт OPEN_MINIAPP_SHEET
     expect(resolveSheetRoute('/tg/files')).toEqual({ kind: 'FILES', provider: 'telegram' });
     expect(resolveSheetRoute('/max/files')).toEqual({ kind: 'FILES', provider: 'max' });
     expect(resolveSheetRoute('/max/request')).toEqual({ kind: 'REQUEST', provider: 'max' });
+    expect(resolveSheetRoute('/vk/files')).toEqual({ kind: 'FILES', provider: 'vk' });
     expect(resolveSheetRoute('/max')).toEqual({ kind: 'UNKNOWN' });
+    expect(resolveSheetRoute('/vk')).toEqual({ kind: 'UNKNOWN' });
     expect(resolveSheetRoute('/tg/request')).toEqual({ kind: 'UNKNOWN' });
   });
 
@@ -272,6 +274,23 @@ describe('D113 · 5-й bootstrap-маршрут и photo-only галерея', (
     expect(calls[0]?.init.headers['X-Max-Init-Data']).toBe('init-data-max-1234567890');
     expect(calls[0]?.init.headers).not.toHaveProperty('X-Telegram-Init-Data');
     expect(result.files[0]).toEqual({ id: FILE_ID, mime: 'image/webp', bytes: 4096 });
+    expect(JSON.stringify(result)).not.toContain('sourceKind');
+  });
+
+  it('использует X-Vk-Launch-Params и /api/v1/channels/vk/miniapp/files/* для VK', async () => {
+    const { calls, fetchImpl } = sheetFetch([{ body: { requestHandle: 'handle-1234567890',
+      files: [{ ...PHOTO_FILE, mime: 'image/png', sourceKind: 'CLIENT_UPLOAD' }] } }]);
+    const result = await bootstrapFiles(fetchImpl, 'vk', { initData: 'vk_app_id=51900001&vk_user_id=1001&sign=abc', connectionId: CONNECTION_ID },
+      ACTION_TOKEN);
+    expect(bootstrapUrl('vk')).toBe('/api/v1/channels/vk/miniapp/files/bootstrap');
+    expect(calls[0]?.url).toBe('/api/v1/channels/vk/miniapp/files/bootstrap');
+    expect(calls[0]?.init.headers['X-Vk-Launch-Params']).toBe('vk_app_id=51900001&vk_user_id=1001&sign=abc');
+    expect(calls[0]?.init.headers).not.toHaveProperty('X-Max-Init-Data');
+    expect(calls[0]?.init.headers).not.toHaveProperty('X-Telegram-Init-Data');
+    expect(sheetHeaders('vk', 'vk_app_id=51900001&sign=abc', CONNECTION_ID)).toEqual({
+      'X-Vk-Launch-Params': 'vk_app_id=51900001&sign=abc', 'X-Channel-Connection-Id': CONNECTION_ID,
+    });
+    expect(result.files[0]).toEqual({ id: FILE_ID, mime: 'image/png', bytes: 4096 });
     expect(JSON.stringify(result)).not.toContain('sourceKind');
   });
 

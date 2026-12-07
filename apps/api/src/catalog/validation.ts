@@ -1,6 +1,7 @@
 export type CatalogErrorCode =
   | 'INVALID_INPUT' | 'NOT_FOUND' | 'STALE_VERSION' | 'ARCHIVED' | 'CONFLICT'
-  | 'PRICE_NOT_CONFIGURED' | 'TRANSACTION_REQUIRED' | 'ISOLATION_REQUIRED';
+  | 'PRICE_NOT_CONFIGURED' | 'TRANSACTION_REQUIRED' | 'ISOLATION_REQUIRED'
+  | 'SCHEMA_UPGRADE_REQUIRED';
 
 /** Only constant field labels, never submitted keys/values or driver messages. */
 export class CatalogError extends Error {

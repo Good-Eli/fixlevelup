@@ -107,6 +107,7 @@ function DraftForm({ title, draftKey, children, submit, action, prompt, restore 
   function discard() {
     if (!window.confirm('Убрать черновик и заново заполнить форму? Ничего не будет отправлено.')) { return; }
     form.current?.reset();
+    restore?.(new FormData());
     context.discard(); setRestored(null); setError('');
   }
   return <form ref={form} onSubmit={onSubmit}>

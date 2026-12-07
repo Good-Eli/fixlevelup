@@ -34,7 +34,7 @@ interface GrantRow { code: string; scope: P03Scope; source: string }
 /** Read from the current assignment only. Source rows can only be issued by the trusted
  * bootstrap function; the runtime role has no access to the original bootstrap marker. */
 export async function effectiveP03Grants(client: PoolClient, principal: Principal, role: EffectiveRole): Promise<readonly P03Grant[]> {
-  if (principal.kind !== 'staff-web') { return EMPTY; }
+  if (principal.kind !== 'staff-web' || principal.role === 'TECHNICIAN') { return EMPTY; }
   const result = await client.query<GrantRow>(
     `WITH current_assignment AS (
        SELECT id,role_id FROM foundation.staff_role_assignments

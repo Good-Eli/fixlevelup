@@ -701,6 +701,41 @@ export class RequestIntake {
     });
   }
 
+  async readPreliminaryStatus(
+    proof: FProof,
+    preliminaryId: string,
+  ): Promise<{ readonly preliminaryId: string; readonly state: 'OPEN' | 'CONSUMED' | 'EXPIRED' | 'CANCELLED'; readonly expiresAt: string }> {
+    if (!UUID.test(preliminaryId)) { return deny('INVALID_REQUEST'); }
+    const normalizedId = preliminaryId.toLowerCase();
+    const prepared = await this.form.prepareRequestProof(proof, false);
+    return await this.transaction(async (client) => {
+      await fenceRead(client);
+      const { anchor } = await prepared.lock(client);
+      const { rows: [row] } = await client.query<{
+        id: string;
+        state: 'OPEN' | 'CONSUMED' | 'EXPIRED' | 'CANCELLED';
+        expires_at: Date;
+        db_now: Date;
+      }>(
+        `SELECT p.id, p.state, COALESCE(c.expires_at, p.purge_after) AS expires_at, clock_timestamp() AS db_now
+         FROM foundation.intake_preliminary_requests p
+         JOIN foundation.intake_preliminary_contexts ctx ON ctx.preliminary_id = p.id
+         LEFT JOIN foundation.intake_call_codes c ON c.preliminary_id = p.id
+         WHERE p.id = $1 AND ctx.session_id = $2`,
+        [normalizedId, anchor.id],
+      );
+      if (!row) { return deny('NOT_FOUND'); }
+      const state = row.state === 'OPEN' && row.expires_at.getTime() <= row.db_now.getTime()
+        ? 'EXPIRED'
+        : row.state;
+      return {
+        preliminaryId: row.id,
+        state,
+        expiresAt: row.expires_at.toISOString(),
+      };
+    });
+  }
+
   /**
    * §2 — the channel-link half of the composition.
    *

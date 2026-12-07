@@ -67,15 +67,31 @@ function runtime(P04_PREFIX, P04_ROUTES, schemas, operationShapes, csrfSchema) {
     if (rule === 'instant') { return exactDate(value); }
     if (rule === 'date') { return exactDate(`${value}T00:00:00.000Z`); }
     if (rule === 'nonblank') { return value.trim().length > 0; }
+    if (rule === 'item-WORK') {
+      return value.warrantyMode === 'MONTHS'
+        ? (!missing(value.warrantyMonths) && value.warrantyMonths >= 1 && value.warrantyMonths <= 60)
+        : missing(value.warrantyMonths);
+    }
     const [kind, start] = rule.split('-');
     if (!missing(value.validUntil) && value.validUntil <= value[start]) { return false; }
     if (kind === 'schedule') { return true; }
     if (kind === 'estimate') { return ordered(value.minMinor, value.maxMinor); }
     if (kind === 'rule') {
+      if (value.kind === 'DISCOUNT') {
+        const showcaseOk = value.showcaseButtonEnabled === true
+          ? (!missing(value.showcaseButtonOrder) && value.showcaseButtonOrder >= 0 && value.showcaseButtonOrder <= 99)
+          : missing(value.showcaseButtonOrder);
+        if (!showcaseOk) { return false; }
+      }
       return (missing(value.startMinute) || (value.startMinute !== value.endMinute && value.wrapsMidnight === (value.startMinute > value.endMinute)))
         && ordered(value.minBase, value.maxBase) && ordered(value.minDelta, value.maxDelta);
     }
     if (kind === 'policy') {
+      if (missing(value.warrantyMinMonths) !== missing(value.warrantyMaxMonths)) { return false; }
+      if (!missing(value.warrantyMinMonths) && value.warrantyMinMonths > value.warrantyMaxMonths) { return false; }
+      if (value.referralEnabled === true && !(BigInt(value.referralFriendDiscountMinor ?? '0') > 0n || BigInt(value.referralReferrerRewardMinor ?? '0') > 0n)) {
+        return false;
+      }
       const pairs = value.compatibilities.map(({ leftRuleId: left, rightRuleId: right }) => left === right ? null : [left, right].sort().join(':'));
       return !pairs.includes(null) && distinct(pairs) && distinct(value.priorities.map(({ ruleId }) => ruleId));
     }

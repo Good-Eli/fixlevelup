@@ -16,7 +16,8 @@ export function boundedJsonForFormSession(readiness: FormSessionBodyReadiness) {
     const method = req.method ?? '';
     const url = req.url ?? '';
     const route = matchP05FormSessionRoute(method,url);
-    const withinNamespace = /^\/api\/v1\/public(?:\/|$)/i.test(url);
+    const withinNamespace = /^\/api\/v1\/public(?:\/|$)/i.test(url)
+      && !/^\/api\/v1\/public\/warranty-cards(?:\/|$)/i.test(url);
     if (!route && !withinNamespace) { boundedJson(req,res,next); return; }
     const read = () => {
       if (!res.destroyed) { readBoundedJson(req,res,next,{ limit:route?.bodyLimit ?? P05_F_BODY_LIMIT_BYTES,

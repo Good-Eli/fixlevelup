@@ -144,11 +144,22 @@ function identity(value: unknown) {
   const r = object(value); const csrf = text(r['csrfToken']);
   if (!/^[A-Za-z0-9_-]{43}$/.test(csrf)) { throw new Error('Invalid CSRF response'); }
   const authVersion = r['authVersion'] === undefined ? undefined : count(r['authVersion']);
-  return { staffId: id(r['staffId']), csrf, authVersion };
+  const sessionId = r['sessionId'] === undefined ? undefined : id(r['sessionId']);
+  const channel = r['channel'] === undefined ? undefined : oneOf(r['channel'], 'CRM', 'STAFF_PWA');
+  const mustChangePassword = r['mustChangePassword'] === undefined ? undefined : bool(r['mustChangePassword']);
+  return {
+    staffId: id(r['staffId']),
+    csrf,
+    authVersion,
+    ...(sessionId === undefined ? {} : { sessionId }),
+    ...(channel === undefined ? {} : { channel }),
+    ...(mustChangePassword === undefined ? {} : { mustChangePassword }),
+  };
 }
 export type Identity = ReturnType<typeof identity>;
 export interface GeoGrantView { code: string; scope: 'GLOBAL' | 'CITY' }
 function access(value: unknown): { staffId: string; role: { id: string; code: string; type: 'SYSTEM' | 'CUSTOM' }; permissions: string[];
+  surface?: 'STAFF_MASTER' | 'STAFF_MANAGER' | 'CRM_ADMIN'; mustChangePassword?: boolean;
   geoPermissions?: GeoGrantView[]; p03Permissions?: readonly P03Grant[]; p04Permissions?: readonly P04Grant[];
   p04PricingWriteCityIds?: readonly string[]; channelPermissions?: readonly ChannelAdminCapability[];
   cloudWitnessPermissions?: readonly CloudWitnessCapability[] } {
@@ -177,7 +188,11 @@ function access(value: unknown): { staffId: string; role: { id: string; code: st
     return { code, scope };
   }, raw);
   if (p03 && new Set(p03.map(g => g.code)).size !== p03.length) { throw new Error('Duplicate P03 grant'); }
+  const surface = r['surface'] === undefined ? undefined : oneOf(r['surface'], 'STAFF_MASTER', 'STAFF_MANAGER', 'CRM_ADMIN');
+  const mustChangePassword = r['mustChangePassword'] === undefined ? undefined : bool(r['mustChangePassword']);
   return { staffId: id(r['staffId']), role, permissions: array(text, r['permissions']),
+    ...(surface === undefined ? {} : { surface }),
+    ...(mustChangePassword === undefined ? {} : { mustChangePassword }),
     ...(geo === undefined ? {} : { geoPermissions: geo }), ...(p03 === undefined ? {} : { p03Permissions: p03 }),
     ...(p04 === undefined ? {} : { p04Permissions: p04 }),
     ...(p04PricingWriteCityIds === undefined ? {} : { p04PricingWriteCityIds }),
@@ -214,7 +229,10 @@ export function errorMessage(e: unknown) {
   }
   return 'Нет подтверждения от сервера. Обновите данные перед повторной отправкой.';
 }
-export function api(signal: AbortSignal, csrf?: string) {
+export function api(signal: AbortSignal, csrf?: string, drafts?: {
+  readonly purgeAllDrafts: () => Promise<void>;
+  readonly syncActiveStaff: (staffId: string) => Promise<boolean>;
+}) {
   async function request<T>(path: string, read: Decoder<T>, method = 'GET', body?: object, etag?: string): Promise<T> {
     const headers = new Headers({ Accept: 'application/json', 'X-Auth-Request': '1' });
     if (method !== 'GET') {
@@ -225,16 +243,29 @@ export function api(signal: AbortSignal, csrf?: string) {
     }
     const res = await fetch(`/api/v1/${path}`, { method, headers, signal, credentials: 'same-origin', mode: 'same-origin', cache: 'no-store', redirect: 'error',
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    if (res.status === 401) { await drafts?.purgeAllDrafts(); }
     if (!res.ok) { throw new ApiError(res.status); }
     return read(res.status === 204 ? null : object(await res.json())['data']);
   }
   const staffPath = (target: string) => target === 'self' ? 'staff/self' : `staff/${id(target)}`;
   const rolePath = (target: string) => `roles/${id(target)}`;
   const tag = (resource: 'staff'|'role', version: number) => `"${resource}-v${String(count(version))}"`;
+  async function trackStaff<T extends { staffId: string }>(result: Promise<T>): Promise<T> {
+    const actor = await result;
+    await drafts?.syncActiveStaff(actor.staffId);
+    return actor;
+  }
   return {
-    me: () => request('auth/me', identity), login: (login: string, password: string) => request('auth/login', identity, 'POST', { login, password }),
-    logout: () => request('auth/logout', v => { if (v !== null) { throw new Error('Unexpected logout response'); } }, 'POST', {}),
-    access: () => request('access', access), roles: () => request('roles', list(role)), staff: () => request('staff', list(staff)),
+    me: () => trackStaff(request('auth/me', identity)),
+    login: (login: string, password: string) => trackStaff(request('auth/login', identity, 'POST', { login, password })),
+    async logout() {
+      try {
+        await request('auth/logout', v => { if (v !== null) { throw new Error('Unexpected logout response'); } }, 'POST', {});
+      } finally {
+        await drafts?.purgeAllDrafts();
+      }
+    },
+    access: () => trackStaff(request('access', access)), roles: () => request('roles', list(role)), staff: () => request('staff', list(staff)),
     catalog: () => request('permissions', permissionCatalog), role: (target: string) => request(rolePath(target), role),
     person: (target: string) => request(staffPath(target), staff), members: (target: string) => request(`${rolePath(target)}/staff`, list(staff)),
     createRole: (name: string, description: string) => request('roles', receipt, 'POST', { name, description }),

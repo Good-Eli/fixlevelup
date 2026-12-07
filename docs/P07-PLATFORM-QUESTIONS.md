@@ -137,22 +137,22 @@
 
 ---
 
-## Часть 5. Сводная таблица для заполнения
+## Часть 5. Сводная таблица фактов (заполнена по `P07-PLATFORM-FACTS.md` и `P07-MAX-LIVE-CONTRACT.md` §3.2)
 
-Заполните по каждому каналу; пустая ячейка означает «неизвестно» и блокирует соответствующую ветвь.
+Все исходные платформенные вопросы сведены в [`P07-PLATFORM-FACTS.md`](P07-PLATFORM-FACTS.md), а оставшиеся эксплуатационные проверки вынесены в [`P07-MAX-LIVE-CONTRACT.md`](P07-MAX-LIVE-CONTRACT.md) (`Q21`, `Q22` / `VK-L5`).
 
-| Параметр | Telegram | VK | MAX |
+| Параметр | Telegram *(FROZEN / D115)* | VK | MAX |
 |---|---|---|---|
-| Уровень доверия к номеру (A/B/C из В1) | | | |
-| Способ получения номера | | | |
-| Проверяется ли связь номера с отправителем | | | |
-| Можно ли подставить чужой номер | | | |
-| Формат номера (E.164?) | | | |
-| Срок действия доказательства | | | |
-| Ключ дедупликации вебхука | | | |
-| Аутентификация вебхука | | | |
-| Ограничение частоты запросов | | | |
-| Версия API | | | |
+| Уровень доверия к номеру (A/B/C из В1) | A (при `contact.user_id === from.id`, `D20`) | Зарезервирован до `Q22` (`D21`/`D105`); после `VK-L5` (`SIGN_ONLY_FOR_VERIFIED`) и `047` — A | A (ограничение использования `D19`: `CONSENT_REQUIRED`) |
+| Способ получения номера | `request_contact` (`TG_CONTACT_REQUEST`) | `VKWebAppGetPhoneNumber` (`VK_MINIAPP_CONTACT`, только после `Q22` + `047`) | `request_contact` (`MAX_BOT_CONTACT`) / Mini App `requestContact` (`MAX_MINIAPP_CONTACT`) |
+| Проверяется ли связь номера с отправителем | Да (`TG_USER_ID_MATCH`: `contact.user_id === from.id`) | Да (`VK_MINIAPP_SIGN`: `sign` + `verifyVkLaunchParams`, `userId === subject`) | Да (`MAX_BOT_HMAC` по `vcf_info` / `MAX_MINIAPP_HMAC` по `authDate/phone/userId`) |
+| Можно ли подставить чужой номер | Нет (пересланный контакт отклоняется) | Нет при `SIGN_ONLY_FOR_VERIFIED` (проверяется негативным тестом `VK-L5 / Q22`) | Нет (пересылка без валидного `hash` отклоняется) |
+| Формат номера (E.164?) | Нормализуется адаптером в E.164 | Сырая строка в `sign`, нормализуется сервером в E.164 | VCF / цифры без `+` в HMAC, нормализуется сервером в E.164 |
+| Срок действия доказательства | Окно `ProofAdmissionService` (`proofTtlMinutes`, 15 мин) | `vk_ts` `<= 900` с + окно `ProofAdmissionService` (`issuedAt <= receivedAt`) | `authDate` `<= 900` с + окно `ProofAdmissionService` |
+| Ключ дедупликации вебхука | `(connectionId, 'tg:' \|\| update_id)` | `(connection_id, 'vk:' \|\| event_id)` | `(connectionId, 'max:msg:' \|\| chatId \|\| ':' \|\| mid)` / composite |
+| Аутентификация вебхука | `X-Telegram-Bot-Api-Secret-Token` | `confirmation` + `secret` (`timingSafeEqual`) + `group_id` + `v` | `X-Max-Bot-Api-Secret` |
+| Ограничение частоты запросов | `retry_after` (429) | Ошибки `6`/`9`/HTTP `429` (`RATE_LIMIT` backoff) | 30 req/s глобально, 2 msg/s на диалог |
+| Версия API | Bot API 10.5 *(резерв)* | Callback / API `5.199` | `platform-api2.max.ru` (версия в `Update` не передаётся) |
 
 ---
 

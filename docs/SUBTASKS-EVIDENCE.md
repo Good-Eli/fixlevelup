@@ -8,6 +8,27 @@
 Записи приведены в исходном виде на момент приёмки. Они описывают состояние
 своего среза и не задают текущую готовность.
 
+<a id="acceptance-p07-max"></a>
+
+## P07-MAX (Срез 1) — приёмка реализации 07.12.2026
+
+Владелец принял реализацию Среза 1 `P07-MAX` (изолированный клиентский адаптер MAX поверх принятого `P07-ADAPTER-CORE` `044`) `07.12.2026` в изолированной композиции `T` (`AS-MAX-01`, без сетевого выхода). Изменения находятся в рабочем дереве без коммита.
+
+- **Аудит (3 раунда zero-trust → `PASS: 0 CRITICAL, 0 HIGH, 0 MEDIUM, 0 LOW`).** Исправлены и закрыты тестами (`R3`): строгий lossless-парсинг `rawBody` через `parseMaxJsonLossless` в `/miniapp/contact` (`max.http.ts`); `ACCESS_TOKEN_MISSING` при `accessToken === undefined` и нормализация `mime_type` (`max.codec.ts`); защита от утечки сырого `FormattedText` JSON `> 4096` симв., корректные Markdown-закрыватели и валидация спанов (`max.adapter.ts`, `typography.ts`); строгий runtime-декодер расшифрованного `AWAIT_CROSS_CONSENT` (`max.inbox.ts`); запрет тихой потери `draftId`/`photoCount` после 3× `STALE_VERSION` в `flushMediaBatch`, allowlist-валидация callback `targetRef` (`TOGGLE_E4`/`EDIT:`/`SLOT:`) с `D111`-самовосстановлением, атомарное погашение `single_use` токенов внутри `withTx` с commit-callback, UTF-16 `<= 200` в `sanitizeDisplayName`, NFKD-согласование `'й'` в живом поиске и симметричная очистка `activeInquiryBySubject`/`pendingGroupInviteBySubject` (`max.living-card.ts`, `living-card-runner.ts`); снятие хардкода `runtimeEpoch: () => 1` для fencing по `foundation.file_runtime_epochs`, динамическая синхронизация ротируемого `material`, проверка `404`-only в `S3.objectExists` и запрет многостраничных/анимированных изображений в `sharp` (`max.module.ts`); строгие лимиты/URL-проверки в `max.markdown.ts`, LRU/pre-abort в `max.client.ts`, блокировка `%zone` IPv6 в `max.cdn-downloader.ts`, `@All(['*', ''])` + `decodePathSegment` в `max.miniapp-files.ts`, pointer capture и `deltaY === 0` в `apps/miniapp/src/files-sheet.tsx`. Подробнее: [P07-CHANNELS-AUDIT §20](P07-CHANNELS-AUDIT.md#20-трёхраундовый-аудит-реализации-кода-p07-max-срез-1-07122026--pass-0-critical-0-high-0-medium-0-low).
+- **Повторная проверка.** `FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS=1 vitest run p07-max- p07-adapter- p05-release-composition apps/miniapp/tests/...` — **19/19 файлов, 254/254 тестов PASS (0 failed, 0 skipped)**, включая **55** тестов `P07-MAX` (в актуальном CI-пороге `1497` в `.github/workflows/ci.yml:387-389`); `eslint ... --max-warnings 0` — **PASS (0 errors, 0 warnings)**; `pnpm --filter @fixlevelup/api run build:t` — **PASS**; `node apps/api/scripts/build-release.mjs` (исключение `src/channels` из `R`) — **PASS**; `pnpm --filter @fixlevelup/miniapp run typecheck && build` — **PASS**.
+- **Границы.** Только композиция `T` на синтетических fixtures (`AS-MAX-01` остаётся `OWNER_ASSUMPTION`, не `VERIFIED` и не `MAX live-ready`); release composition `R` маршруты `src/channels` не регистрирует; реальный токен, live-подключение (`Q21`, `P07-MAX-LIVE`) и полноэкранный UI `/max/app` (`P07-MINIAPP-UI`) остаются за пределами Среза 1.
+
+<a id="acceptance-staff-pwa-core-p04-ext"></a>
+
+## STAFF-PWA-CORE и P04-EXT — приёмка реализации 07.12.2026
+
+Владелец принял оба этапа по итогам повторного аудита. Реализация и миграции `045–046` находятся в рабочем дереве. Запись относится к изолированным проверкам на синтетических данных.
+
+- **STAFF-PWA-CORE (`045`).** Исправлены повторная регистрация Web Push, пакетная отправка, продление сессии, очистка черновиков и поведение CRM до входа. Уведомления менеджеров поставлены в очередь при создании нового предварительного обращения. HTTP-сценарий А1.2 прошёл от создания обращения с FProof до подтверждения заявки менеджером. Клиентский транспорт и экран кода проверены отдельно. Публичная форма для полного браузерного сценария относится к P08A. [Дорожная карта](ROADMAP.md#p08a--сайт-клиентское-pwa-сервисная-книжка-и-формы-инженерная-готовность).
+- **P04-EXT (`046`).** Сохранена совместимость курсоров и повторов запросов. Исправлена проверка показательных скидок и реферальной политики. В Edge прошли 26 настольных и мобильных сценариев P04.
+- **Повторная проверка.** 548 тестов в 51 файле, 0 пропусков. Отдельно прошли 290 веб-тестов, проверка манифестов и офлайн-режима в Edge, OpenAPI (81 операция), инвентаризация миграций, `db:test-migrations` и `db:test-constraints`. На PostgreSQL 18.7 проверены обновления `044 → 045` и `045 → 046` и восстановление из архивов.
+- **Границы.** Сборки R/T и проверка типов прошли на снимке аудита с финальной правкой P04. Параллельные изменения P07-MAX вызывали отдельную ошибку типов в общем дереве. Рабочая БД и эксплуатационный запуск остаются за пределами приёмки. Тестовые контейнеры удалены.
+
 ## P01 — приёмочные критерии и ограничения
 
 ### Приёмочные критерии P01
@@ -494,3 +515,24 @@ priceVersionId }'`. То есть тест вызывает чтение точ�
   - Миграции: `043` (`20261207000100_p07_cloud_event_witness`, 5 таблиц `cloud_witness_*`) и `044` (`20261208000100_p07_channel_adapter_runtime`, `channel_inbox`, `channel_living_cards`, `channel_ui_actions`, `channel_intake_builder_states`, права/согласия и дельты `D114`); каталог профилей поднят до `044`.
   - Проверки: `pnpm typecheck` и `pnpm lint` — успешно; набор `p07-` в Linux-лаборатории — пин CI `1348` утверждений с `--skipped 0`; release composition `R` по-прежнему не содержит `src/channels` и `infrastructure/cloud-witness` (барьер проверяется `p05-release-composition.test.ts`).
   - Границы: только композиция `T`; адаптеры `P07-VK`/`P07-MAX` и live-приёмка не начаты, `P07-TG` заморожен решением `D115`; рабочая БД не мигрировалась, реальных ПД нет.
+
+
+---
+
+<a id="acceptance-p07-vk-max-live-adm-ui"></a>
+## P07-VK (Срез 1), P07-MAX-LIVE (код раннеров) и P07-ADM-UI — приёмка владельцем 07.12.2026 (в композиции `T`)
+
+- **Статус:** приняты владельцем `07.12.2026` в изолированной композиции `T` после многораундового кодового аудита (`P07-VK` R2: `PASS`, `P07-MAX-LIVE` R2: `PASS`, `P07-ADM-UI` R4: `PASS` — `0 BLOCKER / 0 HIGH / 0 MEDIUM / 0 LOW`; см. [P07-CHANNELS-AUDIT §21](P07-CHANNELS-AUDIT.md#21-кодовый-аудит-и-приёмка-реализации-p07-vk-срез-1-p07-max-live-и-p07-adm-ui-07122026--pass-0-blocker-0-high-0-medium-0-low)).
+- **Состав принятых срезов:**
+  - **`P07-ADM-UI`** — вкладка CRM «Настройки → Клиентские каналы» (`apps/web/app/crm/access/customer-channels*.ts*`), `ChannelAdminModule` + 7 `RouteFamilyPolicy` (`bodyLimit: 32_768`) в `apps/api/src/channels/admin/channel-admin.module.ts` и `t-main.ts`, маппинг `AuthorizationError('PASSWORD_CHANGE_REQUIRED') → 403`, проверка `queryParams` после аутентификации в `ChannelAdminController`, fail-closed `resolveChannelAdminConfig` до глобальной регистрации политик, удержание `TG` в `A-off` (`D115`) и отключение 5 Telegram-контроллеров при `TELEGRAM_AUTH_ENABLED=0` (`31` тест: `11` в `p07-adm-telegram-disabled-http.test.ts` + `20` в `p07-adm-crm-ui.test.tsx`).
+  - **`P07-VK` (Срез 1: `D105` + `04c` `/vk/files`)** — `apps/api/src/channels/vk/*` (Callback API `v = "5.199"`, 10с лизинг `channel_inbox` `044` + D106 scrub, Living Card с `format_data` UTF-16 и `Anchor-Down Reissue`, нормализация `connectionId.toLowerCase()` для `SEND_BLOCKED_403`, fail-closed `verifyVkLaunchParams` на `NaN`/отрицательных границах, 5-маршрутный `VkMiniAppFilesController`, методы `groups.getById`/Callback API и `createVkReadinessProbe` в `vk.client.ts`) + `/vk/files` и изоляция `platformBridge('vk')` в `apps/miniapp` (`27` тестов `p07-vk-*` + `14` `apps/miniapp`).
+  - **`P07-MAX-LIVE` (реализация кода раннеров и портов в `T`)** — `apps/api/src/channels/live/*` (`readiness-checker.ts` + `checker-cli.ts` с динамическим `vkProbe`, проверкой `miniappOrigin`, `due_at <= clock_timestamp()` и всех 5 маршрутов `/api/v1/channels/{max,vk}/miniapp/files/*`; `live-acceptance-runner.ts` с `vkCrossChannelPolicyVerdict`, fail-closed `MAX-L1` в `LIVE`, резолвингом `endpointId` и валидацией `FIXLEVELUP_LIVE_PROBE_EVIDENCE_FILE`; `report-store.ts` с 152-ФЗ scrubber'ом 11-значных/форматированных телефонов и предпроверкой `reportRef <= 200` до `putImmutableJson`; `tls-trust.ts` с безопасной проверкой `isSelfSignedPeerCertificate`; `secret-provider.ts`; `legal-documents-seed.ts`), `production-templates.ts` / `synthetic-templates.ts`, `T`-only `bootstrap/t-worker.ts` (`34` теста `p07-max-live-*`).
+- **Подтверждённые проверки (после последней правки):**
+  - `vitest run` с `FIXLEVELUP_BOOTSTRAP_ISOLATED_DB_TESTS=1` против изолированной PostgreSQL (`16/16` файлов, **`199/199` тестов passed, `0 skipped, 0 failed`**): `p07-vk-{adapter,files-04c,living-card,webhook-db}`, `p07-max-live-{q18-gates,readiness-checker,recorder-runner}`, `p07-adm-telegram-disabled-http`, `p07-adm-crm-ui`, `apps/miniapp/tests/foundation`, `p07-06-{authz,evidence-commands}`, `p07-adapter-{client-surfaces,logs}`, `p07-not-ready-http`, `p05-release-composition`.
+  - `eslint --max-warnings 0`: `0` ошибок, `0` предупреждений по всем файлам трёх срезов.
+  - TypeScript (`apps/api` `tsconfig.build.json` + `tsconfig.t.json` + фильтрация `channels/(vk|live|admin)|p07-(vk|max-live|adm)`, `apps/web`, `apps/miniapp`): `0` ошибок.
+  - Сборки: `@fixlevelup/api` (`build-release.mjs`, барьер `R`), `@fixlevelup/miniapp` (`vite build`), `@fixlevelup/web` (`next build`, 19 маршрутов) — все `exit 0`.
+  - Синхронизирован порог `p07-verify` в `.github/workflows/ci.yml:387-389`: `1481 → 1497` (`+3` `P07-VK`, `+8` `P07-MAX-LIVE`, `+5` `P07-ADM-UI`).
+- **Границы и статус коммита:**
+  - Только композиция `T`; живые staging-прогоны `P07-MAX-LIVE` (`VK-L1..L5 / Q22`, `MAX-L1..L6 / Q21`), код Среза 2 `P07-VK-ACTIVE` (`047`), `P07-MINIAPP-UI` и cutover в `R` не выполнялись; рабочая БД не мигрировалась, реальных ПД нет.
+  - Локальный коммит по [`COMMIT-PROTOCOL.md`](COMMIT-PROTOCOL.md) не создавался, поскольку общие отслеживаемые файлы рабочего дерева содержат совмещённые изменения параллельно принятых в рабочем дереве срезов (`P07-MAX` Срез 1, `STAFF-PWA-CORE` `045`, `P04-EXT` `046`).

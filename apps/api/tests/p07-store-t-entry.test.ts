@@ -371,7 +371,9 @@ describe('I4 · the T build configuration exists and emits dist-t', () => {
 // ---------------------------------------------------------------------------
 // J · §7.1 readiness predicates of the historical catalog pins
 // ---------------------------------------------------------------------------
-const P07_CATALOG_PIN = '5682cbec61fe2446c39071ed71efa8e9d90396852c0185ebf0c8fd9af9413bae';
+const P07_CATALOG_PIN = '2eadd230d1edf11fd2e7c91fc571e0d87aaeaaa2d17055224234da7174194a7a';
+const P07_045_CATALOG_PIN = '8a73641812d01716343ac464eaf64f42f0b1a4fbaa187afff521c898b0d40faa';
+const P07_044_CATALOG_PIN = '5682cbec61fe2446c39071ed71efa8e9d90396852c0185ebf0c8fd9af9413bae';
 const P07_043_CATALOG_PIN = 'ab985263859090f8f25cac78ce933e7055873120d86bc539a5a8b901c0195de2';
 /** The historical `042` measurement: the value the old `P07_CATALOG_PIN` had. */
 const P07_042_CATALOG_PIN = '07c161c69774c2c4d01174e5c6e008eb1ac430a6c3645d3d0134ed4f08bf0ecf';
@@ -389,7 +391,15 @@ function fakeReadinessClient(metadata: string, guard: boolean, compatible = true
     query: (text: string): Promise<{ rows: Record<string, unknown>[] }> => {
       queries.push(text);
       if (queries.length === 1) { return Promise.resolve({ rows: [{ metadata, compatible }] }); }
-      return Promise.resolve({ rows: [{ p07_04_only: guard, p07_store_only: guard, p07_06_only: guard }] });
+      return Promise.resolve({
+        rows: [{
+          p07_04_only: guard,
+          p07_store_only: guard,
+          p07_044_only: guard,
+          p07_045_only: guard,
+          p07_06_only: guard,
+        }],
+      });
     },
   } as unknown as Pick<Client, 'query'>;
   return { client, queries };
@@ -438,6 +448,19 @@ describe('J · legacy readiness §7.1', () => {
     expect(admissible.queries[1]).toContain("to_regclass('foundation.channel_inbox') IS NULL");
     const drifted = fakeReadinessClient(P07_043_CATALOG_PIN, false);
     await expect(probesOf(drifted).catalogManagementReady()).resolves.toBe(false);
+  });
+
+  it('still admits the historical 044 and 045 snapshots only while later artifacts are absent', async () => {
+    const pre045 = fakeReadinessClient(P07_044_CATALOG_PIN, true);
+    await expect(probesOf(pre045).catalogManagementReady()).resolves.toBe(true);
+    expect(pre045.queries[1]).toContain("to_regclass('foundation.staff_push_subscriptions') IS NULL");
+    expect(pre045.queries[1]).toContain('complexity_tier');
+    await expect(probesOf(fakeReadinessClient(P07_044_CATALOG_PIN, false)).catalogManagementReady()).resolves.toBe(false);
+
+    const pre046 = fakeReadinessClient(P07_045_CATALOG_PIN, true);
+    await expect(probesOf(pre046).catalogManagementReady()).resolves.toBe(true);
+    expect(pre046.queries[1]).toContain('max_master_markup_bps');
+    await expect(probesOf(fakeReadinessClient(P07_045_CATALOG_PIN, false)).catalogManagementReady()).resolves.toBe(false);
   });
 
   it('fails closed on an unknown pin and on an incompatible measurement', async () => {

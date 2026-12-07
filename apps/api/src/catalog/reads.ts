@@ -1,3 +1,4 @@
+import { p046Columns } from './columns.js';
 import { PRICE_VISIBILITIES } from './contracts.js';
 import type {
   CatalogClient, DirectoryRevision, FixedPrice, FixedPriceRevision, ItemRevision,
@@ -120,9 +121,12 @@ const DIRECTORY_REVISION = `SELECT pg_catalog.jsonb_build_object(
     'categoryId', e.category_id, 'brandId', e.brand_id) AS result
   FROM foundation.catalog_directory_versions AS v
   JOIN foundation.catalog_directory_entries AS e ON e.id = v.entry_id WHERE v.entry_id = $1 AND v.id = $2`;
-const ITEM_REVISION = `SELECT pg_catalog.jsonb_build_object(
+const itemRevisionSql = (itemWarranty: boolean): string => `SELECT pg_catalog.jsonb_build_object(
     ${REVISION_FIELDS}, 'type', 'item', 'id', i.id, 'kind', i.kind, 'code', i.code, 'categoryId', i.category_id, 'unit', i.unit,
-    'durationMinutes', v.duration_minutes, 'technicianVisible', v.technician_visible, 'publicVisible', v.public_visible) AS result
+    'durationMinutes', v.duration_minutes, 'technicianVisible', v.technician_visible, 'publicVisible', v.public_visible,
+    'complexityTier', ${itemWarranty ? 'v.complexity_tier' : 'NULL::text'},
+    'warrantyMode', ${itemWarranty ? 'v.warranty_mode' : `'NONE'::text`},
+    'warrantyMonths', ${itemWarranty ? 'v.warranty_months' : 'NULL::integer'}) AS result
   FROM foundation.catalog_item_versions AS v
   JOIN foundation.catalog_items AS i ON i.id = v.item_id WHERE v.item_id = $1 AND v.id = $2`;
 
@@ -133,8 +137,10 @@ export async function readCatalogRevision(client: CatalogClient, input: ReadCata
   const id = uuid(dto['id'], 'id');
   const revisionId = uuid(dto['revisionId'], 'revisionId');
   return read(async () => {
-    const { rows } = await client.query<{ result: DirectoryRevision | ItemRevision }>(
-      type === 'directory' ? DIRECTORY_REVISION : ITEM_REVISION, [id, revisionId]);
+    const sql = type === 'directory'
+      ? DIRECTORY_REVISION
+      : itemRevisionSql((await p046Columns(client)).itemWarranty);
+    const { rows } = await client.query<{ result: DirectoryRevision | ItemRevision }>(sql, [id, revisionId]);
     return rows[0]?.result ?? refuse('NOT_FOUND', 'revisionId');
   });
 }

@@ -271,6 +271,8 @@ p07DatabaseIntegration('P07 upgrade from the exact populated S3 snapshot', () =>
         '20261206000300_p07_channel_admin_acl',
         '20261207000100_p07_cloud_event_witness',
         '20261208000100_p07_channel_adapter_runtime',
+        '20261209000100_staff_pwa_core',
+        '20261210000100_p04_ext_warranty_markup_referral',
       ]);
       expect((await verifyOperatorMigrationHistory(fixture.migrator, p07FixtureMigrations)).ok).toBe(true);
       const { rows: [kept] } = await fixture.migrator.query<{

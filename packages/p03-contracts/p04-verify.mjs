@@ -201,6 +201,86 @@ assert.equal(fields(artifact.components.schemas.PolicyReplaceBody).expressThresh
 assert(!artifact.components.schemas.PolicyReplaceBody.required.includes('expressThresholdMinutes'));
 assert(!artifact.components.schemas.EstimateCreateBody.required.includes('faultId'));
 
+// P04-EXT (D120-D123): item warranty & complexity, discount showcase, cityRules showcaseOnly, policy extensions.
+const itemVersionBase = { id, version: 1, title: 'Work item', publishedAt: at, itemId: id2, kind: 'WORK',
+  description: null, durationMinutes: 45, technicianVisible: true, publicVisible: false };
+assert.deepEqual(decodeP04Data('itemVersion', itemVersionBase), itemVersionBase);
+const itemVersionExt = { ...itemVersionBase, complexityTier: 'COMPLEX', warrantyMode: 'MONTHS', warrantyMonths: 12 };
+assert.deepEqual(decodeP04Data('itemVersion', itemVersionExt), itemVersionExt);
+for (const bad of [{ complexityTier: 'EXTREME' }, { warrantyMode: 'DAYS' }, { warrantyMonths: 0 }, { warrantyMonths: 61 }]) {
+  only(() => decodeP04Data('itemVersion', { ...itemVersionExt, ...bad }));
+}
+const workPublish = { title: 'Replace heater', kind: 'WORK', durationMinutes: 60, technicianVisible: true, publicVisible: true };
+for (const good of [
+  workPublish,
+  { ...workPublish, complexityTier: null, warrantyMode: 'NONE', warrantyMonths: null },
+  { ...workPublish, complexityTier: 'MAJOR', warrantyMode: 'MONTHS', warrantyMonths: 24 },
+]) { assert.deepEqual(decodeP04Body('itemPublish', good), good); }
+for (const bad of [
+  { ...workPublish, warrantyMode: 'MONTHS', warrantyMonths: null },
+  { ...workPublish, warrantyMode: 'MONTHS' },
+  { ...workPublish, warrantyMode: 'NONE', warrantyMonths: 12 },
+  { ...workPublish, warrantyMonths: 12 },
+  { ...workPublish, warrantyMode: 'MONTHS', warrantyMonths: 61 },
+  { ...workPublish, complexityTier: 'UNKNOWN' },
+  { title: 'Diag', kind: 'DIAGNOSTICS', durationMinutes: 30, technicianVisible: true, publicVisible: true, warrantyMode: 'NONE' },
+  { title: 'Part', kind: 'PART', technicianVisible: true, publicVisible: false, complexityTier: 'BASIC' },
+]) { only(() => decodeP04Body('itemPublish', bad)); }
+
+const discountBase = { kind: 'DISCOUNT', title: 'Pensioners', method: 'RATE', base: 'WORKS', currency: 'RUB',
+  rateBps: 1000, categoryIds: [], sourceRef: 'fixture' };
+for (const good of [
+  { ...discountBase, validFrom: at },
+  { ...discountBase, validFrom: at, showcaseButtonEnabled: false, showcaseButtonOrder: null },
+  { ...discountBase, validFrom: at, showcaseButtonEnabled: true, showcaseButtonOrder: 0 },
+  { ...discountBase, validFrom: at, showcaseButtonEnabled: true, showcaseButtonOrder: 99 },
+]) { assert.deepEqual(decodeP04Body('ruleVersionPublish', good), good); }
+assert.deepEqual(decodeP04Body('ruleVersionReplace', { ...discountBase, at, showcaseButtonEnabled: true, showcaseButtonOrder: 5 }),
+  { ...discountBase, at, showcaseButtonEnabled: true, showcaseButtonOrder: 5 });
+for (const bad of [
+  { ...discountBase, validFrom: at, showcaseButtonEnabled: true, showcaseButtonOrder: null },
+  { ...discountBase, validFrom: at, showcaseButtonEnabled: true },
+  { ...discountBase, validFrom: at, showcaseButtonEnabled: false, showcaseButtonOrder: 1 },
+  { ...discountBase, validFrom: at, showcaseButtonOrder: 1 },
+  { ...discountBase, validFrom: at, showcaseButtonEnabled: true, showcaseButtonOrder: 100 },
+  { ...discountBase, validFrom: at, validUntil: at, showcaseButtonEnabled: true, showcaseButtonOrder: 1 },
+  { kind: 'EXPRESS', title: 'Fast', method: 'FIXED', base: 'ORDER_BASE', currency: 'RUB', fixedMinor: '500',
+    categoryIds: [], sourceRef: 'fixture', validFrom: at, showcaseButtonEnabled: true, showcaseButtonOrder: 1 },
+]) { only(() => decodeP04Body('ruleVersionPublish', bad)); }
+only(() => decodeP04Body('ruleVersionReplace', { ...discountBase, at, showcaseButtonEnabled: true, showcaseButtonOrder: null }));
+
+const ruleVersionBase = { id, seriesId: id2, cityId: id, cityVersionId: id2, version: 1, validFrom: at, validUntil: null,
+  effectiveUntil: null, publishedAt: at, ruleId: id, kind: 'DISCOUNT', title: 'Pensioners', base: 'WORKS', currency: 'RUB',
+  minBase: null, maxBase: null, minDelta: null, maxDelta: null, categoryIds: [], method: 'RATE', fixedMinor: null,
+  rateBps: 1000, startMinute: null, endMinute: null, wrapsMidnight: null, sourceRef: 'fixture' };
+assert.deepEqual(decodeP04Data('ruleVersionGet', ruleVersionBase), ruleVersionBase);
+assert.deepEqual(decodeP04Data('ruleVersionGet', { ...ruleVersionBase, showcaseButtonEnabled: true, showcaseButtonOrder: 10 }),
+  { ...ruleVersionBase, showcaseButtonEnabled: true, showcaseButtonOrder: 10 });
+only(() => decodeP04Data('ruleVersionGet', { ...ruleVersionBase, showcaseButtonOrder: 100 }));
+
+assert.deepEqual(decodeP04Query('cityRules', { showcaseOnly: 'true' }), { showcaseOnly: 'true' });
+assert.deepEqual(decodeP04Query('cityRules', { showcaseOnly: 'false', limit: '10' }), { showcaseOnly: 'false', limit: '10' });
+only(() => decodeP04Query('cityRules', { showcaseOnly: '1' }));
+const cityRulePlain = { id, code: 'pensioners', kind: 'DISCOUNT' };
+const cityRuleShowcase = { ...cityRulePlain, activeShowcase: { versionId: id2, title: 'Скидка пенсионерам',
+  method: 'FIXED', base: 'WORKS', currency: 'RUB', fixedMinor: '50000', rateBps: null, showcaseButtonOrder: 1 } };
+assert.deepEqual(decodeP04Data('cityRules', { ...page, items: [cityRulePlain] }), { ...page, items: [cityRulePlain] });
+assert.deepEqual(decodeP04Data('cityRules', { ...page, items: [cityRuleShowcase] }), { ...page, items: [cityRuleShowcase] });
+for (const bad of [
+  { ...cityRuleShowcase, activeShowcase: { ...cityRuleShowcase.activeShowcase, extra: true } },
+  { ...cityRuleShowcase, activeShowcase: { ...cityRuleShowcase.activeShowcase, showcaseButtonOrder: 100 } },
+  { ...cityRuleShowcase, activeShowcase: { ...cityRuleShowcase.activeShowcase, rateBps: 0 } },
+  { ...cityRuleShowcase, activeShowcase: { ...cityRuleShowcase.activeShowcase, method: 'PERCENT' } },
+]) { only(() => decodeP04Data('cityRules', { ...page, items: [bad] })); }
+
+const policyExt = { warrantyMinMonths: 6, warrantyMaxMonths: 12, maxMasterMarkupBps: 3000, itemRoundingStepMinor: '5000',
+  referralEnabled: true, referralRewardMode: 'CASHBACK_PAYOUT', referralFriendDiscountMinor: '50000',
+  referralReferrerRewardMinor: '100000', referralSameAddressPolicy: 'FORCE_WALLET_ON_MATCH' };
+assert.deepEqual(decodeP04Data('policyGet', { ...policyVersion, ...policyExt }), { ...policyVersion, ...policyExt });
+for (const bad of [{ maxMasterMarkupBps: 10001 }, { itemRoundingStepMinor: '250' }, { referralRewardMode: 'POINTS' }, { referralSameAddressPolicy: 'BLOCK' }]) {
+  only(() => decodeP04Data('policyGet', { ...policyVersion, ...policyExt, ...bad }));
+}
+
 const sample = {
   categoryCreate: { code: 'fridges' }, modelCreate: { code: 'fridge', categoryId: id, brandId: id2 },
   itemCreate: { code: 'test-work', unit: 'unit', kind: 'WORK', categoryId: id },
@@ -232,6 +312,14 @@ for (const [op, patch] of [
   ['policyReplace',{ validFrom: at }], ['policyReplace',{ units: {} }], ['policyReplace',{ units: { unit: -0 } }],
   ['policyReplace',{ expressThresholdMinutes: 14 }], ['policyReplace',{ expressThresholdMinutes: 1441 }],
   ['policyReplace',{ expressThresholdMinutes: 120.5 }], ['policyReplace',{ expressThresholdMinutes: '120' }],
+  ['policyReplace',{ warrantyMinMonths: 6 }], ['policyReplace',{ warrantyMaxMonths: 12 }],
+  ['policyReplace',{ warrantyMinMonths: 13, warrantyMaxMonths: 12 }], ['policyReplace',{ warrantyMinMonths: 0, warrantyMaxMonths: 12 }],
+  ['policyReplace',{ maxMasterMarkupBps: -1 }], ['policyReplace',{ maxMasterMarkupBps: 10001 }],
+  ['policyReplace',{ itemRoundingStepMinor: '250' }],
+  ['policyReplace',{ referralEnabled: true }],
+  ['policyReplace',{ referralEnabled: true, referralFriendDiscountMinor: '0', referralReferrerRewardMinor: '0' }],
+  ['policyReplace',{ referralRewardMode: 'INVALID' }],
+  ['policyReplace',{ referralSameAddressPolicy: 'INVALID' }],
   ['policyReplace',{ priorities: [{ ruleId: id, priority: 1 }, { ruleId: id, priority: 2 }] }],
   ['policyReplace',{ compatibilities: [{ leftRuleId: id, rightRuleId: id2 }, { leftRuleId: id2, rightRuleId: id }] }],
   ['estimatePublish',{ minMinor: '501' }], ['avitoCreate',{ kind: 'PROFILE' }],
@@ -241,8 +329,17 @@ for (const [op, patch] of [
 ]) { only(() => decodeP04Body(op, { ...sample[op], ...patch })); }
 for (const [op, body] of [
   ['fixedPublish', { ...sample.fixedPublish, amountMinor: '0', zeroBasis: 'fixture' }],
+  ['policyReplace', { ...sample.policyReplace, ...policyExt }],
+  ['policyReplace', { ...sample.policyReplace, warrantyMinMonths: null, warrantyMaxMonths: null, maxMasterMarkupBps: 0,
+    itemRoundingStepMinor: '1', referralEnabled: false, referralRewardMode: 'BONUS_WALLET',
+    referralFriendDiscountMinor: '0', referralReferrerRewardMinor: '0', referralSameAddressPolicy: 'WALLET_FREE_CASHBACK_REVIEW' }],
   ['avitoPublish', { title: '🧪'.repeat(160), sourceUrl: 'https://www.avito.ru/profile/fixture', permissionRef: 'fixture', excerpt: null }],
 ]) { assert.deepEqual(decodeP04Body(op, body), body); }
+const policyPublishBase = { ...sample.policyReplace, validFrom: at };
+delete policyPublishBase.at;
+assert.deepEqual(decodeP04Body('policyPublish', { ...policyPublishBase, ...policyExt }), { ...policyPublishBase, ...policyExt });
+only(() => decodeP04Body('policyPublish', { ...policyPublishBase, referralEnabled: true }));
+only(() => decodeP04Body('policyPublish', { ...policyPublishBase, warrantyMinMonths: 12, warrantyMaxMonths: 6 }));
 assert.equal(fields(artifact.components.schemas.PolicyReplaceBody).validFrom, undefined);
 
 const requests = [];

@@ -384,9 +384,9 @@ jobs:
             sh -ec '
               corepack pnpm exec vitest run p07- --maxWorkers 1 \
                 --reporter=default --reporter=json --outputFile.json=/tmp/p07-db.json
-              # Includes the STORE and ADAPTER-CORE audit regressions and both
-              # Linux-lab-only checks (journal recheck and archive restore).
-              node infra/ci/p06-results.mjs /tmp/p07-db.json 1348 --total 1348 --skipped 0
+              # Includes STORE (+1), ADAPTER-CORE (+1), P07-MAX (55), P07-VK (27), P07-MAX-LIVE (34),
+              # P07-ADM-UI (31) and both Linux-lab-only checks (journal recheck and archive restore).
+              node infra/ci/p06-results.mjs /tmp/p07-db.json 1497 --total 1497 --skipped 0
               corepack pnpm exec vitest run apps/api/tests/p05-intake-http.test.ts \
                 --maxWorkers 1 --reporter=default --reporter=json --outputFile.json=/tmp/p07-https.json
               node infra/ci/p06-results.mjs /tmp/p07-https.json 51 --total 53 --skipped 2 \

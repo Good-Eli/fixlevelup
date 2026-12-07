@@ -1,8 +1,8 @@
-import type { WebRole } from '../auth/web-auth.service.js';
+import type { WebRole, WebSessionChannel } from '../auth/web-auth.service.js';
 
 /** Server-trusted principal created only by the authentication guard from a validated session.
  * Client-supplied display names, phones or channel subjects never become principal fields.
- * staff-web comes from the P02-03 cookie session; staff-telegram (P02-05) and customer
+ * staff-web comes from the P02-03 / STAFF_PWA cookie session; staff-telegram (P02-05) and customer
  * request-scoped principals extend the Principal union with their own kind, never with staff roles.
  */
 export interface StaffWebPrincipal {
@@ -10,6 +10,9 @@ export interface StaffWebPrincipal {
   readonly staffId: string;
   readonly role: WebRole;
   readonly authVersion: number;
+  readonly sessionId?: string;
+  readonly channel?: WebSessionChannel;
+  readonly mustChangePassword?: boolean;
 }
 
 /** P02-05 principal from a verified STAFF_TELEGRAM web_sessions row (Mini App bearer

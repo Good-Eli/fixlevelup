@@ -8,7 +8,9 @@ export type { P03Capability, P03Grant, P03Scope } from '@fixlevelup/p03-contract
  * the DB catalog, scope and an enabled permission on the current role must also match. */
 export const PERMISSION_CONTRACT = {
   'staff.self.read': 'SELF', 'staff.self.update': 'SELF', 'staff.self.deactivate': 'SELF',
+  'staff.self.push.manage': 'SELF', 'staff.self.alertchannels.manage': 'SELF',
   'staff.read': 'GLOBAL', 'staff.create': 'GLOBAL', 'staff.update': 'GLOBAL', 'staff.deactivate': 'GLOBAL',
+  'staff.credentials.manage': 'GLOBAL',
   'roles.read': 'GLOBAL', 'roles.create': 'GLOBAL', 'roles.update': 'GLOBAL', 'roles.archive': 'GLOBAL',
   'roles.permissions.manage': 'GLOBAL', 'staff.role.assign': 'GLOBAL',
 } as const;

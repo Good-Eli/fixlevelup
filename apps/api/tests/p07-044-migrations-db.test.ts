@@ -29,6 +29,7 @@ import {
 import type { P07Fixture, P07UpgradeFixture } from './p07-fixture.js';
 
 /** The six tables and the ten functions migration `044` owns. */
+const MIGRATION_044 = '20261208000100_p07_channel_adapter_runtime';
 const TABLES = [...P07_044_TABLES];
 const FUNCTIONS = [...P07_044_FUNCTIONS];
 
@@ -150,8 +151,9 @@ p07DatabaseIntegration('P07-ADAPTER-CORE migration 044', () => {
     return id;
   }
 
-  it('creates the six tables and ten functions, and moves the profile head to 044', async () => {
-    expect(P07_HEAD).toBe('20261208000100_p07_channel_adapter_runtime');
+  it('creates the six tables and ten functions, and pins 044 inside the P07 chain', async () => {
+    expect(P07_MIGRATIONS).toContain(MIGRATION_044);
+    expect(P07_HEAD).toBe('20261210000100_p04_ext_warranty_markup_referral');
     expect(P07_MIGRATIONS.at(-1)).toBe(P07_HEAD);
     expect(p07FixtureMigrations).toHaveLength(P07_EXPECTED_MIGRATION_COUNT);
     expect(p07FixtureMigrations.at(-1)).toBe(P07_HEAD);
@@ -199,7 +201,7 @@ p07DatabaseIntegration('P07-ADAPTER-CORE migration 044', () => {
 
     // The historical 043 snapshot is a DIFFERENT measurement, and it is still admitted — but
     // only while every 044 artifact is absent: the predicate is proved on a real 043 database.
-    const preAdapter = await startP07Database({ stopBefore: P07_HEAD });
+    const preAdapter = await startP07Database({ stopBefore: MIGRATION_044 });
     try {
       const before = await preAdapter.asRuntime((client) => new LegacyReadinessProbes(
         client, preAdapter.database, true, 'fixlevelup_runtime', 'P07').measureCatalogManagement());
@@ -880,7 +882,7 @@ p07DatabaseIntegration('P07-ADAPTER-CORE migration 044', () => {
   });
 
   it('upgrades a populated 043 schema: backfills action, defaults the D114 columns, keeps rows', async () => {
-    const upgrade: P07UpgradeFixture = await startP07Upgrade(P07_HEAD);
+    const upgrade: P07UpgradeFixture = await startP07Upgrade(MIGRATION_044);
     try {
       const { rows: [before] } = await upgrade.migrator.query<{
         action: number; fault_id: number; express: number; inbox: string | null;
@@ -989,7 +991,11 @@ p07DatabaseIntegration('P07-ADAPTER-CORE migration 044', () => {
       })();
 
       const applied = await upgrade.continueChain();
-      expect(applied).toEqual([P07_HEAD]);
+      expect(applied).toEqual([
+        MIGRATION_044,
+        '20261209000100_staff_pwa_core',
+        P07_HEAD,
+      ]);
       expect(await p044Columns(upgrade.migrator)).toEqual({
         estimateFaultId: true, policyExpressThresholdMinutes: true,
       });

@@ -765,7 +765,7 @@ export function createPgLivingCardStateStore(
           `UPDATE foundation.channel_living_cards
               SET platform_msg_id = $3::text,
                   screen_kind = $4::text,
-                  endpoint_id = $5::uuid,
+                  endpoint_id = COALESCE($5::uuid, endpoint_id),
                   state_version = state_version + 1,
                   editable_until = $6::timestamptz,
                   last_rendered_at = clock_timestamp()
@@ -860,7 +860,8 @@ export function livingCardLayoutViolations(
     }
     if (button.kind === 'MINI_APP_FILES') {
       const parsed = parseHttpsUrl(button.sheetUrl);
-      if (parsed === null || (parsed.pathname !== '/tg/files' && parsed.pathname !== '/max/files')) {
+      if (parsed === null
+        || (parsed.pathname !== '/tg/files' && parsed.pathname !== '/max/files' && parsed.pathname !== '/vk/files')) {
         violations.push('SHEET_URL_INVALID');
       }
       else {
@@ -949,12 +950,23 @@ export interface UiActionIssueInput {
   readonly ttlSeconds?: number | undefined;
 }
 
+export type UiActionPeekResult =
+  | { readonly outcome: 'RESOLVED'; readonly action: ResolvedUiAction; readonly singleUse: boolean }
+  | { readonly outcome: 'STALE' };
+
 export interface UiActionStore {
   issue(input: UiActionIssueInput): Promise<{ readonly token: string; readonly expiresAt: string }>;
   /** Одноразовый: атомарный `UPDATE ... consumed_at IS NULL RETURNING`. */
-  consume(input: { readonly token: string; readonly connectionId: string; readonly subject: string }): Promise<UiActionResult>;
+  consume(input: {
+    readonly token: string;
+    readonly connectionId: string;
+    readonly subject: string;
+    readonly client?: PoolClient | undefined;
+  }): Promise<UiActionResult>;
   /** Многоразовый навигационный: чтение без погашения. */
   resolve(input: { readonly token: string; readonly connectionId: string; readonly subject: string }): Promise<UiActionResult>;
+  /** Проверка действующего токена (одноразового или многоразового) без сжигания до завершения операции. */
+  peek?(input: { readonly token: string; readonly connectionId: string; readonly subject: string }): Promise<UiActionPeekResult>;
 }
 
 /** Генерация opaque токена кнопки: base64url, 32 символа, ≤ 64 байт. */
@@ -1011,7 +1023,8 @@ export function createPgUiActionStore(pool: Pick<Pool, 'connect'>): UiActionStor
 
     async consume(input): Promise<UiActionResult> {
       if (!UI_ACTION_TOKEN_PATTERN.test(input.token)) { return { outcome: 'STALE' }; }
-      const client = await pool.connect();
+      const ownClient = input.client === undefined;
+      const client = input.client ?? await pool.connect();
       try {
         // Атомарная фиксация погашения: второй клик по той же кнопке видит NULL.
         const result = await client.query<{ action_kind: string; target_ref: string }>(
@@ -1024,7 +1037,9 @@ export function createPgUiActionStore(pool: Pick<Pool, 'connect'>): UiActionStor
         );
         return toResolved(result.rows[0]);
       } finally {
-        client.release();
+        if (ownClient) {
+          client.release();
+        }
       }
     },
 
@@ -1039,6 +1054,27 @@ export function createPgUiActionStore(pool: Pick<Pool, 'connect'>): UiActionStor
           [input.token, input.connectionId, input.subject],
         );
         return toResolved(result.rows[0]);
+      } finally {
+        client.release();
+      }
+    },
+
+    async peek(input): Promise<UiActionPeekResult> {
+      if (!UI_ACTION_TOKEN_PATTERN.test(input.token)) { return { outcome: 'STALE' }; }
+      const client = await pool.connect();
+      try {
+        const result = await client.query<{ action_kind: string; target_ref: string; single_use: boolean }>(
+          `SELECT action_kind, target_ref, single_use FROM foundation.channel_ui_actions
+            WHERE token = $1::varchar AND connection_id = $2::uuid AND subject = $3::varchar
+              AND consumed_at IS NULL AND expires_at > clock_timestamp()`,
+          [input.token, input.connectionId, input.subject],
+        );
+        const row = result.rows[0];
+        const base = toResolved(row);
+        if (base.outcome !== 'RESOLVED' || row === undefined) {
+          return { outcome: 'STALE' };
+        }
+        return { outcome: 'RESOLVED', action: base.action, singleUse: row.single_use };
       } finally {
         client.release();
       }

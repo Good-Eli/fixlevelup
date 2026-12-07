@@ -33,6 +33,7 @@ import { P05DecodeError } from '@fixlevelup/p03-contracts/p05';
 import { decodeP07ChannelForm } from '@fixlevelup/p03-contracts/p07';
 import type { P07ChannelContext, P07ChannelProof, P07Environment } from '@fixlevelup/p03-contracts/p07';
 import { canonicalJson } from '../../infrastructure/admission/proof.js';
+import { enqueuePreliminaryQueueNotification } from '../../staff-notifications/preliminary-queue.js';
 import { activeKey, keyById, ringKeys } from '../crypto/keyring.js';
 import type { KeyringConfig } from '../crypto/keyring.js';
 import {
@@ -615,6 +616,7 @@ export async function createPreliminary(client: PoolClient, ports: PreliminaryPo
   const issued = await issueUniqueCode(client, ports, preliminaryId);
   if (!issued) { return deny('QUOTA'); }
   await recordPreliminaryOperation(client, ports.ring, { ...intent, preliminaryId }, { preliminaryId: null });
+  await enqueuePreliminaryQueueNotification(client, city.cityId, preliminaryId);
   await input.sessionRecheck();
   if (fileDeadline !== undefined && (await dbClock(client)).getTime() >= fileDeadline) { return deny('NOT_FOUND'); }
   return { preliminaryId, code: issued.code, expiresAt: issued.expiresAt.toISOString(), version: 1,

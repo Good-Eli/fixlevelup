@@ -5,7 +5,11 @@ import { Confirm, Form, Text, value } from '../management-ui';
 import { FormError } from '../p0305-client';
 import { type P04IO } from './client';
 import { CloseForm, EstimateCreateForm, EstimateForm, FixedForm, PolicyForm, RuleForm } from './city-forms';
-import { body, closeAt, isClosable, ITEM_KINDS, periodStatus, sameRevision, type CityFault, type TemporalRevision } from './city-wires';
+import {
+  body, closeAt, formatBpsPercent, formatMinorRubles, isClosable, ITEM_KINDS, ITEM_ROUNDING_STEP_LABELS, periodStatus,
+  REFERRAL_REWARD_MODE_LABELS, REFERRAL_SAME_ADDRESS_LABELS, sameRevision,
+  type CityFault, type Label, type TemporalRevision,
+} from './city-wires';
 import { hasP04, P04Pages } from './shared';
 
 type Page<T> = { readonly items: readonly T[]; readonly pageInfo: { readonly nextCursor: string | null } };
@@ -301,6 +305,18 @@ function Rules({ io, cityId, manage }: Scope) {
     {(!rules.current || !rules.selected) && <HistoricalSubject label="UUID правила">{id => <RuleStream {...{ io, cityId }} manage={false} ruleId={id}/>}</HistoricalSubject>}
   </>;
 }
+export function RuleVersionDetail({ row, categories }: { row: P04Data<'ruleVersionGet'>; categories: readonly Label[] }) {
+  const showcaseOrder = row.showcaseButtonOrder === null || row.showcaseButtonOrder === undefined
+    ? 'Не задано'
+    : String(row.showcaseButtonOrder);
+  return <>
+    <p>{row.title} · {row.kind} · {row.base} · {row.currency}</p>
+    <p>Метод: {row.method === 'FIXED' ? `${none(row.fixedMinor)} мин. ед.` : `${row.rateBps === null ? 'Не задано' : String(row.rateBps)} б.п.`}; база: {none(row.minBase)} — {none(row.maxBase)}; дельта: {none(row.minDelta)} — {none(row.maxDelta)}.</p>
+    {row.startMinute !== null && row.endMinute !== null && <p>Местное окно: {minuteLabel(row.startMinute)} — {minuteLabel(row.endMinute)}{row.wrapsMidnight && ' (через полночь)'}.</p>}
+    {row.kind === 'DISCOUNT' && <p>Показательная кнопка скидки: {row.showcaseButtonEnabled ? `Включена (порядок: ${showcaseOrder})` : 'Выключена'}.</p>}
+    <p>Категории: {row.categoryIds.length ? row.categoryIds.map(id => categories.find(entry => entry.id === id)?.title ?? 'Метка недоступна').join(', ') : 'Без ограничения'} · Источник: {row.sourceRef}</p>
+  </>;
+}
 function RuleStream({ io, cityId, manage, ruleId, kind }: Scope & { ruleId: string; kind?: P04Data<'cityRules'>['items'][number]['kind'] }) {
   const params = { cityId, ruleId };
   const key = `${cityId}:${ruleId}`;
@@ -308,12 +324,7 @@ function RuleStream({ io, cityId, manage, ruleId, kind }: Scope & { ruleId: stri
     <Stream<P04Data<'ruleVersionList'>['items'][number], P04Data<'ruleVersionGet'>> cityId={cityId} load={(cursor, done) => { io.read('ruleVersionList', { params, query: historyQuery(cursor) }, done); }}
       get={(versionId, done) => { io.read('ruleVersionGet', { params: { ...params, versionId } }, done); }}
       summary={row => `${row.title} · ${row.kind}`}
-      detail={row => <>
-        <p>{row.title} · {row.kind} · {row.base} · {row.currency}</p>
-        <p>Метод: {row.method === 'FIXED' ? `${none(row.fixedMinor)} мин. ед.` : `${row.rateBps === null ? 'Не задано' : String(row.rateBps)} б.п.`}; база: {none(row.minBase)} — {none(row.maxBase)}; дельта: {none(row.minDelta)} — {none(row.maxDelta)}.</p>
-        {row.startMinute !== null && row.endMinute !== null && <p>Местное окно: {minuteLabel(row.startMinute)} — {minuteLabel(row.endMinute)}{row.wrapsMidnight && ' (через полночь)'}.</p>}
-        <p>Категории: {row.categoryIds.length ? row.categoryIds.map(id => categories.find(row => row.id === id)?.title ?? 'Метка недоступна').join(', ') : 'Без ограничения'} · Источник: {row.sourceRef}</p>
-      </>}
+      detail={row => <RuleVersionDetail row={row} categories={categories}/>}
       actions={({ expectedVersion, receiptSeriesId, closable, effect }) => manage && kind && <>
         {current && <RuleForm draftKey={`ruleVersionPublish:${key}`} kind={kind} categories={categories} action={({ at, ...dates }, fields) => {
           const payload = body('ruleVersionPublish', { ...dates, ...fields, validFrom: at });
@@ -333,19 +344,34 @@ function RuleStream({ io, cityId, manage, ruleId, kind }: Scope & { ruleId: stri
 }
 function minuteLabel(n: number) { return `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`; }
 
+export function PolicyVersionDetail({ row, rules }: { row: P04Data<'policyGet'>; rules: readonly Label[] }) {
+  const ruleName = (id: string) => rules.find(entry => entry.id === id)?.code ?? 'Метка недоступна';
+  const warrantyCorridor = row.warrantyMinMonths !== null && row.warrantyMinMonths !== undefined
+    && row.warrantyMaxMonths !== null && row.warrantyMaxMonths !== undefined
+    ? `${String(row.warrantyMinMonths)}–${String(row.warrantyMaxMonths)} мес.`
+    : 'Не настроен';
+  const markupBps = row.maxMasterMarkupBps ?? 0;
+  const roundingStep = row.itemRoundingStepMinor ?? '1';
+  const rewardMode = row.referralRewardMode ?? 'BONUS_WALLET';
+  const friendDiscount = row.referralFriendDiscountMinor ?? '0';
+  const referrerReward = row.referralReferrerRewardMinor ?? '0';
+  const sameAddressPolicy = row.referralSameAddressPolicy ?? 'WALLET_FREE_CASHBACK_REVIEW';
+  return <>
+    <p>{row.currency} · {row.taxDisplay} · {row.roundingMode} · Максимальная ручная дельта: {row.maxManualDeltaMinor} · Порог ЭКСПРЕСС: {String(row.expressThresholdMinutes ?? 120)} мин · Источник: {row.sourceRef}</p>
+    <p>Гарантийный коридор: {warrantyCorridor} · Потолок наценки мастера: {formatBpsPercent(markupBps)} ({String(markupBps)} б.п.) · Шаг авто-округления позиций: {ITEM_ROUNDING_STEP_LABELS[roundingStep]}.</p>
+    <p>Реферальная программа: {row.referralEnabled ? 'Включена' : 'Выключена'} · Режим награды: {REFERRAL_REWARD_MODE_LABELS[rewardMode]} · Скидка другу: {formatMinorRubles(friendDiscount)} ({friendDiscount} мин. ед.) · Награда пригласившему: {formatMinorRubles(referrerReward)} ({referrerReward} мин. ед.) · Совпадение адреса: {REFERRAL_SAME_ADDRESS_LABELS[sameAddressPolicy]}.</p>
+    <p>Шкалы: {Object.entries(row.units).map(([unit, scale]) => `${unit}: ${String(scale)}`).join(', ')}</p>
+    <p>Приоритеты: {row.priorities.length ? row.priorities.map(rule => `${ruleName(rule.ruleId)}: ${String(rule.priority)}`).join(', ') : 'Нет'}</p>
+    <p>Совместимости: {row.compatibilities.length ? row.compatibilities.map(pair => `${ruleName(pair.leftRuleId)} ↔ ${ruleName(pair.rightRuleId)}`).join(', ') : 'Нет'}</p>
+  </>;
+}
 function Policy({ io, cityId, manage }: Scope) {
   const params = { cityId };
   return <RulePages {...{ io, cityId }}>{(rules, current) => {
-    const ruleName = (id: string) => rules.find(row => row.id === id)?.code ?? 'Метка недоступна';
     return <Stream<P04Data<'policyList'>['items'][number], P04Data<'policyGet'>> cityId={cityId} load={(cursor, done) => { io.read('policyList', { params, query: historyQuery(cursor) }, done); }}
       get={(versionId, done) => { io.read('policyGet', { params: { ...params, versionId } }, done); }}
       summary={row => row.currency}
-      detail={row => <>
-        <p>{row.currency} · {row.taxDisplay} · {row.roundingMode} · Максимальная ручная дельта: {row.maxManualDeltaMinor} · Порог ЭКСПРЕСС: {String(row.expressThresholdMinutes ?? 120)} мин · Источник: {row.sourceRef}</p>
-        <p>Шкалы: {Object.entries(row.units).map(([unit, scale]) => `${unit}: ${String(scale)}`).join(', ')}</p>
-        <p>Приоритеты: {row.priorities.length ? row.priorities.map(rule => `${ruleName(rule.ruleId)}: ${String(rule.priority)}`).join(', ') : 'Нет'}</p>
-        <p>Совместимости: {row.compatibilities.length ? row.compatibilities.map(pair => `${ruleName(pair.leftRuleId)} ↔ ${ruleName(pair.rightRuleId)}`).join(', ') : 'Нет'}</p>
-      </>}
+      detail={row => <PolicyVersionDetail row={row} rules={rules}/>}
       actions={({ expectedVersion, receiptSeriesId, closable, effect }) => manage && <>
         {current && <PolicyForm draftKey={`policyPublish:${cityId}`} rules={rules} action={({ at, ...dates }, fields) => {
           const payload = body('policyPublish', { ...dates, ...fields, validFrom: at });

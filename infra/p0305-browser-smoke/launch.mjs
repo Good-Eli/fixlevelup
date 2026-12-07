@@ -93,6 +93,12 @@ export const EXCLUDED_P07_MIGRATIONS = Object.freeze([
   // procedures, the per-column ACL, the MAX `DECLINED` consent action, the isolated-lineage
   // guard of `request_effect_guard` and the D114 estimate-fault/express-threshold deltas.
   '20261208000100_p07_channel_adapter_runtime',
+  // STAFF-PWA-CORE: STAFF_PWA web session channel, device metadata, must_change_password,
+  // 5 staff notification/throttle tables, cleanup_web_sessions update and 3 RBAC permissions.
+  '20261209000100_staff_pwa_core',
+  // P04-EXT: catalog item warranty/complexity, discount showcase buttons, policy warranty
+  // corridor, master markup cap, item rounding step and two-mode referral settings.
+  '20261210000100_p04_ext_warranty_markup_referral',
 ]);
 const P05_CHAIN_LENGTH = PINNED_COUNT + EXCLUDED_P05_MIGRATIONS.length;
 const P07_01_CHAIN_LENGTH = 31;

@@ -827,6 +827,8 @@ export interface IntakeBuilderStore {
     readonly draftId?: string | null | undefined;
     /** Required to update an active builder or explicitly transition from a pending flow. */
     readonly expected?: Pick<PersistedBuilderState, 'id' | 'stateVersion'>;
+    /** Optional explicit expiration timestamp (e.g. `proof.admission.validUntil`). */
+    readonly expiresAt?: Date | string | undefined;
   }): Promise<number>;
   /** Атомарная очистка: `'SCRUB'` при отправке, `'DELETE'` при отмене. */
   scrubOrDelete(input: {
@@ -835,6 +837,8 @@ export interface IntakeBuilderStore {
     readonly expectedId: string;
     readonly expectedVersion: number;
     readonly mode: 'SCRUB' | 'DELETE';
+    /** Optional caller transaction client for atomic commit-and-scrub. */
+    readonly client?: PoolClient | undefined;
   }): Promise<boolean>;
 }
 
@@ -932,6 +936,16 @@ export function createIntakeBuilderStore(
     },
 
     async save(state, saveOptions): Promise<number> {
+      let explicitExpiresIso: string | undefined;
+      if (saveOptions?.expiresAt !== undefined) {
+        const parsed = saveOptions.expiresAt instanceof Date
+          ? saveOptions.expiresAt
+          : new Date(saveOptions.expiresAt);
+        if (!Number.isFinite(parsed.getTime())) {
+          throw new IntakeWizardError('MALFORMED');
+        }
+        explicitExpiresIso = parsed.toISOString();
+      }
       const client = await pool.connect();
       try {
         const envelope = cipher.sealJson(BUILDER_AAD_DOMAIN, builderAadContext(state.connectionId, state.subject), state);
@@ -941,12 +955,16 @@ export function createIntakeBuilderStore(
         const expected = saveOptions?.expected;
         let result: { rows: { state_version: string }[] };
         if (customNow === undefined) {
+          const expiresParam = explicitExpiresIso ?? ttlMs;
+          const expiresSql = explicitExpiresIso !== undefined
+            ? '$11::timestamptz'
+            : "clock_timestamp() + ($11::double precision * interval '1 millisecond')";
           result = expected === undefined
             ? await client.query<{ state_version: string }>(`INSERT INTO foundation.channel_intake_builder_states AS builder
                (id, connection_id, subject, draft_id, step_code, key_id, wrapped_dek, nonce, ciphertext, auth_tag,
                 aad_context, state_version, expires_at)
              VALUES ($12::uuid, $1::uuid, $2::varchar, $3::uuid, $4::varchar, $5::varchar, $6::bytea, $7::bytea,
-                     $8::bytea, $9::bytea, $10::varchar, 1, clock_timestamp() + ($11::double precision * interval '1 millisecond'))
+                     $8::bytea, $9::bytea, $10::varchar, 1, ${expiresSql})
              ON CONFLICT (connection_id, subject) WHERE submitted_at IS NULL DO UPDATE
                SET draft_id = excluded.draft_id,
                    step_code = excluded.step_code,
@@ -960,19 +978,19 @@ export function createIntakeBuilderStore(
                    expires_at = excluded.expires_at,
                    updated_at = clock_timestamp()
              WHERE builder.expires_at <= clock_timestamp()
-             RETURNING state_version::text AS state_version`, [...baseFields, ttlMs, randomUUID()])
+             RETURNING state_version::text AS state_version`, [...baseFields, expiresParam, randomUUID()])
             : await client.query<{ state_version: string }>(`UPDATE foundation.channel_intake_builder_states
              SET draft_id = $3::uuid, step_code = $4::varchar, key_id = $5::varchar, wrapped_dek = $6::bytea,
                  nonce = $7::bytea, ciphertext = $8::bytea, auth_tag = $9::bytea, aad_context = $10::varchar,
-                 expires_at = clock_timestamp() + ($11::double precision * interval '1 millisecond'),
+                 expires_at = ${expiresSql},
                  state_version = state_version + 1, updated_at = clock_timestamp()
              WHERE connection_id = $1::uuid AND subject = $2::varchar AND id = $12::uuid
                AND state_version = $13::bigint AND submitted_at IS NULL AND expires_at > clock_timestamp()
-             RETURNING state_version::text AS state_version`, [...baseFields, ttlMs, expected.id, String(expected.stateVersion)]);
+             RETURNING state_version::text AS state_version`, [...baseFields, expiresParam, expected.id, String(expected.stateVersion)]);
         } else {
           const current = customNow();
           const currentIso = current.toISOString();
-          const expiresIso = new Date(current.getTime() + ttlMs).toISOString();
+          const expiresIso = explicitExpiresIso ?? new Date(current.getTime() + ttlMs).toISOString();
           result = expected === undefined
             ? await client.query<{ state_version: string }>(`INSERT INTO foundation.channel_intake_builder_states AS builder
                (id, connection_id, subject, draft_id, step_code, key_id, wrapped_dek, nonce, ciphertext, auth_tag,
@@ -1011,11 +1029,14 @@ export function createIntakeBuilderStore(
     },
 
     async scrubOrDelete(input): Promise<boolean> {
+      const params = [input.connectionId, input.subject, String(input.expectedVersion), input.mode, input.expectedId];
+      if (input.client !== undefined) {
+        const result = await input.client.query<{ done: boolean }>(SCRUB_SQL, params);
+        return result.rows[0]?.done === true;
+      }
       const client = await pool.connect();
       try {
-        const result = await client.query<{ done: boolean }>(SCRUB_SQL, [
-          input.connectionId, input.subject, String(input.expectedVersion), input.mode, input.expectedId,
-        ]);
+        const result = await client.query<{ done: boolean }>(SCRUB_SQL, params);
         return result.rows[0]?.done === true;
       } finally {
         client.release();

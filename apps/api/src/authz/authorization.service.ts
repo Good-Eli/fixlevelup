@@ -25,7 +25,7 @@ import type { GeoAction, GeoContext, GeographyAuthorizationApi } from '../settin
 export type { P03Target } from '@fixlevelup/p03-contracts';
 export type { P04Capability, P04Target } from './p04-grants.js';
 
-export type AuthorizationErrorCode = 'UNAUTHORIZED' | 'FORBIDDEN' | 'FAILED';
+export type AuthorizationErrorCode = 'UNAUTHORIZED' | 'FORBIDDEN' | 'PASSWORD_CHANGE_REQUIRED' | 'FAILED';
 export class AuthorizationError extends Error {
   constructor(readonly code: AuthorizationErrorCode) { super('Authorization failed'); this.name = 'AuthorizationError'; }
 }
@@ -48,10 +48,14 @@ function definiteCommitRejection(error: unknown): boolean {
 }
 export interface SessionProof { readonly token: string; readonly kind: Principal['kind'] }
 export interface EffectiveRole { readonly id: string; readonly code: string; readonly type: 'SYSTEM' | 'CUSTOM' }
+export type StaffSurface = 'STAFF_MASTER' | 'STAFF_MANAGER' | 'CRM_ADMIN';
+
 /** Session projection for the UI and command callbacks. Missing domain grants in legacy
  * callers/test doubles are treated as no grants, never authority. */
 export interface AccessView {
   readonly staffId: string; readonly role: EffectiveRole; readonly permissions: readonly Capability[];
+  readonly surface?: StaffSurface;
+  readonly mustChangePassword?: boolean;
   readonly geoPermissions?: readonly GeoGrant[];
   readonly p03Permissions?: readonly P03Grant[];
   readonly p04Permissions?: readonly P04Grant[];
@@ -490,18 +494,19 @@ const WRITE_READ_PAIR: Readonly<Partial<Record<GeoAction, GeoCapability>>> = Obj
 function isGeoAction(value: unknown): value is GeoAction {
   return typeof value === 'string' && (GEO_ACTIONS as readonly string[]).includes(value);
 }
-interface IdentityRow { id: string; role: string; auth_version: number }
+interface IdentityRow { id: string; role: string; auth_version: number; has_045?: boolean }
 interface LockedProof {
   readonly principal: Principal;
   readonly sessionId: string;
   readonly tokenHash: string;
-  readonly channel: 'CRM' | 'STAFF_TELEGRAM';
+  readonly channel: 'CRM' | 'STAFF_TELEGRAM' | 'STAFF_PWA';
   readonly linkId: string | null;
+  readonly mustChangePassword: boolean;
 }
 interface PolicyRow {
   id: string; code: string; role_type: string; permission_code: string | null;
   scope_type: string | null; protected: boolean | null; p04_present?: boolean; p07_admin_present?: boolean;
-  p07_store_present?: boolean;
+  p07_store_present?: boolean; has_045?: boolean;
 }
 interface GeoGrantRow { code: string; scope: string; source: string }
 export function isSystemAdmin(role: EffectiveRole): boolean { return role.type === 'SYSTEM' && role.code === 'ADMIN'; }
@@ -581,7 +586,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
   }
 
   private async policy(client: PoolClient, principal: Principal, includeP04 = false,
-    includeChannels = false, includeCloudWitness = false): Promise<AccessView & { geoPermissions: readonly GeoGrant[] }> {
+    includeChannels = false, includeCloudWitness = false, checkPasswordChange = false): Promise<AccessView & { geoPermissions: readonly GeoGrant[] }> {
     // Legacy projections keep their statement sequence: detect 021 via pg_catalog in
     // the existing lookup, and never reference the new source relation on 018–020.
     const p04Marker = includeP04 && principal.kind === 'staff-web'
@@ -594,8 +599,10 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     // strict SQL double never see the extra `cloud_witness.*` statement.
     const p07StoreMarker = includeCloudWitness && principal.kind === 'staff-web'
       ? ", to_regclass('foundation.cloud_witness_command_results') IS NOT NULL AS p07_store_present" : '';
+    const pwaMarker = checkPasswordChange && principal.kind === 'staff-web'
+      ? ", to_regclass('foundation.staff_push_subscriptions') IS NOT NULL AS has_045" : '';
     const result = await client.query<PolicyRow>(
-      `SELECT r.id, r.code, r.role_type, p.code AS permission_code, rp.scope_type, p.protected${p04Marker}${p07Marker}${p07StoreMarker}
+      `SELECT r.id, r.code, r.role_type, p.code AS permission_code, rp.scope_type, p.protected${p04Marker}${p07Marker}${p07StoreMarker}${pwaMarker}
        FROM foundation.staff s
        JOIN foundation.staff_role_assignments a ON a.staff_id=s.id AND a.revoked_at IS NULL
        JOIN foundation.roles r ON r.id=a.role_id AND r.status='ACTIVE'
@@ -611,6 +618,18 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
         [principal.staffId, principal.role, principal.authVersion]);
       throw new AuthorizationError(live.rowCount === 1 ? 'FORBIDDEN' : 'UNAUTHORIZED');
     }
+    if (checkPasswordChange && principal.kind === 'staff-web') {
+      if (principal.mustChangePassword === true) { throw new AuthorizationError('PASSWORD_CHANGE_REQUIRED'); }
+      if (first.has_045 === true && principal.mustChangePassword === undefined) {
+        const cred = await client.query<{ must_change_password: boolean }>(
+          'SELECT must_change_password FROM foundation.staff_web_credentials WHERE staff_id=$1',
+          [principal.staffId],
+        );
+        if (cred.rows[0]?.must_change_password === true) {
+          throw new AuthorizationError('PASSWORD_CHANGE_REQUIRED');
+        }
+      }
+    }
     if ((first.role_type !== 'SYSTEM' && first.role_type !== 'CUSTOM')
         || (first.role_type === 'SYSTEM' && first.code !== principal.role)) { throw new AuthorizationError('FORBIDDEN'); }
     const role: EffectiveRole = { id: first.id, code: first.code, type: first.role_type };
@@ -622,6 +641,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
       const protectedCode = PROTECTED_CAPABILITIES.includes(code);
       if (row.scope_type !== PERMISSION_CONTRACT[code] || row.protected !== protectedCode
         || (protectedCode && !isSystemAdmin(role))) { continue; }
+      if (code === 'staff.credentials.manage' && !isSystemAdmin(role)) { continue; }
       permissions.push(code);
     }
     const geoPermissions = await this.geoGrants(client, principal.staffId, role);
@@ -673,37 +693,68 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
 
   /** Deliberately obtain the staff lock before the channel link and session locks,
    * matching credential rotation/recovery and TG exchange. Revalidate token after waiting. */
-  private async lockedPrincipal(client: PoolClient, proof: SessionProof): Promise<LockedProof> {
+  private async lockedPrincipal(client: PoolClient, proof: SessionProof, allowPasswordChangePending = false): Promise<LockedProof> {
     if (!TOKEN.test(proof.token)) {
       throw new AuthorizationError('UNAUTHORIZED');
     }
-    const channel = proof.kind === 'staff-web' ? 'CRM' : 'STAFF_TELEGRAM';
     const hash = createHash('sha256').update(proof.token).digest('hex');
-    const lookup = await client.query<{ staff_id: string; telegram_link_id: string | null }>(
-      'SELECT staff_id, telegram_link_id FROM foundation.web_sessions WHERE token_hash=$1 AND channel=$2', [hash, channel]);
+    const lookup = proof.kind === 'staff-web'
+      ? await client.query<{ staff_id: string; channel?: 'CRM' | 'STAFF_PWA'; telegram_link_id: string | null }>(
+        "SELECT staff_id, channel, telegram_link_id FROM foundation.web_sessions WHERE token_hash=$1 AND channel IN ('CRM', 'STAFF_PWA')", [hash])
+      : await client.query<{ staff_id: string; channel?: 'STAFF_TELEGRAM'; telegram_link_id: string | null }>(
+        "SELECT staff_id, channel, telegram_link_id FROM foundation.web_sessions WHERE token_hash=$1 AND channel=$2", [hash, 'STAFF_TELEGRAM']);
     const candidate = lookup.rows[0];
     if (!candidate) { throw new AuthorizationError('UNAUTHORIZED'); }
+    const channel: 'CRM' | 'STAFF_TELEGRAM' | 'STAFF_PWA' = candidate.channel
+      ?? (proof.kind === 'staff-web' ? 'CRM' : 'STAFF_TELEGRAM');
     const staff = (await client.query<IdentityRow>(
-      "SELECT id, role, auth_version FROM foundation.staff WHERE id=$1 AND employment_state='ACTIVE' FOR SHARE", [candidate.staff_id])).rows[0];
+      "SELECT id, role, auth_version, to_regclass('foundation.staff_push_subscriptions') IS NOT NULL AS has_045 FROM foundation.staff WHERE id=$1 AND employment_state='ACTIVE' FOR SHARE",
+      [candidate.staff_id])).rows[0];
     if (!staff) { throw new AuthorizationError('UNAUTHORIZED'); }
+    const has045 = staff.has_045 === true;
+    if (channel === 'STAFF_PWA' && !has045) { throw new AuthorizationError('UNAUTHORIZED'); }
     let principal: Principal;
-    if (proof.kind === 'staff-web' && (staff.role === 'ADMIN' || staff.role === 'MANAGER') && candidate.telegram_link_id === null) {
+    if (proof.kind === 'staff-web' && candidate.telegram_link_id === null
+      && ((channel === 'CRM' && (staff.role === 'ADMIN' || staff.role === 'MANAGER'))
+        || (channel === 'STAFF_PWA' && (staff.role === 'ADMIN' || staff.role === 'MANAGER' || staff.role === 'TECHNICIAN')))) {
       principal = { kind: proof.kind, staffId: staff.id, role: staff.role, authVersion: staff.auth_version };
-    } else if (proof.kind === 'staff-telegram' && staff.role === 'TECHNICIAN' && candidate.telegram_link_id) {
+    } else if (proof.kind === 'staff-telegram' && channel === 'STAFF_TELEGRAM' && staff.role === 'TECHNICIAN' && candidate.telegram_link_id) {
       const link = (await client.query<{ telegram_user_id: string }>(
         `SELECT telegram_user_id::text FROM foundation.staff_telegram_links
          WHERE id=$1 AND staff_id=$2 AND revoked_at IS NULL FOR SHARE`, [candidate.telegram_link_id, staff.id])).rows[0];
       if (!link) { throw new AuthorizationError('UNAUTHORIZED'); }
       principal = { kind: proof.kind, staffId: staff.id, role: staff.role, authVersion: staff.auth_version, telegramUserId: link.telegram_user_id };
     } else { throw new AuthorizationError('UNAUTHORIZED'); }
-    const session = await client.query<{ id: string }>(
-      `SELECT id FROM foundation.web_sessions WHERE token_hash=$1 AND channel=$2 AND staff_id=$3 AND auth_version=$4
-       AND telegram_link_id IS NOT DISTINCT FROM $5::uuid AND revoked_at IS NULL
-       AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp() FOR SHARE`,
-      [hash, channel, staff.id, staff.auth_version, candidate.telegram_link_id]);
+    const session = proof.kind === 'staff-web' && has045
+      ? await client.query<{ id: string; must_change_password?: boolean }>(
+        `SELECT ws.id, COALESCE(swc.must_change_password, false) AS must_change_password
+         FROM foundation.web_sessions ws
+         LEFT JOIN foundation.staff_web_credentials swc ON swc.staff_id = ws.staff_id
+         WHERE ws.token_hash=$1 AND ws.channel=$2 AND ws.staff_id=$3 AND ws.auth_version=$4
+           AND ws.telegram_link_id IS NOT DISTINCT FROM $5::uuid AND ws.revoked_at IS NULL
+           AND ws.idle_expires_at>clock_timestamp() AND ws.absolute_expires_at>clock_timestamp()
+         FOR SHARE OF ws`,
+        [hash, channel, staff.id, staff.auth_version, candidate.telegram_link_id])
+      : await client.query<{ id: string; must_change_password?: boolean }>(
+        `SELECT id FROM foundation.web_sessions WHERE token_hash=$1 AND channel=$2 AND staff_id=$3 AND auth_version=$4
+         AND telegram_link_id IS NOT DISTINCT FROM $5::uuid AND revoked_at IS NULL
+         AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp() FOR SHARE`,
+        [hash, channel, staff.id, staff.auth_version, candidate.telegram_link_id]);
     const current = session.rows[0];
     if (session.rowCount !== 1 || !current) { throw new AuthorizationError('UNAUTHORIZED'); }
-    return { principal, sessionId: current.id, tokenHash: hash, channel, linkId: candidate.telegram_link_id };
+    const mustChangePassword = current.must_change_password === true;
+    if (mustChangePassword && !allowPasswordChangePending) {
+      throw new AuthorizationError('PASSWORD_CHANGE_REQUIRED');
+    }
+    if (principal.kind === 'staff-web' && has045) {
+      principal = {
+        ...principal,
+        sessionId: current.id,
+        channel: channel as 'CRM' | 'STAFF_PWA',
+        mustChangePassword,
+      };
+    }
+    return { principal, sessionId: current.id, tokenHash: hash, channel, linkId: candidate.telegram_link_id, mustChangePassword };
   }
 
   /** The held row/policy locks protect the identity and grants, but time still moves while
@@ -734,27 +785,47 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     return now;
   }
 
-  private async withProof<T>(mode: 'read' | 'write', proof: SessionProof, callback: (client: PoolClient, principal: Principal) => Promise<T>,
-    selfDeactivation = false, receiptCommitMode: ReceiptCommitMode = false): Promise<T> {
+  private async withProof<T>(mode: 'read' | 'write', proof: SessionProof, callback: (client: PoolClient, principal: Principal, locked: LockedProof) => Promise<T>,
+    selfDeactivation = false, receiptCommitMode: ReceiptCommitMode = false, allowPasswordChangePending = false): Promise<T> {
     return this.transaction(mode, async (client) => {
-      const locked = await this.lockedPrincipal(client, proof);
-      const result = await callback(client, locked.principal);
+      const locked = await this.lockedPrincipal(client, proof, allowPasswordChangePending);
+      const result = await callback(client, locked.principal, locked);
       await this.assertProofCurrent(client, locked, selfDeactivation);
       return result;
     }, receiptCommitMode);
   }
 
   async authorize(principal: Principal, capability: Capability, scope: Scope): Promise<void> {
-    await this.transaction('read', async (client) => { requirePermission(await this.policy(client, principal), capability, scope); });
+    if (principal.kind === 'staff-web' && principal.mustChangePassword === true) {
+      throw new AuthorizationError('PASSWORD_CHANGE_REQUIRED');
+    }
+    await this.transaction('read', async (client) => { requirePermission(await this.policy(client, principal, false, false, false, true), capability, scope); });
   }
   async inspectAccess(proof: SessionProof): Promise<AccessView> {
-    return this.withProof('read', proof, async (client, principal) => {
-      const view = await this.policy(client, principal, true, true, true);
+    return this.withProof('read', proof, async (client, principal, locked) => {
+      if (principal.kind === 'staff-web' && principal.role === 'TECHNICIAN') {
+        const view = await this.policy(client, principal, false, false, false, false);
+        return {
+          staffId: view.staffId,
+          role: view.role,
+          permissions: view.permissions,
+          geoPermissions: view.geoPermissions,
+          surface: 'STAFF_MASTER',
+          mustChangePassword: locked.mustChangePassword,
+        };
+      }
+      const view = await this.policy(client, principal, true, true, true, false);
       const p03Permissions = await effectiveP03Grants(client, principal, view.role);
+      const webExtras = principal.kind === 'staff-web'
+        ? {
+            surface: (isSystemAdmin(view.role) ? 'CRM_ADMIN' : 'STAFF_MANAGER') as StaffSurface,
+            mustChangePassword: locked.mustChangePassword,
+          }
+        : {};
       const pricingRead = view.p04Permissions?.find(grant => grant.code === 'pricing.read');
       const pricingManage = view.p04Permissions?.find(grant => grant.code === 'pricing.manage');
       if (pricingRead === undefined || (pricingRead.scope !== 'CITY' && pricingManage?.scope !== 'CITY')) {
-        return { ...view, p03Permissions };
+        return { ...view, ...webExtras, p03Permissions };
       }
       // The UI observes revocation even when the web session epoch and role
       // stay the same. In mixed scope, cityList proves only read. Expose just
@@ -763,8 +834,8 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
         FROM foundation.staff_admin_city_assignments a JOIN foundation.service_cities c ON c.id=a.city_id
         WHERE a.staff_id=$1 AND a.revoked_at IS NULL AND c.lifecycle='ACTIVE' AND c.current_version_id IS NOT NULL
         ORDER BY a.city_id LIMIT 129`, [principal.staffId]);
-      return { ...view, p03Permissions, p04PricingWriteCityIds: rows.length > 128 ? [] : rows.map(row => row.city_id) };
-    });
+      return { ...view, ...webExtras, p03Permissions, p04PricingWriteCityIds: rows.length > 128 ? [] : rows.map(row => row.city_id) };
+    }, false, false, true);
   }
   private async execute<T>(mode: 'read' | 'write', proof: SessionProof, capability: Capability, scope: Scope, operation: Command<T>): Promise<T> {
     return this.withProof(mode, proof, async (client, principal) => {
@@ -845,7 +916,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
   }
 
   private async p03Policy(client: PoolClient, principal: Principal): Promise<P03PolicyContext> {
-    if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+    if (principal.kind !== 'staff-web' || principal.role === 'TECHNICIAN') { throw new AuthorizationError('FORBIDDEN'); }
     const view = await this.policy(client, principal);
     const p03Permissions = await effectiveP03Grants(client, principal, view.role);
     return { ...view, p03Permissions, client, principal };
@@ -912,7 +983,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     return this.transaction(mode, async (client) => {
       const locked = await this.lockedPrincipal(client, proof);
       const { principal } = locked;
-      if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+      if (principal.kind !== 'staff-web' || principal.role === 'TECHNICIAN') { throw new AuthorizationError('FORBIDDEN'); }
       const authorizeTargets = async (targets: readonly P04Target[]): Promise<readonly string[] | null> => {
         await this.assertProofCurrent(client, locked, false);
         const view = await this.policy(client, principal, true);
@@ -981,7 +1052,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     return this.transaction('read', async (client) => {
       const locked = await this.lockedPrincipal(client, proof);
       const { principal } = locked;
-      if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+      if (principal.kind !== 'staff-web' || principal.role === 'TECHNICIAN') { throw new AuthorizationError('FORBIDDEN'); }
       const authorizeTargets = async (targets: readonly string[], sampleDecisionClock = false) => {
         const view = await this.policy(client, principal);
         const p05Permissions = await effectiveP05Grants(client, principal, view.role);
@@ -1055,7 +1126,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     return this.transaction('read', async (client) => {
       const locked = await this.lockedPrincipal(client, proof);
       const { principal } = locked;
-      if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+      if (principal.kind !== 'staff-web' || principal.role === 'TECHNICIAN') { throw new AuthorizationError('FORBIDDEN'); }
       const authorizeTargets = async (targets: readonly string[], sampleDecisionClock = false) => {
         const view = await this.policy(client, principal);
         const p05Permissions = await effectiveP05Grants(client, principal, view.role);
@@ -1134,7 +1205,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     return this.transaction('read', async (client) => {
       const locked = await this.lockedPrincipal(client, proof);
       const { principal } = locked;
-      if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+      if (principal.kind !== 'staff-web' || principal.role === 'TECHNICIAN') { throw new AuthorizationError('FORBIDDEN'); }
       const authorizeTargets = async (targets: readonly string[], sampleDecisionClock = false) => {
         const view = await this.policy(client, principal);
         const p05Permissions = await effectiveP05Grants(client, principal, view.role);
@@ -1205,7 +1276,7 @@ export class AuthorizationService implements AuthorizationServiceApi, GeographyA
     return this.transaction('read', async (client) => {
       const locked = await this.lockedPrincipal(client, proof);
       const { principal } = locked;
-      if (principal.kind !== 'staff-web') { throw new AuthorizationError('FORBIDDEN'); }
+      if (principal.kind !== 'staff-web' || principal.role === 'TECHNICIAN') { throw new AuthorizationError('FORBIDDEN'); }
       const authorizeTargets = async (targets: readonly string[], sampleDecisionClock = false) => {
         const view = await this.policy(client, principal);
         const p05Permissions = await effectiveP05Grants(client, principal, view.role);

@@ -67,6 +67,8 @@ export function allowedScopes(r: Role, p: Permission) {
   if (isChannelAdminCapability(p.code)) { return isSystemAdminRole(r) ? ['GLOBAL' as const] : []; }
   // P07-STORE (D109): `cloud.witness.*` belongs to the SYSTEM ADMIN role at GLOBAL only.
   if (isCloudWitnessCapability(p.code)) { return isSystemAdminRole(r) ? ['GLOBAL' as const] : []; }
+  // STAFF-PWA-CORE (D89/D119): `staff.credentials.manage` belongs to the SYSTEM ADMIN role at GLOBAL only.
+  if (p.code === 'staff.credentials.manage') { return isSystemAdminRole(r) ? ['GLOBAL' as const] : []; }
   if (p.scopes.length === 1) { return p.scopes; }
   const targetAdmin = r.type === 'SYSTEM' && r.code === 'ADMIN';
   if ((r.type === 'SYSTEM' && r.code === 'TECHNICIAN') || (p.code === 'geography.publish' && !targetAdmin)) { return []; }
@@ -79,7 +81,7 @@ export function delegable(a: Access, r: Role) {
     if (isChannelAdminCapability(g.code)) { return g.scope === 'GLOBAL' && Boolean(a.channelPermissions?.includes(g.code)); }
     // P07-STORE (D109): `cloud.witness.*` is never delegated beyond the SYSTEM ADMIN GLOBAL grant.
     if (isCloudWitnessCapability(g.code)) { return g.scope === 'GLOBAL' && Boolean(a.cloudWitnessPermissions?.includes(g.code)); }
-    return has(a, g.code) || (g.scope === 'SELF' && ['staff.self.read','staff.self.update','staff.self.deactivate'].includes(g.code)) ||
+    return has(a, g.code) || (g.scope === 'SELF' && ['staff.self.read','staff.self.update','staff.self.deactivate','staff.self.push.manage','staff.self.alertchannels.manage'].includes(g.code)) ||
       (g.scope !== 'SELF' && hasGeo(a, g.code, 'GLOBAL') && (g.scope === 'CITY' || (r.type === 'SYSTEM' && r.code === 'ADMIN')) &&
         (g.code !== 'geography.publish' || (r.type === 'SYSTEM' && r.code === 'ADMIN')));
   });
@@ -104,12 +106,14 @@ export function canEditGrant(a: Access, r: Role, grant: Permission | string, man
   if (isChannelAdminCapability(code)) { return isSystemAdminRole(r) && (Boolean(a.channelPermissions?.includes(code)) || retained); }
   // P07-STORE (D109): only the SYSTEM ADMIN role may edit `cloud.witness.*`; a retained code stays editable.
   if (isCloudWitnessCapability(code)) { return isSystemAdminRole(r) && (Boolean(a.cloudWitnessPermissions?.includes(code)) || retained); }
+  // STAFF-PWA-CORE (D89/D119): only the SYSTEM ADMIN role may hold `staff.credentials.manage`.
+  if (code === 'staff.credentials.manage') { return isSystemAdminRole(r) && (has(a, code) || retained); }
   if (typeof grant === 'string' || grant.scopes.length === 1) { return has(a, code) || retained; }
   const retainedAtAllowedScope = r.permissions.some(g => g.code === code && allowedScopes(r, grant).includes(g.scope));
   return (hasGeo(a, code, 'GLOBAL') || retainedAtAllowedScope) && allowedScopes(r, grant).length > 0;
 }
-export async function load(client: Client, staffId: string) {
-  const access = await client.access();
+export async function load(client: Client, staffId: string, initialAccess?: Access) {
+  const access = initialAccess ?? await client.access();
   if (access.staffId !== staffId) { throw new Error('Session changed'); }
   const [roles, catalog, people, self] = await Promise.all([
     has(access, 'roles.read') ? client.roles() : [], has(access, 'roles.read') ? client.catalog() : [],

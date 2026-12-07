@@ -80,6 +80,9 @@ export function grantableScopes(code: PermissionCode | ChannelAdminCapability | 
   if (isChannelAdminCapability(code) || isCloudWitnessCapability(code)) {
     return isSystemAdmin({ id: '', type: target.type, code: target.code }) ? ['GLOBAL'] : [];
   }
+  if (code === 'staff.credentials.manage') {
+    return isSystemAdmin({ id: '', type: target.type, code: target.code }) ? ['GLOBAL'] : [];
+  }
   if (isCapability(code)) { return [PERMISSION_CONTRACT[code]]; }
   if (isP03Capability(code)) { return p03GrantableScopes(code, target); }
   if (isP04Capability(code)) { return p04GrantableScopes(code, target); }
@@ -248,6 +251,14 @@ export function checkReplacement(actor: AccessView, target: EffectiveRole, catal
         || (!(actor.cloudWitnessPermissions ?? []).includes(grant.code) && !mayRetainWitness)) {
         throw new ForbiddenException();
       }
+      continue;
+    }
+    if (grant.code === 'staff.credentials.manage') {
+      if (!targetAdmin) { throw new ForbiddenException(); }
+      if (!item || !grantableScopes(grant.code, target).includes(grant.scope)) { throw new BadRequestException(); }
+      const mayRetainCreds = actor.role.id !== target.id && actor.permissions.includes('roles.read')
+        && current.some((g) => g.code === grant.code && g.scope === grant.scope);
+      if (!actor.permissions.includes(grant.code) && !mayRetainCreds) { throw new ForbiddenException(); }
       continue;
     }
     if (!item || !grantableScopes(grant.code, target).includes(grant.scope)) { throw new BadRequestException(); }

@@ -1,6 +1,6 @@
 # P07-TG — технический контракт клиентского адаптера Telegram
 
-**Редакция 1.4 · 04.12.2026 · принят владельцем 04.12.2026.** Основание — [P07-TG-SPEC](P07-TG-SPEC.md) (ред. `1.4`), [P07-ADAPTER-CONTRACT](P07-ADAPTER-CONTRACT.md) (ред. `0.11`), [P07-STORE-SPEC](P07-STORE-SPEC.md) / [P07-STORE-CONTRACT](P07-STORE-CONTRACT.md) (ред. `1.4`), [ядро контракта](P07-CORE-CONTRACT.md), [P07-05-CONTRACT](P07-05-CONTRACT.md), [P07-06-CONTRACT](P07-06-CONTRACT.md), [DECISIONS D20, D55, D60–D68, D77–D99, D104–D108, D110–D114](DECISIONS.md#аудит-готовности-и-ux-стандарт-ботов--решения-владельца-d108d114-от-04122026).
+**Редакция 1.4 · 04.12.2026 · принят владельцем 04.12.2026 (заморожен `06.12.2026`, `D115`).** Основание — [P07-TG-SPEC](P07-TG-SPEC.md) (ред. `1.4`), [P07-ADAPTER-CONTRACT](P07-ADAPTER-CONTRACT.md) (ред. `0.12`), [P07-STORE-SPEC](P07-STORE-SPEC.md) / [P07-STORE-CONTRACT](P07-STORE-CONTRACT.md) (ред. `1.4`), [ядро контракта](P07-CORE-CONTRACT.md), [P07-05-CONTRACT](P07-05-CONTRACT.md), [P07-06-CONTRACT](P07-06-CONTRACT.md), [DECISIONS D20, D55, D60–D68, D77–D99, D104–D108, D110–D114](DECISIONS.md#аудит-готовности-и-ux-стандарт-ботов--решения-владельца-d108d114-от-04122026).
 
 ---
 

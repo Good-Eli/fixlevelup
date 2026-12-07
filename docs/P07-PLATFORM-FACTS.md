@@ -72,7 +72,7 @@ user_id отсутствует           → отказ
 
 `VK_MINIAPP_CONTACT` **зарезервирован схемой, но не принимается**: в БД добавлено ограничение `channel_proofs_vk_disabled_check CHECK (method <> 'VK_MINIAPP_CONTACT')`.
 
-По правилам `P07-03` и решению `D105` VK не принимает ни `А1` (привязка из F-сессии), ни `А2` (самостоятельная заявка в боте) — обе команды блокируются fail-closed с `CHANNEL_NOT_READY` / `CHANNEL_PROOF_REQUIRED` до живой проверки номера `Q22` и отдельного решения владельца. При попытке привязки или оформления бот предлагает Telegram или звонок.
+По правилам `P07-03` и решению `D105` (уточнено `D112` и `D115` от 06.12.2026) до закрытия `Q22` и наката миграции `047` (`P07-VK-ACTIVE`) VK не принимает ни `А1` (привязка из F-сессии), ни `А2` (самостоятельная заявка в боте) — обе команды блокируются fail-closed с `CHANNEL_NOT_READY` / `CHANNEL_PROOF_REQUIRED`. При попытке привязки или оформления бот показывает экран `D105_NOTICE` со ссылкой на человекочитаемую страницу выбора активных российских каналов `${webPublicOrigin}/channels` (веб-форма, открытые каналы и звонок менеджеру, **без** направления в замороженный Telegram).
 
 ### Почему не «принять условно»
 
@@ -91,7 +91,7 @@ user_id отсутствует           → отказ
 | Контакт бота | клавиатура `request_contact` → сообщение с `vcf_info`, `hash`, `max_info` |
 | Проверка | `HMAC-SHA256(access_token, vcf_info)`, где `vcf_info` — **исходная** строка VCF |
 | Обычная пересылка | `hash` не содержит → доказательством не является |
-| Mini App | `window.WebApp.requestContact()` → `phone`, `authDate`, `hash` |
+| Mini App | `window.WebApp.requestContact()` → `phone`, `authDate`, `hash`; кнопка чата `open_app` (`dev.max.ru/docs-api/methods/POST/messages/`): `web_app` — имя/ссылка бота (`https://max.ru/<botName>`), `contact_id` — `int64` ID бота, данные запуска передаются через `payload` (алфавит `[A-Za-z0-9_-]`, до 1024 симв. / до 512 симв. в `?startapp=`) в `initData.start_param` / `WebApp.initDataUnsafe.start_param` при зарегистрированном URL Mini App (`${miniAppOrigin}/max/app`); в ряду со спецкнопками (`open_app`/`link`/`request_contact`/`request_geo_location`) не более `3` кнопок |
 | Проверка Mini App | HMAC по `authDate`, `phone`, `userId` в алфавитном порядке, `key=value` через перевод строки, `phone` без `+` |
 | Отказ пользователя | `user_refused_provide_phone_number` |
 | Проверяет ли MAX номер | да, при регистрации через SMS или звонок |
@@ -141,7 +141,7 @@ user_id отсутствует           → отказ
 |---|---|---|
 | Telegram | `ALLOWED` | Изначально: платформа не ограничивает использование номера |
 | MAX | `CONSENT_REQUIRED` | Только после действующего согласия `CROSS_CHANNEL_IDENTITY` |
-| VK | не участвует | — |
+| VK | не участвует до `Q22` (`047`); в [`P07-VK-ACTIVE`](P07-VK-CONTRACT.md#82-контракт-снятия-временного-запрета-d105-после-живой-проверки-q22-срез-2-p07-vk-active) — `ALLOWED` (`PLATFORM_UNRESTRICTED`) либо `CONSENT_REQUIRED` (`CUSTOMER_CONSENT`) по вердикту `vkCrossChannelPolicyVerdict` | По решению владельца после `VK-L5 / Q22` и миграции `047` |
 
 Порядок в MAX: согласие на обработку заявки → подтверждение номера → **отдельный экран** «разрешить использовать номер в других каналах?» → ответ определяет режим. Отказ не блокирует оформление заявки.
 
@@ -157,7 +157,7 @@ user_id отсутствует           → отказ
 | [Ядро §0](P07-CORE-CONTRACT.md#0-решения-владельца) | D19 (MAX, вариант B), D20 (Telegram), D21 (VK), D22 (VK отложен), D23 (порядок работ) |
 | [Ядро §3](P07-CORE-CONTRACT.md#3-согласие-решение-d4) | Два разных согласия: `REQUEST_PROCESSING` и `CROSS_CHANNEL_IDENTITY` |
 | [Адаптеры §4](P07-ADAPTER-CONTRACT.md#4-различия-платформ) | Матрица переписана по фактам: версии, таймауты, повторы, лимиты, дедупликация |
-| [Адаптеры §10](P07-ADAPTER-CONTRACT.md#10-открытые-вопросы) | Вопросы закрыты, помечены или переформулированы |
+| [Адаптеры §9](P07-ADAPTER-CONTRACT.md#9-live-приёмка-p07-max-live) и [Вопросы платформ](P07-PLATFORM-QUESTIONS.md) | Вопросы закрыты, сведены в таблице или вынесены в live-приёмку `Q21`/`Q22` |
 | [P07-01](P07-01-CONTRACT.md) | DTO доказательства: `senderLink`, ограничения по методам в первом срезе |
 
 Проверено: баланс блоков кода во всех документах корректен, ссылки разрешаются, старые имена (`MAX_CONTACT`, `channel_accounts`, `customer_channel_links`) не остались.

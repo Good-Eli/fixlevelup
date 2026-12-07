@@ -6,9 +6,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App.js';
 import { MiniAppShell } from '../src/shell.js';
 import {
-  SHEET_TEXT, decodeContactResult, parseContactFragment, parseSheetFragment, readContactOutcome, resolveSheetRoute,
+  SHEET_TEXT, decodeContactResult, initDataHeader, parseContactFragment, parseSheetFragment, readContactOutcome,
+  resolveSheetRoute,
 } from '../src/sheet-protocol.js';
-import { loadSheetBridge, readyPlatformSheet } from '../src/webapp.js';
+import {
+  closePlatformSheet, loadSheetBridge, platformBridge, readInitData, readPlatformTheme, readyPlatformSheet,
+  requestPlatformContact,
+} from '../src/webapp.js';
 import { installSheetLifecycle } from '../src/sheet-events.js';
 import { fetchPhoto, submitMaxContact } from '../src/sheet-client.js';
 
@@ -37,9 +41,63 @@ describe('Mini App foundation', () => {
     expect(install).not.toHaveBeenCalled();
     await loadSheetBridge('/tg/files', install);
     await loadSheetBridge('/max/request', install);
+    await loadSheetBridge('/vk/files', install);
     expect(install.mock.calls).toEqual([
       ['https://telegram.org/js/telegram-web-app.js?65'], ['https://st.max.ru/js/max-web-app.js'],
     ]);
+    expect(readyPlatformSheet('vk')).toBe(false);
+    expect(readInitData('vk')).toBeNull();
+    expect(initDataHeader('vk')).toBe('X-Vk-Launch-Params');
+  });
+
+  it('reads VK launch params from window.location.search, dispatches VKWebAppInit and never falls back to window.WebApp', async () => {
+    const validSearch = '?vk_app_id=51900001&vk_user_id=991122&vk_ts=1765022400&sign=abcdef123456';
+    const maxBridge = {
+      initData: 'max-init-data-fixture-value-1234',
+      ready: vi.fn(),
+      requestContact: vi.fn(),
+      close: vi.fn(),
+      colorScheme: 'dark',
+      themeParams: { bg_color: '#101010' },
+    };
+    const androidInit = vi.fn();
+    const webkitInit = vi.fn();
+    const parentPost = vi.fn();
+    try {
+      const mockWindow: Record<string, unknown> = {
+        location: { pathname: '/vk/files', hash: '#ui=tok-1&c=conn-1', search: validSearch },
+        WebApp: maxBridge,
+        AndroidBridge: { VKWebAppInit: androidInit },
+      };
+      mockWindow['parent'] = mockWindow;
+      vi.stubGlobal('window', mockWindow);
+
+      expect(readInitData('vk')).toBe(validSearch.slice(1));
+      expect(platformBridge('max')).toBe(maxBridge);
+      expect(platformBridge('vk')).toBeNull();
+      expect(readPlatformTheme('vk')).toBeNull();
+      expect(closePlatformSheet('vk')).toBe(false);
+      await expect(requestPlatformContact('vk')).resolves.toEqual({ kind: 'UNSUPPORTED' });
+      expect(readyPlatformSheet('vk')).toBe(true);
+      expect(androidInit).toHaveBeenCalledWith('{}');
+
+      delete mockWindow['AndroidBridge'];
+      mockWindow['webkit'] = { messageHandlers: { VKWebAppInit: { postMessage: webkitInit } } };
+      expect(readyPlatformSheet('vk')).toBe(true);
+      expect(webkitInit).toHaveBeenCalledWith({});
+
+      delete mockWindow['webkit'];
+      mockWindow['parent'] = { postMessage: parentPost };
+      expect(readyPlatformSheet('vk')).toBe(true);
+      expect(parentPost).toHaveBeenCalledWith({ handler: 'VKWebAppInit', params: {}, type: 'vk-connect' }, '*');
+
+      mockWindow['parent'] = mockWindow;
+      mockWindow['location'] = { pathname: '/vk/files', hash: '', search: '?short=1' };
+      expect(readInitData('vk')).toBeNull();
+      expect(readyPlatformSheet('vk')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('decodes the direct contact returned by MAX Bridge and submits contact safely', async () => {
@@ -88,6 +146,10 @@ describe('Mini App foundation', () => {
     const maxLaunch = `WebAppData=${'fixture'.repeat(20)}&WebAppPlatform=android`;
     expect(parseSheetFragment(`#ui=${actionToken}&c=${connectionId}&${telegramLaunch}`, '', 'telegram'))
       .toEqual({ ok: true, connectionId, actionToken });
+    expect(parseSheetFragment(`#ui=${actionToken}&c=${connectionId}`, '?vk_app_id=51900001&vk_user_id=123&sign=abc', 'vk'))
+      .toEqual({ ok: true, connectionId, actionToken });
+    expect(parseSheetFragment(`#ui=${actionToken}&c=${connectionId}&WebAppData=1`, '', 'vk'))
+      .toEqual({ ok: false, reason: 'FRAGMENT_MALFORMED' });
     expect(parseContactFragment(`#c=${connectionId}&${maxLaunch}`)).toEqual({ ok: true, connectionId });
   });
 
@@ -128,7 +190,9 @@ describe('Mini App foundation', () => {
     expect(resolveSheetRoute('/tg/files/')).toEqual({ kind: 'FILES', provider: 'telegram' });
     expect(resolveSheetRoute('/max/files')).toEqual({ kind: 'FILES', provider: 'max' });
     expect(resolveSheetRoute('/max/request')).toEqual({ kind: 'REQUEST', provider: 'max' });
-    for (const other of ['/tg', '/max', '/tg/request', '/max/files/x', '/crm', '/tg/files2']) {
+    expect(resolveSheetRoute('/vk/files')).toEqual({ kind: 'FILES', provider: 'vk' });
+    expect(resolveSheetRoute('/vk/files/')).toEqual({ kind: 'FILES', provider: 'vk' });
+    for (const other of ['/tg', '/max', '/vk', '/tg/request', '/vk/request', '/max/files/x', '/vk/files/x', '/crm', '/tg/files2']) {
       expect(resolveSheetRoute(other), other).toEqual({ kind: 'UNKNOWN' });
     }
   });
@@ -187,6 +251,15 @@ describe('Mini App foundation', () => {
     expect(source('src/sheet-client.ts')).toContain('keepalive: true');
     expect(source('src/sheet-events.ts')).toContain("'pagehide'");
     expect(source('src/sheet-events.ts')).toContain("'visibilitychange'");
+    // D113: палитра WebApp.themeParams и жесты/кнопки зума галереи фотографий.
+    expect(bridge).toContain('themeParams');
+    expect(bridge).toContain('applyPlatformTheme');
+    expect(shell).toContain('applyPlatformTheme(routeProvider)');
+    const filesSheet = source('src/files-sheet.tsx');
+    expect(filesSheet).toContain('photo-zoom-stage');
+    expect(filesSheet).toContain('photo-zoom-toolbar');
+    expect(filesSheet).toContain('onPointerDown');
+    expect(filesSheet).toContain('onDoubleClick');
   });
 
   it('keeps the frozen dependency set: no new packages and an untouched lockfile contract', () => {

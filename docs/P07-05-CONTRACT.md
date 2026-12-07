@@ -111,7 +111,7 @@ FROM foundation.request_channel_origins o WHERE o.request_id = $1;
 
 Ключ доставки (§6, `notification_attempts_delivery_key`) — `(source_id, recipient_identity_id, purpose, attempt_kind)`. В нём нет `endpoint_id`. Если аккаунт сменился между двумя захватами одного события, существующая строка переиспользуется, и вторая основная попытка невозможна. Пока попытка `PENDING` и `in_flight=false` (внешней отправки ещё не было), фаза A заново выбирает аккаунт по пунктам 1–3 и обновляет `endpoint_id`, `connection_id` и `binding_id`. После `in_flight=true` аккаунт неизменяем (guard §6).
 
-**Параметры `SendRoute`** ([контракт адаптеров §2](P07-ADAPTER-CONTRACT.md#2-общий-интерфейс-адаптера)): `provider` и `connectionId` — подключения попытки; `endpointId` — `endpoint_id` попытки; `address` — `channel_endpoints.subject`, который адаптер отображает в адрес личного чата; `purpose='SERVICE'`; `routingGeneration` — `binding_version` привязки попытки; `idempotencyRef` — `reconciliation_key`. Адаптер выбирается портом по `connection_id`: `adapters.forConnection(connectionId)`.
+**Параметры `SendRoute`** ([контракт адаптеров §2](P07-ADAPTER-CONTRACT.md#2-разделённые-интерфейсы-адаптера)): `provider` и `connectionId` — подключения попытки; `endpointId` — `endpoint_id` попытки; `address` — `channel_endpoints.subject`, который адаптер отображает в адрес личного чата; `purpose='SERVICE'`; `routingGeneration` — `binding_version` привязки попытки; `idempotencyRef` — `reconciliation_key`. Адаптер выбирается портом по `connection_id`: `adapters.forConnection(connectionId)`.
 
 ### 3.4. Право связи
 
@@ -234,7 +234,7 @@ WHERE cur.event_id = $1            -- lease.eventId
 
 Резерв в любом случае применяется только к назначениям `REQUEST_ACCEPTED`, `STATUS_CHANGED`, `STAFF_MESSAGE` и `INQUIRY_REPLY` владельца. Для групповых копий и `REMOVED_FROM_GROUP` резерва нет.
 
-Адаптер обязан возвращать `FAILED` только при доказанном непринятии ([контракт адаптеров §2](P07-ADAPTER-CONTRACT.md#2-общий-интерфейс-адаптера)). Неоднозначность, в том числе таймаут, — всегда `UNKNOWN`. **`UNKNOWN` автоматически не переотправляется.** Ручное уточнение сотрудником в 05 не входит. Шаблон рендерится в фазе A **до** записи `in_flight=true`. Локальная ошибка рендера — это сбой фазы A (повтор очереди), а не `UNKNOWN`.
+Адаптер обязан возвращать `FAILED` только при доказанном непринятии ([контракт адаптеров §2](P07-ADAPTER-CONTRACT.md#2-разделённые-интерфейсы-адаптера)). Неоднозначность, в том числе таймаут, — всегда `UNKNOWN`. **`UNKNOWN` автоматически не переотправляется.** Ручное уточнение сотрудником в 05 не входит. Шаблон рендерится в фазе A **до** записи `in_flight=true`. Локальная ошибка рендера — это сбой фазы A (повтор очереди), а не `UNKNOWN`.
 
 ### 3.9. Недоставка видна менеджеру
 
@@ -350,7 +350,7 @@ export type OutboxHandler = (lease: OutboxLease, signal: AbortSignal) => Promise
 
 ### 4.4. Сверка неизвестного исхода
 
-`canReconcile = capabilities.deliveryStatusQuery && capabilities.reconciliationKeySupport` ([контракт адаптеров §2](P07-ADAPTER-CONTRACT.md#2-общий-интерфейс-адаптера)).
+`canReconcile = capabilities.deliveryStatusQuery && capabilities.reconciliationKeySupport` ([контракт адаптеров §2](P07-ADAPTER-CONTRACT.md#2-разделённые-интерфейсы-адаптера)).
 
 - Сверка ставится строкой outbox типа `P07_NOTIFICATION_RECONCILE` с `event_id = md5('p07-reconcile|' || attempt.id)::uuid`, payload `{attemptId}` и **отложенным стартом** `next_attempt_at = clock_timestamp() + ($reconcileDelayMs::int * interval '1 millisecond')` (`INSERT … ON CONFLICT (event_id) DO NOTHING`), где `reconcileDelayMs >= leaseMs + sendTimeoutMs`. Строка пишется в транзакции, записавшей `UNKNOWN`.
 - Отрицательный ответ `NOT_DELIVERED` разрешает постановку резерва только по истечении этого окна, когда прежний worker уже гарантированно потерял право стартовать `send`, а его `sendSignal` истёк.
@@ -982,7 +982,7 @@ COMMIT;
 
 ## 7. TS-типы
 
-Типы `SendRoute`, `OutboundMessage`, `SendResult`, `DeliveryQuery`, `DeliveryStatus`, `AdapterCapabilities` берутся из [контракта адаптеров §2](P07-ADAPTER-CONTRACT.md#2-общий-интерфейс-адаптера), `ClientStatus` — из [ядра §8](P07-CORE-CONTRACT.md#8-словарь-клиентских-статусов-решение-d6). Здесь они не переопределяются.
+Типы `SendRoute`, `OutboundMessage`, `SendResult`, `DeliveryQuery`, `DeliveryStatus`, `AdapterCapabilities` берутся из [контракта адаптеров §2](P07-ADAPTER-CONTRACT.md#2-разделённые-интерфейсы-адаптера), `ClientStatus` — из [ядра §8](P07-CORE-CONTRACT.md#8-словарь-клиентских-статусов-решение-d6). Здесь они не переопределяются.
 
 ```ts
 export type AttemptKind = 'PRIMARY' | 'RESERVE';

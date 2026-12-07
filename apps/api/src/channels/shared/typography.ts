@@ -140,10 +140,27 @@ export function spans(value: FormattedText): readonly TextSpan[] {
   const raw: unknown = value;
   if (!Array.isArray(raw) || raw.length < 1) { throw new TypographyError('MALFORMED'); }
   const result: TextSpan[] = [];
-  for (const span of value) {
-    assertText(span.text);
-    if (span.kind === 'link') { assertSafeUrl(span.url); }
-    result.push(span);
+  for (const span of raw) {
+    if (span === null || typeof span !== 'object' || Array.isArray(span)) {
+      throw new TypographyError('MALFORMED');
+    }
+    const candidate = span as Partial<TextSpan> & { readonly url?: unknown };
+    if (
+      candidate.kind !== 'plain'
+      && candidate.kind !== 'bold'
+      && candidate.kind !== 'italic'
+      && candidate.kind !== 'code'
+      && candidate.kind !== 'link'
+    ) {
+      throw new TypographyError('MALFORMED');
+    }
+    assertText(candidate.text as string);
+    if (candidate.kind === 'link') {
+      assertSafeUrl(candidate.url as string);
+      result.push({ kind: 'link', text: candidate.text as string, url: candidate.url as string });
+    } else {
+      result.push({ kind: candidate.kind, text: candidate.text as string });
+    }
   }
   return result;
 }

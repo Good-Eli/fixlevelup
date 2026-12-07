@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import { CatalogInternalError, isUuid, MAX_VERSION, refuse } from '../catalog/validation.js';
 
-export type PageOrder = 'code' | 'id' | 'version';
+export type PageOrder = 'code' | 'id' | 'version' | 'showcase';
 type Position = readonly [string | number | null, string];
 
 export interface PageQuery {
   readonly limit: number;
   readonly includeArchived: boolean;
   readonly kind: string | null;
+  readonly showcaseOnly: boolean;
   readonly position: Position | null;
   readonly binding: string;
 }
@@ -16,6 +17,7 @@ interface PageOptions {
   readonly order?: PageOrder;
   readonly includeArchived?: boolean;
   readonly kinds?: readonly string[];
+  readonly showcaseOnly?: boolean;
 }
 
 function encode(binding: string, position: Position): string {
@@ -59,6 +61,9 @@ function cursor(token: string, binding: string, order: PageOrder): Position {
   } else if (order === 'version' && typeof primary === 'number' && Number.isInteger(primary)
       && primary >= 1 && primary <= MAX_VERSION) {
     position = [primary, id];
+  } else if (order === 'showcase' && typeof primary === 'number' && Number.isInteger(primary)
+      && !Object.is(primary, -0) && primary >= 0 && primary <= 99) {
+    position = [primary, id];
   } else if (order === 'id' && primary === null) {
     position = [null, id];
   } else {
@@ -89,7 +94,8 @@ export function managementPageQuery(raw: unknown, options: PageOptions, scope: r
       }
       const allowed = (options.order !== undefined && (key === 'limit' || key === 'cursor'))
         || (options.includeArchived === true && key === 'includeArchived')
-        || (options.kinds !== undefined && key === 'kind');
+        || (options.kinds !== undefined && key === 'kind')
+        || (options.showcaseOnly === true && key === 'showcaseOnly');
       if (!allowed || keys.has(key)) {
         return invalidQuery();
       }
@@ -108,12 +114,22 @@ export function managementPageQuery(raw: unknown, options: PageOptions, scope: r
   if (kind !== null && options.kinds?.includes(kind) !== true) {
     return invalidQuery();
   }
+  const rawShowcase = keys.get('showcaseOnly');
+  if (rawShowcase !== undefined && rawShowcase !== 'true' && rawShowcase !== 'false') {
+    return invalidQuery();
+  }
   const limit = rawLimit === undefined ? 20 : Number(rawLimit);
   const includeArchived = archived === 'true';
-  const binding = createHash('sha256').update(JSON.stringify([scope, limit, includeArchived, kind])).digest('base64url');
+  const showcaseOnly = rawShowcase === 'true';
+  const effectiveOrder = showcaseOnly ? 'showcase' : options.order;
+  const filters = [scope, limit, includeArchived, kind];
+  if (showcaseOnly) { filters.push(true); }
+  const binding = createHash('sha256')
+    .update(JSON.stringify(filters))
+    .digest('base64url');
   const token = keys.get('cursor');
-  const position = token === undefined || options.order === undefined ? null : cursor(token, binding, options.order);
-  return { limit, includeArchived, kind, position, binding };
+  const position = token === undefined || effectiveOrder === undefined ? null : cursor(token, binding, effectiveOrder);
+  return { limit, includeArchived, kind, showcaseOnly, position, binding };
 }
 
 /** Only typed values are parameterized. No caller data is an SQL fragment. */
@@ -134,7 +150,13 @@ export interface PageRow {
 
 /** SQL callers supply private, static aliases/column expressions only. */
 export function pageSQL(values: SqlValues, page: PageQuery, order: PageOrder, id: string, key?: string) {
-  const primary = order === 'id' ? null : order === 'code' ? `${key ?? 'e.code'} COLLATE "C"` : (key ?? 'v.version');
+  const primary = order === 'id'
+    ? null
+    : order === 'code'
+      ? `${key ?? 'e.code'} COLLATE "C"`
+      : order === 'showcase'
+        ? (key ?? 'v.showcase_button_order')
+        : (key ?? 'v.version');
   const direction = order === 'version' ? 'DESC' : 'ASC';
   const op = order === 'version' ? '<' : '>';
   let where = 'true';
@@ -143,7 +165,7 @@ export function pageSQL(values: SqlValues, page: PageQuery, order: PageOrder, id
     if (primary === null) {
       where = `${id} ${op} ${values.add(positionId)}::uuid`;
     } else {
-      const cast = order === 'version' ? 'integer' : 'text';
+      const cast = order === 'version' || order === 'showcase' ? 'integer' : 'text';
       where = `(${primary},${id}) ${op} (${values.add(sort)}::${cast},${values.add(positionId)}::uuid)`;
     }
   }

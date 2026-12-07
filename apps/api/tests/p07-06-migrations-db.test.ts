@@ -268,8 +268,8 @@ p07DatabaseIntegration('P07-06a migrations (040–042)', () => {
   });
 
   it('admits a clean install with P07_HEAD, physical profile, operator profile and catalog pin', async () => {
-    // P07-ADAPTER-CORE (044) is now the chain head; 040–043 stay its historical prefix.
-    expect(P07_HEAD).toBe('20261208000100_p07_channel_adapter_runtime');
+    // P04-EXT (046) is now the chain head; 040–045 stay its historical prefix.
+    expect(P07_HEAD).toBe('20261210000100_p04_ext_warranty_markup_referral');
     expect(p07FixtureMigrations).toHaveLength(P07_EXPECTED_MIGRATION_COUNT);
     expect(p07FixtureMigrations.at(-1)).toBe(P07_HEAD);
     expect(P07_MIGRATIONS.at(-1)).toBe(P07_HEAD);
@@ -310,6 +310,8 @@ p07DatabaseIntegration('P07-06a migrations (040–042)', () => {
         '20261206000300_p07_channel_admin_acl',
         '20261207000100_p07_cloud_event_witness',
         '20261208000100_p07_channel_adapter_runtime',
+        '20261209000100_staff_pwa_core',
+        '20261210000100_p04_ext_warranty_markup_referral',
       ]);
 
       const { rows: [control] } = await upgraded.migrator.query<{

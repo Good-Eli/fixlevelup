@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   ClaimRegistry, SheetRequestError, acquirePhotoClaim, bootstrapFiles, fetchPhoto, releaseTrackedClaims,
   type SheetFetch,
@@ -33,7 +33,21 @@ interface OpenPhoto {
 }
 
 const LOADING: GalleryState = { kind: 'LOADING' };
+const MIN_ZOOM_SCALE = 1;
+const MAX_ZOOM_SCALE = 4;
+const ZOOM_STEP = 0.5;
 const defaultSheetFetch: SheetFetch = (url, init) => globalThis.fetch(url, init);
+
+function clampZoom(scale: number): number {
+  return Math.min(MAX_ZOOM_SCALE, Math.max(MIN_ZOOM_SCALE, Math.round(scale * 100) / 100));
+}
+
+function pointerDistance(
+  a: { readonly x: number; readonly y: number },
+  b: { readonly x: number; readonly y: number },
+): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
 
 export function FilesSheet({ provider, fetchImpl, location, initData }: FilesSheetProps) {
   const network: SheetFetch = fetchImpl ?? defaultSheetFetch;
@@ -45,12 +59,87 @@ export function FilesSheet({ provider, fetchImpl, location, initData }: FilesShe
 
   const [state, setState] = useState<GalleryState>(LOADING);
   const [open, setOpen] = useState<OpenPhoto | null>(null);
+  const [zoomScale, setZoomScale] = useState<number>(MIN_ZOOM_SCALE);
   const [busyFileId, setBusyFileId] = useState<string | null>(null);
   const registry = useRef<ClaimRegistry>(new ClaimRegistry());
   const requestHandleRef = useRef<string | null>(null);
   const openUrlRef = useRef<string | null>(null);
   const inFlightRef = useRef(false);
   const photoAbortRef = useRef<AbortController | null>(null);
+  const activePointersRef = useRef<Map<number, { readonly x: number; readonly y: number }>>(new Map());
+  const pinchStartRef = useRef<{ readonly distance: number; readonly scale: number } | null>(null);
+  const zoomStageRef = useRef<HTMLDivElement | null>(null);
+
+  const resetZoom = useCallback(() => {
+    activePointersRef.current.clear();
+    pinchStartRef.current = null;
+    setZoomScale(MIN_ZOOM_SCALE);
+  }, []);
+
+  const zoomIn = useCallback(() => {
+    setZoomScale((prev) => clampZoom(prev + ZOOM_STEP));
+  }, []);
+
+  const zoomOut = useCallback(() => {
+    setZoomScale((prev) => clampZoom(prev - ZOOM_STEP));
+  }, []);
+
+  const toggleDoubleTapZoom = useCallback(() => {
+    setZoomScale((prev) => (prev > MIN_ZOOM_SCALE ? MIN_ZOOM_SCALE : 2));
+  }, []);
+
+  const handleStagePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (typeof event.currentTarget.setPointerCapture === 'function') {
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* synthetic pointer */ }
+    }
+    activePointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (activePointersRef.current.size === 2) {
+      const [first, second] = [...activePointersRef.current.values()];
+      if (first && second) {
+        const distance = pointerDistance(first, second);
+        if (distance > 0) {
+          pinchStartRef.current = { distance, scale: zoomScale };
+        }
+      }
+    }
+  }, [zoomScale]);
+
+  const handleStagePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!activePointersRef.current.has(event.pointerId)) { return; }
+    activePointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    const start = pinchStartRef.current;
+    if (start !== null && activePointersRef.current.size === 2) {
+      const [first, second] = [...activePointersRef.current.values()];
+      if (first && second) {
+        const currentDistance = pointerDistance(first, second);
+        if (currentDistance > 0) {
+          setZoomScale(clampZoom(start.scale * (currentDistance / start.distance)));
+        }
+      }
+    }
+  }, []);
+
+  const handleStagePointerEnd = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (typeof event.currentTarget.releasePointerCapture === 'function') {
+      try { event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* not captured */ }
+    }
+    activePointersRef.current.delete(event.pointerId);
+    if (activePointersRef.current.size < 2) {
+      pinchStartRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const el = zoomStageRef.current;
+    if (el === null) { return undefined; }
+    const onWheel = (event: WheelEvent): void => {
+      if (!event.ctrlKey || event.deltaY === 0) { return; }
+      event.preventDefault();
+      setZoomScale((prev) => clampZoom(prev + (event.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP)));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => { el.removeEventListener('wheel', onWheel); };
+  }, [open]);
 
   const revokeOpenUrl = useCallback(() => {
     const current = openUrlRef.current;
@@ -62,8 +151,9 @@ export function FilesSheet({ provider, fetchImpl, location, initData }: FilesShe
 
   const closePhoto = useCallback(() => {
     revokeOpenUrl();
+    resetZoom();
     setOpen(null);
-  }, [revokeOpenUrl]);
+  }, [resetZoom, revokeOpenUrl]);
 
   useEffect(() => {
     if (!fragment.ok || launch === null) {
@@ -146,6 +236,7 @@ export function FilesSheet({ provider, fetchImpl, location, initData }: FilesShe
         const blob = await fetchPhoto(network, provider, context, handle, file, claim, signal);
         if (generation !== claims.generation) { return; }
         revokeOpenUrl();
+        resetZoom();
         const url = URL.createObjectURL(blob);
         openUrlRef.current = url;
         setOpen({ fileId: file.id, url });
@@ -167,7 +258,7 @@ export function FilesSheet({ provider, fetchImpl, location, initData }: FilesShe
       inFlightRef.current = false;
       setBusyFileId(null);
     }
-  }, [closePhoto, connectionId, fragment.ok, launch, network, provider, revokeOpenUrl]);
+  }, [closePhoto, connectionId, fragment.ok, launch, network, provider, resetZoom, revokeOpenUrl]);
 
   return (
     <main className="sheet">
@@ -188,8 +279,32 @@ export function FilesSheet({ provider, fetchImpl, location, initData }: FilesShe
                 <p>Фото {String(index + 1)} из {String(state.files.length)}</p>
                 {open !== null && open.fileId === file.id ? (
                   <>
-                    <img src={open.url} alt={`Фото ${String(index + 1)} из ${String(state.files.length)}`} />
-                    <button type="button" onClick={closePhoto}>{SHEET_TEXT.hide}</button>
+                    <div
+                      ref={zoomStageRef}
+                      className="photo-zoom-stage"
+                      data-testid="photo-zoom-stage"
+                      data-zoom-scale={String(zoomScale)}
+                      data-zoomed={zoomScale > MIN_ZOOM_SCALE ? 'true' : 'false'}
+                      onDoubleClick={toggleDoubleTapZoom}
+                      onPointerDown={handleStagePointerDown}
+                      onPointerMove={handleStagePointerMove}
+                      onPointerUp={handleStagePointerEnd}
+                      onPointerCancel={handleStagePointerEnd}
+                    >
+                      <img
+                        src={open.url}
+                        alt={`Фото ${String(index + 1)} из ${String(state.files.length)}`}
+                        style={{ transform: `scale(${String(zoomScale)})` }}
+                      />
+                    </div>
+                    <div className="photo-zoom-toolbar" role="group" aria-label="Масштаб фотографии">
+                      <button type="button" aria-label="Уменьшить" disabled={zoomScale <= MIN_ZOOM_SCALE} onClick={zoomOut}>−</button>
+                      <button type="button" aria-label="Сбросить масштаб" disabled={zoomScale === MIN_ZOOM_SCALE} onClick={resetZoom}>
+                        {String(Math.round(zoomScale * 100))}%
+                      </button>
+                      <button type="button" aria-label="Увеличить" disabled={zoomScale >= MAX_ZOOM_SCALE} onClick={zoomIn}>+</button>
+                      <button type="button" onClick={closePhoto}>{SHEET_TEXT.hide}</button>
+                    </div>
                   </>
                 ) : (
                   <button type="button" disabled={busyFileId !== null}

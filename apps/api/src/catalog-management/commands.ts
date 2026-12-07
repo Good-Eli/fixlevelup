@@ -29,6 +29,26 @@ const optionalNulls: Partial<Record<P04MutationOperation, readonly string[]>> = 
   policyPublish: ['validUntil'], policyReplace: ['validUntil'],
   estimateCreate: ['faultId'], estimatePublish: ['validUntil', 'conditions'], estimateReplace: ['validUntil', 'conditions'],
 });
+const itemExtDefaults = Object.freeze({ complexityTier: null, warrantyMode: 'NONE', warrantyMonths: null });
+const ruleExtDefaults = Object.freeze({ showcaseButtonEnabled: false, showcaseButtonOrder: null });
+const policyExtDefaults = Object.freeze({
+  warrantyMinMonths: null,
+  warrantyMaxMonths: null,
+  maxMasterMarkupBps: 0,
+  itemRoundingStepMinor: '1',
+  referralEnabled: false,
+  referralRewardMode: 'BONUS_WALLET',
+  referralFriendDiscountMinor: '0',
+  referralReferrerRewardMinor: '0',
+  referralSameAddressPolicy: 'WALLET_FREE_CASHBACK_REVIEW',
+});
+const extensionDefaults: Partial<Record<P04MutationOperation, Readonly<Record<string, unknown>>>> = {
+  itemPublish: itemExtDefaults,
+  ruleVersionPublish: ruleExtDefaults,
+  ruleVersionReplace: ruleExtDefaults,
+  policyPublish: policyExtDefaults,
+  policyReplace: policyExtDefaults,
+};
 
 function field(p: Params, key: string): string {
   const value = p[key];
@@ -89,7 +109,12 @@ function copyBody(operation: P04MutationOperation, input: Record<string, unknown
       .sort((a, b) => a.leftRuleId < b.leftRuleId ? -1 : a.leftRuleId > b.leftRuleId ? 1 : a.rightRuleId < b.rightRuleId ? -1 : a.rightRuleId > b.rightRuleId ? 1 : 0);
     copy['expressThresholdMinutes'] ??= 120;
   }
-  return copy;
+  // Keep the canonical body compatible with receipts written before P04-EXT.
+  const defaults = extensionDefaults[operation];
+  if (!defaults) { return copy; }
+  return Object.fromEntries(Object.entries(copy).filter(
+    ([name, value]) => !Object.hasOwn(defaults, name) || value !== defaults[name],
+  ));
 }
 
 function freezeData(value: unknown): void {

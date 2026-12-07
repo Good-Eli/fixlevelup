@@ -6,6 +6,16 @@ const slugPattern = '[a-z][a-z0-9]*(?:-[a-z0-9]+)*';
 export const itemLabels = { WORK: 'Работы (WORK)', PART: 'Запчасти (PART)', MATERIAL: 'Материалы (MATERIAL)', TRAVEL: 'Выезд (TRAVEL)', DIAGNOSTICS: 'Диагностика (DIAGNOSTICS)' } as const;
 export const avitoLabels = { PROFILE: 'Профили (PROFILE)', REVIEW: 'Отзывы (REVIEW)' } as const;
 export const ruleLabels = { EVENING: 'Вечернее (EVENING)', NIGHT: 'Ночное (NIGHT)', EXPRESS: 'Срочность (EXPRESS)', SURCHARGE: 'Надбавка (SURCHARGE)', DISCOUNT: 'Скидка (DISCOUNT)' } as const;
+export const COMPLEXITY_TIERS = ['BASIC', 'STANDARD', 'COMPLEX', 'MAJOR'] as const;
+export type ComplexityTier = typeof COMPLEXITY_TIERS[number];
+export const complexityTierLabels: Readonly<Record<ComplexityTier, string>> = {
+  BASIC: 'Базовая (BASIC)',
+  STANDARD: 'Стандартная (STANDARD)',
+  COMPLEX: 'Сложная (COMPLEX)',
+  MAJOR: 'Крупная (MAJOR)',
+};
+export const WARRANTY_MODES = ['NONE', 'MONTHS'] as const;
+export type WarrantyMode = typeof WARRANTY_MODES[number];
 export type ItemKind = P04Body<'itemCreate'>['kind'];
 export type AvitoKind = P04Body<'avitoCreate'>['kind'];
 
@@ -29,12 +39,41 @@ export function titleDescription(f: FormData) {
 export function ItemFields({ kind, revision }: { kind: ItemKind; revision: P04Data<'itemVersion'> | null }) {
   return <><TitleDescription revision={revision}/>
     {(kind === 'WORK' || kind === 'DIAGNOSTICS') && <label>Длительность, мин<input name="durationMinutes" type="number" min={1} max={1440} step={1} required defaultValue={revision?.durationMinutes ?? ''}/></label>}
+    {kind === 'WORK' && <>
+      <label>Уровень сложности<select aria-label="Уровень сложности" name="complexityTier" defaultValue={revision?.complexityTier ?? ''}>
+        <option value="">Не задано</option>
+        {COMPLEXITY_TIERS.map(tier => <option key={tier} value={tier}>{complexityTierLabels[tier]}</option>)}
+      </select></label>
+      <label>Базовая гарантия<select aria-label="Базовая гарантия" name="warrantyMode" defaultValue={revision?.warrantyMode ?? 'NONE'}>
+        <option value="NONE">Без гарантии (NONE)</option>
+        <option value="MONTHS">Месяцы (MONTHS)</option>
+      </select></label>
+      <label>Срок гарантии, мес<input name="warrantyMonths" type="number" min={1} max={60} step={1} defaultValue={revision?.warrantyMonths ?? ''}/></label>
+    </>}
     <label><input name="technicianVisible" type="checkbox" defaultChecked={revision?.technicianVisible ?? false}/>Видна мастеру</label>
     <label><input name="publicVisible" type="checkbox" defaultChecked={revision?.publicVisible ?? false}/>Публичная видимость</label></>;
 }
 export function itemPublication(kind: ItemKind, f: FormData): P04Body<'itemPublish'> {
   const fields = { ...titleDescription(f), technicianVisible: f.get('technicianVisible') === 'on', publicVisible: f.get('publicVisible') === 'on' };
-  return checkedBody('itemPublish', kind === 'WORK' || kind === 'DIAGNOSTICS'
+  if (kind === 'WORK') {
+    const durationMinutes = integer(f, 'durationMinutes', 1, 1440);
+    const rawTier = optional(f, 'complexityTier');
+    const complexityTier = rawTier === null ? null : COMPLEXITY_TIERS.find(tier => tier === rawTier);
+    if (complexityTier === undefined) { throw new FormError('Выберите допустимый уровень сложности.'); }
+    const rawMode = optional(f, 'warrantyMode');
+    const warrantyMode = rawMode === null ? 'NONE' : WARRANTY_MODES.find(mode => mode === rawMode);
+    if (warrantyMode === undefined) { throw new FormError('Выберите допустимый режим гарантии.'); }
+    const rawMonths = optional(f, 'warrantyMonths');
+    if (warrantyMode === 'NONE' && rawMonths !== null) {
+      throw new FormError('Срок гарантии заполняется только при режиме «Месяцы».');
+    }
+    const warrantyMonths = warrantyMode === 'MONTHS' ? integer(f, 'warrantyMonths', 1, 60) : null;
+    const ext = complexityTier !== null || warrantyMode === 'MONTHS'
+      ? { complexityTier, warrantyMode, warrantyMonths }
+      : {};
+    return checkedBody('itemPublish', { ...fields, kind, durationMinutes, ...ext });
+  }
+  return checkedBody('itemPublish', kind === 'DIAGNOSTICS'
     ? { ...fields, kind, durationMinutes: integer(f, 'durationMinutes', 1, 1440) }
     : { ...fields, kind });
 }
@@ -55,8 +94,13 @@ export function avitoPublication(kind: AvitoKind, f: FormData): P04Body<'avitoPu
   });
 }
 export function ItemSnapshot({ revision }: { revision: P04Data<'itemVersion'> }) {
+  const warrantyText = revision.warrantyMode === 'MONTHS' && revision.warrantyMonths !== null && revision.warrantyMonths !== undefined
+    ? `${String(revision.warrantyMonths)} мес.`
+    : 'Без гарантии';
   return <dl><dt>Описание</dt><dd>{revision.description ?? 'Не указано'}</dd>
     {(revision.kind === 'WORK' || revision.kind === 'DIAGNOSTICS') && <><dt>Длительность, мин</dt><dd>{revision.durationMinutes}</dd></>}
+    {revision.kind === 'WORK' && revision.complexityTier !== undefined && <><dt>Уровень сложности</dt><dd>{revision.complexityTier ? complexityTierLabels[revision.complexityTier] : 'Не задан'}</dd></>}
+    {revision.kind === 'WORK' && (revision.warrantyMode !== undefined || revision.warrantyMonths !== undefined) && <><dt>Базовая гарантия</dt><dd>{warrantyText}</dd></>}
     <dt>Видна мастеру</dt><dd>{revision.technicianVisible ? 'Да' : 'Нет'}</dd>
     <dt>Публичная видимость</dt><dd>{revision.publicVisible ? 'Да' : 'Нет'}</dd></dl>;
 }

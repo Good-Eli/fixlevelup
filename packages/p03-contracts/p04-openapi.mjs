@@ -64,6 +64,14 @@ const avitoKind = enumOf('PROFILE', 'REVIEW');
 const ruleBase = enumOf('WORKS', 'WORKS_AND_PARTS', 'ORDER_BASE');
 const ruleMethod = enumOf('FIXED', 'RATE');
 const rateBps = int(1, 10000);
+const masterMarkupBps = int(0, 10000);
+const complexityTier = enumOf('BASIC', 'STANDARD', 'COMPLEX', 'MAJOR');
+const warrantyMode = enumOf('NONE', 'MONTHS');
+const warrantyMonths = int(1, 60);
+const showcaseButtonOrder = int(0, 99);
+const itemRoundingStepMinor = enumOf('1', '100', '500', '1000', '5000', '10000', '50000');
+const referralRewardMode = enumOf('BONUS_WALLET', 'CASHBACK_PAYOUT');
+const referralSameAddressPolicy = enumOf('WALLET_FREE_CASHBACK_REVIEW', 'ALLOW_BOTH', 'FORCE_WALLET_ON_MATCH');
 const minute = int(0, 1439);
 const categoryIds = array(uuid, 32, { uniqueItems: true });
 const schedule = { validUntil: nullable(instant), sourceRef };
@@ -94,7 +102,22 @@ const policy = {
   compatibilities: array(obj({ leftRuleId: uuid, rightRuleId: uuid }), 128),
   // D114: minutes until a visit slot is automatically shown as `⚡ ЭКСПРЕСС`; 120 when omitted.
   expressThresholdMinutes,
+  // D120, D121, D123: P04-EXT warranty corridor, master markup/rounding and referral program.
+  warrantyMinMonths: nullable(warrantyMonths),
+  warrantyMaxMonths: nullable(warrantyMonths),
+  maxMasterMarkupBps: masterMarkupBps,
+  itemRoundingStepMinor,
+  referralEnabled: bool,
+  referralRewardMode,
+  referralFriendDiscountMinor: minor,
+  referralReferrerRewardMinor: minor,
+  referralSameAddressPolicy,
 };
+const policyOptional = [
+  'expressThresholdMinutes', 'warrantyMinMonths', 'warrantyMaxMonths', 'maxMasterMarkupBps',
+  'itemRoundingStepMinor', 'referralEnabled', 'referralRewardMode', 'referralFriendDiscountMinor',
+  'referralReferrerRewardMinor', 'referralSameAddressPolicy',
+];
 const estimate = { title, currency, minMinor: minor, maxMinor: minor, conditions: nullable(bodyText(1000, 0)), disclaimer: bodyText(500) };
 // D114: an estimate series may be tied to one FAULT of its own category. Both fields stay
 // optional so a pre-`044` server (or an older projection) still decodes as an estimate.
@@ -104,11 +127,17 @@ const rule = {
 };
 const optionalRule = ['minBase', 'maxBase', 'minDelta', 'maxDelta', 'validUntil'];
 function ruleBody(period, start) {
-  return union(...[[temporalKinds, true], [otherRuleKinds, false]].flatMap(([kinds, temporal]) => ['FIXED', 'RATE'].map((method) => obj({
+  return union(...[[temporalKinds, true, false], [['EXPRESS', 'SURCHARGE'], false, false], [['DISCOUNT'], false, true]].flatMap(([kinds, temporal, discount]) => ['FIXED', 'RATE'].map((method) => obj({
     kind: enumOf(...kinds), ...rule, ...schedule, ...period, method: enumOf(method),
     fixedMinor: method === 'FIXED' ? minor : nil, rateBps: method === 'RATE' ? rateBps : nil,
     startMinute: temporal ? minute : nil, endMinute: temporal ? minute : nil, wrapsMidnight: temporal ? bool : nil,
-  }, [...optionalRule, method === 'FIXED' ? 'rateBps' : 'fixedMinor', ...temporal ? [] : ['startMinute', 'endMinute', 'wrapsMidnight']]))).map(schema => ({
+    ...(discount ? { showcaseButtonEnabled: bool, showcaseButtonOrder: nullable(showcaseButtonOrder) } : {}),
+  }, [
+    ...optionalRule,
+    method === 'FIXED' ? 'rateBps' : 'fixedMinor',
+    ...temporal ? [] : ['startMinute', 'endMinute', 'wrapsMidnight'],
+    ...discount ? ['showcaseButtonEnabled', 'showcaseButtonOrder'] : [],
+  ]))).map(schema => ({
     ...schema, 'x-p04-refine': `rule-${start}`,
   })));
 }
@@ -226,13 +255,23 @@ for (const [group, segment, kind, parents] of companyDirectory) {
   const revisions = { ...revisionSummary, itemId: uuid, kind: itemKind };
   const visibility = { technicianVisible: bool, publicVisible: bool };
   identityRead('item', base, catalog, identity, filteredQuery(itemKind));
-  historyRead('item', ['Versions', 'Version'], `${base}/{id}/versions`, catalog, obj(revisions), obj({ ...revisions, description, durationMinutes: nullable(durationMinutes), ...visibility }));
+  historyRead('item', ['Versions', 'Version'], `${base}/{id}/versions`, catalog, obj(revisions), obj({
+    ...revisions, description, durationMinutes: nullable(durationMinutes), ...visibility,
+    complexityTier: nullable(complexityTier), warrantyMode, warrantyMonths: nullable(warrantyMonths),
+  }, ['complexityTier', 'warrantyMode', 'warrantyMonths']));
   add('item', 'Create', base, catalog, { body: union(
     obj({ code, kind: enumOf('WORK'), unit, categoryId: uuid }),
     obj({ code, kind: enumOf(...itemKinds.filter(kind => kind !== 'WORK')), unit, categoryId: nullable(uuid) }, ['categoryId']),
   ) });
   add('item', 'Publish', `${base}/{id}/versions`, catalog, { revisionReceipt: true, body: union(
-    obj({ title, description, ...visibility, kind: enumOf('WORK', 'DIAGNOSTICS'), durationMinutes }, ['description']),
+    {
+      ...obj({
+        title, description, ...visibility, kind: enumOf('WORK'), durationMinutes,
+        complexityTier: nullable(complexityTier), warrantyMode, warrantyMonths: nullable(warrantyMonths),
+      }, ['description', 'complexityTier', 'warrantyMode', 'warrantyMonths']),
+      'x-p04-refine': 'item-WORK',
+    },
+    obj({ title, description, ...visibility, kind: enumOf('DIAGNOSTICS'), durationMinutes }, ['description']),
     obj({ title, description, ...visibility, kind: enumOf('PART', 'MATERIAL', 'TRAVEL') }, ['description']),
   ) });
   archive('item', `${base}/{id}`, catalog);
@@ -258,7 +297,14 @@ const cityLabel = { id: uuid, code: slug(2, 32), name: bodyText(200) };
 add('city', 'List', cities, city, { data: page(obj(cityLabel)), query: pageQuery });
 add('city', 'Categories', `${cityPath}/categories`, city, { data: page(obj({ ...label, title })), query: pageQuery });
 add('city', 'Items', `${cityPath}/items`, city, { data: page(obj({ ...label, title, kind: itemKind, categoryId: nullable(uuid), unit, technicianVisible: bool, publicVisible: bool })), query: pageQuery });
-add('city', 'Rules', `${cityPath}/rules`, city, { data: page(obj({ ...label, kind: ruleKind })), query: pageQuery });
+const activeShowcase = obj({
+  versionId: uuid, title, method: ruleMethod, base: ruleBase, currency,
+  fixedMinor: nullable(minor), rateBps: nullable(rateBps), showcaseButtonOrder,
+});
+add('city', 'Rules', `${cityPath}/rules`, city, {
+  data: page(obj({ ...label, kind: ruleKind, activeShowcase }, ['activeShowcase'])),
+  query: { ...pageQuery, showcaseOnly: { ...enumOf('true', 'false'), default: 'false', description: 'Return only active showcase discount buttons.' } },
+});
 // D114: city-scoped symptom picker for the `CITY` role. The company-wide `faultList`
 // needs `catalog.read` (GLOBAL), so the estimate editor reads the same active,
 // published FAULT rows under the city-scoped `pricing.read` capability instead.
@@ -276,13 +322,16 @@ temporal('fixed', `${cityPath}/items/{itemId}/price-versions`, ['List', 'Get'], 
 const ruleSummary = { ruleId: uuid, kind: ruleKind, title };
 temporal('ruleVersion', `${cityPath}/rules/{ruleId}/versions`, ['List', 'Get'], ruleSummary,
   { ...rule, ...ruleSummary, method: ruleMethod, fixedMinor: nullable(minor), rateBps: nullable(rateBps),
-    startMinute: nullable(minute), endMinute: nullable(minute), wrapsMidnight: nullable(bool) },
-  (start) => ruleBody({ [start]: instant }, start));
+    startMinute: nullable(minute), endMinute: nullable(minute), wrapsMidnight: nullable(bool),
+    showcaseButtonEnabled: bool, showcaseButtonOrder: nullable(showcaseButtonOrder) },
+  (start) => ruleBody({ [start]: instant }, start),
+  true,
+  ['showcaseButtonEnabled', 'showcaseButtonOrder']);
 const withSchedule = (payload, optional = [], refine = 'schedule') => (start) => ({
   ...obj({ ...schedule, [start]: instant, ...payload }, ['validUntil', ...optional]), 'x-p04-refine': `${refine}-${start}`,
 });
 temporal('policy', `${cityPath}/policy-versions`, ['List', 'Get'], { currency }, policy,
-  withSchedule(policy, ['expressThresholdMinutes'], 'policy'), true, ['expressThresholdMinutes']);
+  withSchedule(policy, policyOptional, 'policy'), true, policyOptional);
 {
   const base = `${cityPath}/public-estimates`;
   identityRead('estimate', base, city, obj({ ...baseIdentity, cityId: uuid, categoryId: uuid, faultId: nullable(uuid), faultLabel: nullable(title) },

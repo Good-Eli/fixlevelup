@@ -2,6 +2,7 @@ import type { Client, QueryResultRow } from 'pg';
 import { P04_CAPABILITIES } from '../../authz/capability.js';
 import {
   P07_043_FUNCTIONS, P07_043_TABLES, P07_044_FUNCTIONS, P07_044_TABLES,
+  P07_045_CATALOG_CODES, P07_045_FUNCTIONS, P07_045_TABLES,
   P07_POST_04_FUNCTIONS, P07_POST_04_TABLES,
 } from './p07-profile-catalog.js';
 
@@ -33,17 +34,61 @@ function absent044ArtifactsSql(): string {
   return parts.join('\n        AND ');
 }
 
+function absent045ArtifactsSql(): string {
+  const parts: string[] = [...new Set(P07_045_TABLES)]
+    .map((table) => `to_regclass('foundation.${table}') IS NULL`);
+  parts.push(...[...new Set(P07_045_FUNCTIONS)]
+    .map((fn) => `to_regprocedure('foundation.${fn}()') IS NULL
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE pronamespace = 'foundation'::regnamespace AND proname = '${fn}')`));
+  const codes = P07_045_CATALOG_CODES.map((c) => `'${c}'`).join(',');
+  parts.push(`NOT EXISTS (SELECT 1 FROM foundation.permissions WHERE code IN (${codes}))`);
+  for (const [table, column] of [
+    ['web_sessions', 'device_label'],
+    ['web_sessions', 'last_seen_at'],
+    ['staff_web_credentials', 'must_change_password'],
+    ['staff_web_credentials', 'updated_at'],
+  ] as const) {
+    parts.push(`NOT EXISTS (SELECT 1 FROM pg_attribute
+      WHERE attrelid = to_regclass('foundation.${table}') AND attname = '${column}' AND NOT attisdropped)`);
+  }
+  return parts.join('\n        AND ');
+}
+
+function absent046ArtifactsSql(): string {
+  const parts: string[] = [];
+  for (const [table, column] of [
+    ['catalog_item_versions', 'complexity_tier'],
+    ['catalog_item_versions', 'warranty_mode'],
+    ['catalog_item_versions', 'warranty_months'],
+    ['price_rule_versions', 'showcase_button_enabled'],
+    ['price_rule_versions', 'showcase_button_order'],
+    ['pricing_policy_versions', 'warranty_min_months'],
+    ['pricing_policy_versions', 'warranty_max_months'],
+    ['pricing_policy_versions', 'max_master_markup_bps'],
+    ['pricing_policy_versions', 'item_rounding_step_minor'],
+    ['pricing_policy_versions', 'referral_enabled'],
+    ['pricing_policy_versions', 'referral_reward_mode'],
+    ['pricing_policy_versions', 'referral_friend_discount_minor'],
+    ['pricing_policy_versions', 'referral_referrer_reward_minor'],
+    ['pricing_policy_versions', 'referral_same_address_policy'],
+  ] as const) {
+    parts.push(`NOT EXISTS (SELECT 1 FROM pg_attribute
+      WHERE attrelid = to_regclass('foundation.${table}') AND attname = '${column}' AND NOT attisdropped)`);
+  }
+  return parts.join('\n        AND ');
+}
+
 /**
- * A SQL predicate that is `true` only when EVERY artifact of `038..044` is absent.
+ * A SQL predicate that is `true` only when EVERY artifact of `038..046` is absent.
  *
  * The `P07_035_CATALOG_PIN` branch admits a PRE-P07-05 schema, so it must exclude the whole
- * `038..044` range: probing just a couple of sentinels would let a partially applied `043`
- * (or `044`, or `038..042`) pass, which is exactly what §7.1 forbids. The lists come from the
+ * `038..046` range: probing just a couple of sentinels would let a partially applied `043`
+ * (or `044`, `045`, `046`, or `038..042`) pass, which is exactly what §7.1 forbids. The lists come from the
  * same registries the profile probe uses, so a new migration cannot silently escape this predicate.
  */
 function absentArtifactsSql(): string {
-  const tables = [...P07_POST_04_TABLES, ...P07_043_TABLES, ...P07_044_TABLES];
-  const functions = [...P07_POST_04_FUNCTIONS, ...P07_043_FUNCTIONS, ...P07_044_FUNCTIONS];
+  const tables = [...P07_POST_04_TABLES, ...P07_043_TABLES, ...P07_044_TABLES, ...P07_045_TABLES];
+  const functions = [...P07_POST_04_FUNCTIONS, ...P07_043_FUNCTIONS, ...P07_044_FUNCTIONS, ...P07_045_FUNCTIONS];
   const parts: string[] = [
     ...new Set(tables),
   ].map((table) => `to_regclass('foundation.${table}') IS NULL`);
@@ -57,8 +102,10 @@ function absentArtifactsSql(): string {
   // The `channels.*` admin guard belongs to `042` and is checked by the historical branch too.
   parts.push("to_regprocedure('foundation.channel_role_permissions_admin_only_guard()') IS NULL");
   parts.push(`NOT EXISTS (SELECT 1 FROM foundation.permissions WHERE code LIKE 'channels.%')`);
-  // The `044` column deltas are not visible through a table name.
+  // The `044`, `045` and `046` deltas are not visible through a table name alone.
   parts.push(`(${absent044ArtifactsSql()})`);
+  parts.push(`(${absent045ArtifactsSql()})`);
+  parts.push(`(${absent046ArtifactsSql()})`);
   return parts.join('\n        AND ');
 }
 
@@ -84,8 +131,12 @@ const S3_CATALOG_PIN = 'a1400f3e7e922fedeee48fac1cc409937869bd6311d4f451cf9fb78f
  * An S3 database still matches only `S3_CATALOG_PIN`, and neither family can be admitted by the
  * other's value.
  */
-const P07_CATALOG_PIN = '5682cbec61fe2446c39071ed71efa8e9d90396852c0185ebf0c8fd9af9413bae';
-/** The historical 043 snapshot, admitted only when the `044` adapter-runtime objects are absent. */
+const P07_CATALOG_PIN = '2eadd230d1edf11fd2e7c91fc571e0d87aaeaaa2d17055224234da7174194a7a';
+/** The historical 045 snapshot (`STAFF-PWA-CORE`), admitted only when `046` is absent. */
+const P07_045_CATALOG_PIN = '8a73641812d01716343ac464eaf64f42f0b1a4fbaa187afff521c898b0d40faa';
+/** The historical 044 snapshot (`P07-ADAPTER-CORE`), admitted only when `045` and `046` are absent. */
+const P07_044_CATALOG_PIN = '5682cbec61fe2446c39071ed71efa8e9d90396852c0185ebf0c8fd9af9413bae';
+/** The historical 043 snapshot, admitted only when `044..046` are absent. */
 const P07_043_CATALOG_PIN = 'ab985263859090f8f25cac78ce933e7055873120d86bc539a5a8b901c0195de2';
 const P07_035_CATALOG_PIN = '2422a61db8856ae0bbe2c2471a752267fb7e090f1f62e70abb8dfd27f945d2fc';
 
@@ -739,10 +790,22 @@ export class LegacyReadinessProbes {
     }
     if (this.schemaProfile !== 'P07') { return false; }
     if (m.metadata === P07_CATALOG_PIN) { return true; }
+    if (m.metadata === P07_045_CATALOG_PIN) {
+      const { rows: [pre046] } = await this.client.query<{ p07_045_only: boolean }>(
+        `SELECT (${absent046ArtifactsSql()}) AS p07_045_only`,
+      );
+      return pre046?.p07_045_only === true;
+    }
+    if (m.metadata === P07_044_CATALOG_PIN) {
+      const { rows: [pre045] } = await this.client.query<{ p07_044_only: boolean }>(
+        `SELECT ((${absent045ArtifactsSql()}) AND (${absent046ArtifactsSql()})) AS p07_044_only`,
+      );
+      return pre045?.p07_044_only === true;
+    }
     if (m.metadata === P07_043_CATALOG_PIN) {
-      // The 043 snapshot is admitted only while `044` is genuinely absent.
+      // The 043 snapshot is admitted only while `044..046` are genuinely absent.
       const { rows: [preAdapter] } = await this.client.query<{ p07_store_only: boolean }>(
-        `SELECT (${absent044ArtifactsSql()}) AS p07_store_only`,
+        `SELECT ((${absent044ArtifactsSql()}) AND (${absent045ArtifactsSql()}) AND (${absent046ArtifactsSql()})) AS p07_store_only`,
       );
       return preAdapter?.p07_store_only === true;
     }
@@ -849,7 +912,60 @@ export class LegacyReadinessProbes {
   private async authReady(): Promise<boolean> {
     // Catalog checks require no additional runtime table privileges. Missing objects, grants,
     // or incompatible schemas must fail closed without exposing driver errors.
-    const rows = await this.raw<{ ready: boolean }>`
+    const preCheck = await this.client.query<{ pre_045: boolean }>(
+      `SELECT (${absent045ArtifactsSql()}) AS pre_045`,
+    );
+    const has045 = preCheck.rows[0]?.pre_045 === false;
+    const extraColumnsSql = has045
+      ? `, ('web_sessions','device_label','varchar',false,84), ('web_sessions','last_seen_at','timestamptz',true,6),
+          ('staff_web_credentials','must_change_password','bool',true,-1), ('staff_web_credentials','updated_at','timestamptz',true,6)`
+      : '';
+    const extraPrivilegesSql = has045
+      ? `, ('web_sessions','device_label','SELECT'), ('web_sessions','last_seen_at','SELECT'),
+          ('web_sessions','device_label','INSERT'), ('web_sessions','last_seen_at','INSERT'),
+          ('web_sessions','last_seen_at','UPDATE'), ('web_sessions','absolute_expires_at','UPDATE'),
+          ('staff_web_credentials','must_change_password','SELECT'), ('staff_web_credentials','updated_at','SELECT'),
+          ('staff_web_credentials','staff_id','INSERT'), ('staff_web_credentials','login','INSERT'),
+          ('staff_web_credentials','password_hash','INSERT'), ('staff_web_credentials','must_change_password','INSERT'),
+          ('staff_web_credentials','updated_at','INSERT'),
+          ('staff_web_credentials','must_change_password','UPDATE'), ('staff_web_credentials','updated_at','UPDATE')`
+      : '';
+    const extraConstraintsSql = has045
+      ? `, ('web_sessions','web_sessions_device_label_check','c')`
+      : '';
+    const extraTriggersSql = has045
+      ? `, ('role_permissions','staff_credentials_role_permissions_admin_only_guard','staff_credentials_role_permissions_admin_only_guard')`
+      : '';
+    const extra045ChecksSql = has045
+      ? `
+        AND (SELECT count(*) FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid
+             JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace
+             WHERE n.nspname='foundation' AND t.relname='web_sessions' AND idx.relname='web_sessions_staff_active_idx'
+               AND i.indisvalid AND NOT i.indisunique
+               AND pg_get_indexdef(i.indexrelid)='CREATE INDEX web_sessions_staff_active_idx ON foundation.web_sessions USING btree (staff_id, channel, idle_expires_at DESC) WHERE (revoked_at IS NULL)') = 1
+        AND (SELECT count(*) FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid
+             JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace
+             WHERE n.nspname='foundation' AND t.relname='staff_push_subscriptions' AND idx.relname='staff_push_subscriptions_staff_endpoint_active_key'
+               AND i.indisvalid AND i.indisunique
+               AND pg_get_indexdef(i.indexrelid)='CREATE UNIQUE INDEX staff_push_subscriptions_staff_endpoint_active_key ON foundation.staff_push_subscriptions USING btree (staff_id, endpoint_sha256) WHERE ((state)::text = ''ACTIVE''::text)') = 1
+        AND (SELECT count(*) FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid
+             JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace
+             WHERE n.nspname='foundation' AND t.relname='staff_channel_alert_links' AND idx.relname='staff_channel_alert_links_staff_provider_active_key'
+               AND i.indisvalid AND i.indisunique
+               AND pg_get_indexdef(i.indexrelid)='CREATE UNIQUE INDEX staff_channel_alert_links_staff_provider_active_key ON foundation.staff_channel_alert_links USING btree (staff_id, provider) WHERE ((state)::text = ''ACTIVE''::text)') = 1
+        AND (SELECT count(*) FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid
+             JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace
+             WHERE n.nspname='foundation' AND t.relname='staff_channel_alert_links' AND idx.relname='staff_channel_alert_links_conn_subject_active_key'
+               AND i.indisvalid AND i.indisunique
+               AND pg_get_indexdef(i.indexrelid)='CREATE UNIQUE INDEX staff_channel_alert_links_conn_subject_active_key ON foundation.staff_channel_alert_links USING btree (connection_id, external_subject) WHERE ((state)::text = ''ACTIVE''::text)') = 1
+        AND NOT EXISTS (SELECT 1 FROM unnest(ARRAY[
+          'staff_push_subscriptions','staff_channel_alert_link_tokens','staff_channel_alert_links',
+          'staff_notification_deliveries','staff_notification_throttle_buckets']) nt(name)
+          WHERE to_regclass(format('foundation.%I', nt.name)) IS NULL
+            OR has_table_privilege('fixlevelup_runtime', format('foundation.%I', nt.name),
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'))`
+      : '';
+    const { rows } = await this.client.query<{ ready: boolean }>(`
       WITH expected_columns(table_name, column_name, type_name, not_null, modifier) AS (VALUES
         ('staff','id','uuid',true,-1), ('staff','role','varchar',true,20),
         ('staff','employment_state','varchar',true,20), ('staff','auth_version','int4',true,-1),
@@ -887,7 +1003,7 @@ export class LegacyReadinessProbes {
         ('staff_role_assignments','id','uuid',true,-1), ('staff_role_assignments','staff_id','uuid',true,-1),
         ('staff_role_assignments','role_id','uuid',true,-1), ('staff_role_assignments','assigned_at','timestamptz',true,6),
         ('staff_role_assignments','assigned_by','uuid',false,-1), ('staff_role_assignments','revoked_at','timestamptz',false,6),
-        ('staff_role_assignments','revoked_by','uuid',false,-1)
+        ('staff_role_assignments','revoked_by','uuid',false,-1)${extraColumnsSql}
       ), required_privileges(table_name, column_name, privilege) AS (VALUES
         ('staff','id','SELECT'), ('staff','role','SELECT'), ('staff','employment_state','SELECT'), ('staff','auth_version','SELECT'), ('staff','auth_version','UPDATE'),
         ('staff','id','INSERT'), ('staff','role','INSERT'), ('staff','employment_state','INSERT'), ('staff','auth_version','INSERT'),
@@ -916,7 +1032,7 @@ export class LegacyReadinessProbes {
         ('role_permissions','role_id','INSERT'), ('role_permissions','permission_code','INSERT'), ('role_permissions','enabled','INSERT'), ('role_permissions','scope_type','INSERT'),
         ('role_permissions','enabled','UPDATE'), ('role_permissions','scope_type','UPDATE'),
         ('staff_role_assignments','id','INSERT'), ('staff_role_assignments','staff_id','INSERT'), ('staff_role_assignments','role_id','INSERT'), ('staff_role_assignments','assigned_by','INSERT'),
-        ('staff_role_assignments','revoked_at','UPDATE'), ('staff_role_assignments','revoked_by','UPDATE')
+        ('staff_role_assignments','revoked_at','UPDATE'), ('staff_role_assignments','revoked_by','UPDATE')${extraPrivilegesSql}
         UNION ALL SELECT table_name, column_name, 'SELECT' FROM expected_columns
           WHERE table_name IN ('roles','permissions','role_permissions','staff_role_assignments')
       ), expected_constraints(table_name, name, kind) AS (VALUES
@@ -940,7 +1056,7 @@ export class LegacyReadinessProbes {
         ('staff_telegram_links','staff_telegram_links_pkey','p'), ('staff_telegram_links','staff_telegram_links_staff_id_fkey','f'), ('staff_telegram_links','staff_telegram_links_linked_by_fkey','f'),
         ('staff_telegram_links','staff_telegram_links_telegram_user_id_check','c'), ('staff_telegram_links','staff_telegram_links_username_check','c'), ('staff_telegram_links','staff_telegram_links_revoked_at_check','c'),
         ('web_sessions','web_sessions_channel_check','c'), ('web_sessions','web_sessions_initdata_digest_check','c'), ('web_sessions','web_sessions_channel_pair_check','c'),
-        ('web_sessions','web_sessions_initdata_exchanged_at_check','c'), ('web_sessions','web_sessions_telegram_link_id_fkey','f')
+        ('web_sessions','web_sessions_initdata_exchanged_at_check','c'), ('web_sessions','web_sessions_telegram_link_id_fkey','f')${extraConstraintsSql}
       ), expected_indexes(table_name, name, unique_index, columns) AS (VALUES
         ('staff_web_credentials','staff_web_credentials_login_key',true,'login'), ('staff_bootstrap_marker','staff_bootstrap_marker_staff_id_key',true,'staff_id'),
         ('web_sessions','web_sessions_token_hash_key',true,'token_hash'), ('web_sessions','web_sessions_staff_id_idx',false,'staff_id'), ('web_sessions','web_sessions_absolute_expiry_idx',false,'absolute_expires_at'),
@@ -983,7 +1099,7 @@ export class LegacyReadinessProbes {
           ('technician_service_areas','geography_zone_write','rbac_lock_write'),
           ('staff_role_assignments','rbac_assignment_write','rbac_lock_write'),('staff_role_assignments','rbac_guard_assignment','rbac_guard_assignment'),
           ('staff_role_assignments','rbac_assignment_current','rbac_check_staff'),('staff_web_credentials','rbac_credential_removal','rbac_lock_write'),
-          ('staff_web_credentials','rbac_credential_current','rbac_check_staff')) required(tab,trig,fn)
+          ('staff_web_credentials','rbac_credential_current','rbac_check_staff')${extraTriggersSql}) required(tab,trig,fn)
           WHERE NOT EXISTS (SELECT FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
             WHERE t.tgrelid=to_regclass(format('foundation.%I', required.tab)) AND t.tgname=required.trig AND t.tgenabled IN ('O','A') AND NOT t.tgisinternal
               AND p.pronamespace='foundation'::regnamespace AND p.proname=required.fn AND NOT p.prosecdef AND p.proconfig @> ARRAY['search_path=pg_catalog']
@@ -1010,7 +1126,7 @@ export class LegacyReadinessProbes {
              JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace
              WHERE n.nspname='foundation' AND t.relname='web_sessions' AND idx.relname='web_sessions_initdata_digest_idx'
                AND i.indisvalid AND NOT i.indisunique
-               AND pg_get_indexdef(i.indexrelid)='CREATE INDEX web_sessions_initdata_digest_idx ON foundation.web_sessions USING btree (initdata_digest) WHERE (initdata_digest IS NOT NULL)') = 1
+               AND pg_get_indexdef(i.indexrelid)='CREATE INDEX web_sessions_initdata_digest_idx ON foundation.web_sessions USING btree (initdata_digest) WHERE (initdata_digest IS NOT NULL)') = 1${extra045ChecksSql}
         AND NOT EXISTS (SELECT 1 FROM unnest(ARRAY['cleanup_web_auth_attempts','cleanup_web_auth_throttles','cleanup_web_sessions']) f(name)
           WHERE NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
             WHERE n.nspname='foundation' AND p.proname=f.name AND p.pronargs=0 AND p.prosecdef
@@ -1018,7 +1134,7 @@ export class LegacyReadinessProbes {
               AND has_function_privilege('fixlevelup_runtime',p.oid,'EXECUTE')
               AND NOT EXISTS (SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) acl WHERE acl.grantee=0 AND acl.privilege_type='EXECUTE')))
         AS ready
-    `;
+    `);
     return rows[0]?.ready === true;
   }
 

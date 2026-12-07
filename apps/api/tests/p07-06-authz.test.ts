@@ -47,7 +47,7 @@ describe('the closed channels.* dictionary (D89)', () => {
       'channels.options.publish', 'channels.maintenance.manage', 'channels.evidence.attest', 'channels.readiness.run',
       'channels.live.acceptance.run', 'channels.settings.manage',
     ]);
-    expect(PERMISSION_CODES).toHaveLength(53);
+    expect(PERMISSION_CODES).toHaveLength(56);
     for (const code of CHANNEL_ADMIN_CAPABILITIES) {
       expect(isChannelAdminCapability(code)).toBe(true);
       expect(isPermissionCode(code)).toBe(false);
@@ -82,7 +82,7 @@ function pool(responses: Response[]) {
 }
 function identity(role: 'ADMIN' | 'MANAGER'): Response[] {
   return [
-    { contains: 'FROM foundation.web_sessions WHERE token_hash=$1 AND channel=$2', rows: [{ staff_id: staffId, telegram_link_id: null }] },
+    { contains: 'FROM foundation.web_sessions WHERE token_hash=$1 AND channel IN', rows: [{ staff_id: staffId, channel: 'CRM', telegram_link_id: null }] },
     { contains: 'FROM foundation.staff WHERE id=$1', rows: [{ id: staffId, role, auth_version: 0 }] },
     { contains: 'SELECT id FROM foundation.web_sessions', rows: [{ id: 'session' }] },
     { contains: 'FROM foundation.web_sessions ws', rowCount: 1 },
@@ -207,7 +207,7 @@ describe('withChannelAdmin: withProof + effectiveChannelAdminGrants, every code 
     const fx = pool([...identity('ADMIN'), policy(adminRole, []), geoEmpty, channelRows(...ALL)]);
     await expect(fx.service.withChannelAdmin(web, ['channels.settings.manage'], () => Promise.reject(new AuthorizationError('FORBIDDEN'))))
       .rejects.toMatchObject({ status: 403, code: CHANNEL_EVIDENCE_FORBIDDEN });
-    const stale = pool([{ contains: 'FROM foundation.web_sessions WHERE token_hash=$1 AND channel=$2', rows: [] }]);
+    const stale = pool([{ contains: 'FROM foundation.web_sessions WHERE token_hash=$1 AND channel IN', rows: [] }]);
     await expect(stale.service.withChannelAdmin(web, ['channels.settings.manage'], () => Promise.resolve('no')))
       .rejects.toMatchObject({ code: 'UNAUTHORIZED' });
     await expect(fx.service.withChannelAdmin(web, [], () => Promise.resolve('no'))).rejects.toMatchObject({ status: 400 });

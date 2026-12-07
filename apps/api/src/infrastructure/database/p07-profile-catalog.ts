@@ -25,7 +25,7 @@ import { P05_CHAIN_FUNCTIONS, P05_CHAIN_TABLES, S3_CODES } from './p05-profile-c
 type CatalogClient = Pick<Client, 'query'>;
 
 export const P07_04_HEAD = '20261204000200_p07_client_files';
-export const P07_HEAD = '20261208000100_p07_channel_adapter_runtime';
+export const P07_HEAD = '20261210000100_p04_ext_warranty_markup_referral';
 
 /** Tables created by migrations 025–037 (up through `P07_04_HEAD`). */
 export const P07_04_TABLES = Object.freeze([
@@ -89,6 +89,10 @@ export const P07_POST_04_TABLES = Object.freeze([
   // current projection, the single Living Card, the opaque UI tokens and the A2 state.
   'channel_inbox', 'channel_permission_events', 'channel_endpoint_permissions',
   'channel_living_cards', 'channel_ui_actions', 'channel_intake_builder_states',
+  // STAFF-PWA-CORE (045): Web Push subscriptions, optional MAX/VK alert link tokens & links,
+  // append-only staff notification deliveries and transactional throttle buckets.
+  'staff_push_subscriptions', 'staff_channel_alert_link_tokens', 'staff_channel_alert_links',
+  'staff_notification_deliveries', 'staff_notification_throttle_buckets',
 ]);
 
 /** Tables created by migrations 025–030 and extended by the P07-02…P07-06 slices. */
@@ -177,6 +181,11 @@ export const P07_POST_04_FUNCTIONS = Object.freeze([
   'channel_ui_actions_guard', 'channel_intake_builder_states_guard',
   'channel_inbox_purge_retention', 'channel_intake_builder_scrub_or_delete',
   'p07_living_card_lock_key', 'p07_is_isolated_binding_lineage',
+  // STAFF-PWA-CORE (045): row guards for the 5 notification/throttle tables and the D89
+  // admin-only guard on staff.credentials.manage.
+  'staff_push_subscriptions_guard', 'staff_channel_alert_link_tokens_guard',
+  'staff_channel_alert_links_guard', 'staff_notification_deliveries_immutable_guard',
+  'staff_notification_throttle_buckets_guard', 'staff_credentials_role_permissions_admin_only_guard',
 ]);
 
 /**
@@ -221,6 +230,24 @@ export const P07_044_FUNCTIONS = Object.freeze([
   'p07_living_card_lock_key', 'p07_is_isolated_binding_lineage',
 ]);
 
+/** The five tables migration `045` (`STAFF-PWA-CORE`) owns. */
+export const P07_045_TABLES = Object.freeze([
+  'staff_push_subscriptions', 'staff_channel_alert_link_tokens', 'staff_channel_alert_links',
+  'staff_notification_deliveries', 'staff_notification_throttle_buckets',
+]);
+
+/** The six functions migration `045` (`STAFF-PWA-CORE`) owns. */
+export const P07_045_FUNCTIONS = Object.freeze([
+  'staff_push_subscriptions_guard', 'staff_channel_alert_link_tokens_guard',
+  'staff_channel_alert_links_guard', 'staff_notification_deliveries_immutable_guard',
+  'staff_notification_throttle_buckets_guard', 'staff_credentials_role_permissions_admin_only_guard',
+]);
+
+/** The three RBAC permission codes migration `045` (`STAFF-PWA-CORE`) adds. */
+export const P07_045_CATALOG_CODES = Object.freeze([
+  'staff.credentials.manage', 'staff.self.push.manage', 'staff.self.alertchannels.manage',
+]);
+
 /** Guard and lock-key functions the P07 slice owns. */
 export const P07_FUNCTIONS = Object.freeze([...P07_04_FUNCTIONS, ...P07_POST_04_FUNCTIONS]);
 
@@ -253,7 +280,7 @@ export const P07_CLOUD_WITNESS_CATALOG_CODES = Object.freeze([
   'cloud.witness.read', 'cloud.witness.manage',
 ]);
 export const P07_CATALOG_CODES = Object.freeze([...P07_04_CATALOG_CODES,
-  ...P07_CHANNEL_CATALOG_CODES, ...P07_CLOUD_WITNESS_CATALOG_CODES]);
+  ...P07_CHANNEL_CATALOG_CODES, ...P07_CLOUD_WITNESS_CATALOG_CODES, ...P07_045_CATALOG_CODES]);
 
 /** The one sequence the intake write path depends on. */
 export const P07_SEQUENCES = Object.freeze(['request_public_numbers']);
@@ -323,6 +350,8 @@ export const P07_MIGRATIONS = Object.freeze([
   '20261206000200_p07_channel_evidence',
   '20261206000300_p07_channel_admin_acl',
   '20261207000100_p07_cloud_event_witness',
+  '20261208000100_p07_channel_adapter_runtime',
+  '20261209000100_staff_pwa_core',
   P07_HEAD,
 ]);
 /**
@@ -336,7 +365,7 @@ export const P07_EXPECTED_MIGRATION_COUNT = 24 + P07_MIGRATIONS.length;
 export const P07_04_HISTORY_MANIFEST_DIGEST = 'f087feabb50125ffa39c093aac0090689c775b89cf70fbeddd540ae87b4923f7';
 
 /** SHA-256 of the reviewed migration name:checksum entries, sorted by name and joined by LF. */
-export const P07_HISTORY_MANIFEST_DIGEST = '2d1a1ae52a43d433b9c1132cfe94d113da06e4e23d0d1ccd6ab2a0bda7e9d31f';
+export const P07_HISTORY_MANIFEST_DIGEST = 'a4a46b941c92df81357169fa42f939cd292e5a0e02b24648aece988a666ed3f6';
 
 const P07_SQL = `WITH tables AS (
     SELECT * FROM pg_class WHERE relnamespace='foundation'::regnamespace AND relname=ANY($1::text[])
@@ -745,8 +774,8 @@ export const P07_04_PINS = Object.freeze({
  * granted to the two roles). An empty pin is a refusal, not a pass.
  */
 const P07_PINS = Object.freeze({
-  metadata: 'c3e866ee72785067c194a796eddb34d8b4031e5670838d15cd903c8542e1ff96',
-  enforcement: '32b449f722db4ebeea5d352567db22621b4452249e6699405fd78622078bb9f4',
+  metadata: 'e53ea5a495bc95b5aae3230a92e4ec41c65e2fd3456e1e32129e477fd7c9dd43',
+  enforcement: '6d21195d9252803e4b6018a6270355fcf31394f0eeda798f4f87f3377c9d0181',
 });
 
 export const P07_PHYSICAL_CONTRACT_DIGEST = createHash('sha256')
@@ -805,7 +834,7 @@ export async function probeP07Catalog(client: CatalogClient): Promise<boolean> {
         OR EXISTS (SELECT 1 FROM foundation.permissions WHERE code=ANY($3::text[]))
       ) AS has_post_04`,
     [P07_POST_04_TABLES, P07_POST_04_FUNCTIONS,
-      [...P07_CHANNEL_CATALOG_CODES, ...P07_CLOUD_WITNESS_CATALOG_CODES]]);
+      [...P07_CHANNEL_CATALOG_CODES, ...P07_CLOUD_WITNESS_CATALOG_CODES, ...P07_045_CATALOG_CODES]]);
     const hasPost04 = postCheck?.has_post_04 === true;
     const measured = hasPost04 ? await readP07Metadata(client) : await readP07_04Metadata(client);
     const pins = hasPost04 ? P07_PINS : P07_04_PINS;

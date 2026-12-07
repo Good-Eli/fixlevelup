@@ -33,8 +33,12 @@ export class WorkerLifetime implements OnApplicationBootstrap, OnModuleDestroy {
 ] })
 export class WorkerModule {
   static register(database?: DatabaseConfig, admission?: ProcessAuthorization,
-    preliminaryKeys?: PreliminaryKeyAvailability, notifications?: OutboxNotificationPort): DynamicModule {
+    preliminaryKeys?: PreliminaryKeyAvailability,
+    notifications?: OutboxNotificationPort | readonly OutboxNotificationPort[]): DynamicModule {
+    const normalized = Array.isArray(notifications)
+      ? (notifications.length > 0 ? notifications : undefined)
+      : notifications;
     return { module: WorkerModule, providers: [{ provide: OutboxWorker,
-      useFactory: (logger: SafeLogger) => new OutboxWorker(database, logger, new Map(), admission, preliminaryKeys, notifications), inject: [SafeLogger] }] };
+      useFactory: (logger: SafeLogger) => new OutboxWorker(database, logger, new Map(), admission, preliminaryKeys, normalized), inject: [SafeLogger] }] };
   }
 }

@@ -1,12 +1,15 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
-import { api, ApiError, errorMessage, type Access, type Client, type Identity, type Person, type Role } from './api';
+import Link from 'next/link';
+import { api as createApi, ApiError, errorMessage, type Access, type Client, type Identity, type Person, type Role } from './api';
+import { defaultDraftStore } from '../../staff/lib/draft-store';
 import { load, type Snapshot, type Write } from './workspace';
 import { People } from './people';
 import { Roles } from './roles';
 import { P03Desk, p03Tabs, type P03Section } from './management';
 import { FormError, SessionChanged, guardedRead, isUncertain, prepareCommand, proveSession, sameSession, sendCommand, type CommandSpec, type PreparedCommand } from './p0305-client';
 import { createCloudWitnessIO, type CloudWitnessIO } from './cloud-witness-client';
+import { createCustomerChannelsIO, type CustomerChannelsIO } from './customer-channels-client';
 import { prepareP04Command, readP04, sendPreparedP04, type P04IO, type PreparedP04 } from './p04/client';
 import { P04DraftContext, type Draft } from './p04/shared';
 import { P04Desk, p04Tabs, type P04Section } from './p04/workspace';
@@ -14,6 +17,10 @@ import { P04Desk, p04Tabs, type P04Section } from './p04/workspace';
 type Screen = 'checking'|'login'|'closed'|'ready'|'uncertain';
 type Pending = { readonly slice: 'P03'; readonly command: PreparedCommand }
   | { readonly slice: 'P04'; readonly command: PreparedP04; readonly access: string; readonly draft: Draft | null };
+
+function api(signal: AbortSignal, csrf?: string): Client {
+  return createApi(signal, csrf, defaultDraftStore);
+}
 
 function catalogAccess(access: Access): string {
   const grants = access.p04Permissions?.map(g => `${g.code}:${g.scope}`).sort() ?? [];
@@ -54,7 +61,15 @@ export default function Desk() {
     signal.throwIfAborted();
     if (session.current && !sameSession(session.current, identity)) { setDraft(null); }
     session.current = identity;
-    const data = await load(api(signal, identity.csrf), identity.staffId);
+    const client = api(signal, identity.csrf);
+    const access = await client.access();
+    signal.throwIfAborted();
+    if (access.staffId !== identity.staffId) { throw new SessionChanged(); }
+    if (access.mustChangePassword || access.surface === 'STAFF_MASTER' || access.role.code === 'TECHNICIAN') {
+      window.location.replace(access.mustChangePassword ? '/staff/password-change' : '/staff/master');
+      return;
+    }
+    const data = await load(client, identity.staffId, access);
     if (expected) { await proveSession(signal, identity); }
     signal.throwIfAborted(); clear(); setSnapshot(data); setScreen('ready'); bump(n => n + 1);
   }
@@ -69,6 +84,7 @@ export default function Desk() {
         if (e instanceof FormError) { setNote(e.message); return; }
         const expired = e instanceof ApiError && e.status === 401;
         if (expired || e instanceof SessionChanged) {
+          await defaultDraftStore.purgeAllDrafts();
           forget(); setScreen('login');
           setNote(e instanceof SessionChanged ? 'Рабочая сессия изменилась. Войдите снова.' : mode === 'login' ? 'Вход не выполнен. Проверьте логин и пароль.' : mode === 'check' ? '' : errorMessage(e));
         } else if (mode === 'login' && !session.current) { setScreen('login'); setNote(errorMessage(e)); }
@@ -145,6 +161,50 @@ export default function Desk() {
       await proveSession(signal, actor);
       return createCloudWitnessIO(signal, actor).switchProfile(body, etag);
     }),
+  };
+  const channelRead = <T,>(run: (io: CustomerChannelsIO) => Promise<T>): Promise<T> =>
+    witness((signal, actor) => guardedRead(signal, actor, (inner) => run(createCustomerChannelsIO(inner, actor))));
+  const channelWrite = <T,>(run: (io: CustomerChannelsIO) => Promise<T>): Promise<T> =>
+    witness(async (signal, actor) => {
+      await proveSession(signal, actor);
+      return run(createCustomerChannelsIO(signal, actor));
+    });
+  const customerChannels: CustomerChannelsIO = {
+    catalog: () => channelRead((io) => io.catalog()),
+    history: (options) => channelRead((io) => io.history(options)),
+    connections: () => channelRead((io) => io.connections()),
+    connection: (connectionId) => channelRead((io) => io.connection(connectionId)),
+    policy: () => channelRead((io) => io.policy()),
+    validatePublication: (input) => channelWrite((io) => io.validatePublication(input)),
+    createConnection: (input) => channelWrite((io) => io.createConnection(input)),
+    reviseConfiguration: (connectionId, input, etag) =>
+      channelWrite((io) => io.reviseConfiguration(connectionId, input, etag)),
+    requestCheckRuns: (connectionId, input, etag) =>
+      channelWrite((io) => io.requestCheckRuns(connectionId, input, etag)),
+    recordCapabilityEvidence: (connectionId, input, etag) =>
+      channelWrite((io) => io.recordCapabilityEvidence(connectionId, input, etag)),
+    revokeCapabilityEvidence: (evidenceId, input) =>
+      channelWrite((io) => io.revokeCapabilityEvidence(evidenceId, input)),
+    startLiveAcceptance: (connectionId, input, etag) =>
+      channelWrite((io) => io.startLiveAcceptance(connectionId, input, etag)),
+    abortLiveAcceptanceRun: (runId, input) =>
+      channelWrite((io) => io.abortLiveAcceptanceRun(runId, input)),
+    revokeLiveAcceptance: (acceptanceId, input) =>
+      channelWrite((io) => io.revokeLiveAcceptance(acceptanceId, input)),
+    setMaintenance: (connectionId, input, etag) =>
+      channelWrite((io) => io.setMaintenance(connectionId, input, etag)),
+    suspendConnection: (connectionId, input, etag) =>
+      channelWrite((io) => io.suspendConnection(connectionId, input, etag)),
+    resumeConnection: (connectionId, input, etag) =>
+      channelWrite((io) => io.resumeConnection(connectionId, input, etag)),
+    createOptionDraft: (provider, input) =>
+      channelWrite((io) => io.createOptionDraft(provider, input)),
+    updateOptionDraft: (provider, draftId, input, etag) =>
+      channelWrite((io) => io.updateOptionDraft(provider, draftId, input, etag)),
+    publishCatalog: (input, etag) =>
+      channelWrite((io) => io.publishCatalog(input, etag)),
+    updatePolicy: (input, etag) =>
+      channelWrite((io) => io.updatePolicy(input, etag)),
   };
   async function proveCatalog(signal: AbortSignal, actor: Identity, expected: string): Promise<Identity> {
     const lifetime = AbortSignal.any([signal, AbortSignal.timeout(14_000)]);
@@ -266,10 +326,14 @@ export default function Desk() {
       <nav aria-label="Разделы управления"><button aria-pressed={visibleSection === 'people'} onClick={() => { openSection('people'); }}>Сотрудники</button>
         <button aria-pressed={visibleSection === 'roles'} onClick={() => { openSection('roles'); }}>Роли и возможности</button>
         {sections.map(tab => <button key={tab.id} aria-pressed={visibleSection === tab.id} onClick={() => { openSection(tab.id); }}>{tab.label}</button>)}
+        {snapshot.access.role.type === 'SYSTEM' && snapshot.access.role.code === 'ADMIN' && <>
+          <Link href="/staff/manager" prefetch={false}>Рабочее место менеджера</Link>
+          <Link href="/staff/profile/notifications" prefetch={false}>Уведомления и устройства</Link>
+        </>}
       </nav>
       {catalogSection ? <P04DraftContext.Provider value={{ retained: draft, stage: next => { submitted.current = next; }, discard: () => { setDraft(null); } }}>
         <P04Desk key={catalogSection.id} access={snapshot.access} section={catalogSection.id} io={p04} openP03={openSection}/>
-      </P04DraftContext.Provider> : settingsSection ? <P03Desk key={settingsSection.id} data={snapshot} section={settingsSection.id} read={readP03} write={writeP03} cloudWitness={cloudWitness}/>
+      </P04DraftContext.Provider> : settingsSection ? <P03Desk key={settingsSection.id} data={snapshot} section={settingsSection.id} read={readP03} write={writeP03} cloudWitness={cloudWitness} customerChannels={customerChannels}/>
         : visibleSection === 'roles' ? <Roles data={snapshot} selected={role} members={members} write={write} open={id => { readCard(c => c.role(id), r => { setMembers(null); setRole(r); }); }}
           openMembers={id => { readCard(c => c.members(id), setMembers); }}/>
           : <People data={snapshot} selected={person} open={id => { readCard(c => c.person(id), setPerson); }} write={write}/>}</fieldset>}
