@@ -45,7 +45,7 @@ export async function arrange(page: Page, options: {
     if (url.origin !== mockOrigin) { unknown.push('unexpected origin'); await route.abort(); return; }
     if (!url.pathname.startsWith(`${apiPrefix}/`)) {
       if (method === 'GET' && allowedAsset(url.pathname)) { await route.continue(); return; }
-      unknown.push('unexpected asset'); await route.abort(); return;
+      unknown.push(`unexpected asset ${url.pathname}`); await route.abort(); return;
     }
     const path = url.pathname.slice(apiPrefix.length), headers = request.headers();
     // Login/password payloads and CSRF values aren't retained in request evidence.

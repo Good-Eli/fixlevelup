@@ -6,9 +6,16 @@ export const apiPrefix = '/api/v1';
 // Brand icons declared once in `apps/web/app/layout.tsx` metadata. Every page of the
 // web app inherits them, so a browser that fetches declared icons (Firefox and WebKit
 // do; Chromium falls back to `/favicon.ico`) would otherwise be reported as an
-// "unexpected asset" and fail the CRM suites. The list is exact on purpose: a new
+// "unexpected asset" and fail the CRM suites. `/apple-touch-icon-precomposed.png` is
+// requested by WebKit on its own, following the legacy Safari convention, even though
+// the layout declares only the standard name. The list is exact on purpose: any other
 // unexpected request must still fail the gate.
-const DECLARED_ICONS = ['/favicon.ico', '/favicon-32x32.png', '/apple-touch-icon.png'];
+const DECLARED_ICONS = [
+  '/favicon.ico',
+  '/favicon-32x32.png',
+  '/apple-touch-icon.png',
+  '/apple-touch-icon-precomposed.png',
+];
 export function allowedAsset(path: string): boolean {
   return path === '/crm/access' || DECLARED_ICONS.includes(path) || path.startsWith('/_next/static/');
 }
