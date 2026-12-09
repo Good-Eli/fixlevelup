@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { collectEvidence, redactJson, summarizeJob } from './evidence.mjs';
-import { ADAPTER_CLAIM_SECRET_HISTORY_EXCEPTION, ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION, ADAPTER_TOKEN_HISTORY_EXCEPTION, APPROVED_EXCEPTION, APPROVED_EXCEPTIONS, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION, LINK_UUID_ROTATION_HISTORY_EXCEPTION, classifyScan, summarizeFindings, validateIgnoreDeclaration, validateSourcePath } from './secrets.mjs';
+import { ADAPTER_CLAIM_SECRET_HISTORY_EXCEPTION, ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION, ADAPTER_TOKEN_HISTORY_EXCEPTION, APPROVED_EXCEPTION, APPROVED_EXCEPTIONS, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION, LINK_UUID_ROTATION_HISTORY_EXCEPTION, VK_ACTION_TOKEN_HISTORY_EXCEPTION, VK_ACTION_TOKEN_REUSE_HISTORY_EXCEPTION, classifyScan, summarizeFindings, validateIgnoreDeclaration, validateSourcePath } from './secrets.mjs';
 
 const DECLARATION = APPROVED_EXCEPTIONS.map(exception => exception.fingerprint).join('\n');
 const withoutLocations = (result) => {
@@ -21,7 +21,7 @@ test('secret scan evidence never retains values, paths or personal Git metadata'
 test('documented scanner exceptions are immutable fingerprints with blob hashes', () => {
   assert.deepEqual(validateIgnoreDeclaration(`${DECLARATION}\n`), DECLARATION);
   assert.deepEqual(validateIgnoreDeclaration(`${DECLARATION.replace('\n', '\r\n')}\r\n`), DECLARATION);
-  assert.deepEqual(APPROVED_EXCEPTIONS.map(exception => exception.fingerprint), [APPROVED_EXCEPTION.fingerprint, HISTORY_EXCEPTION.fingerprint, LINK_UUID_HISTORY_EXCEPTION.fingerprint, LINK_UUID_ROTATION_HISTORY_EXCEPTION.fingerprint, ADAPTER_TOKEN_HISTORY_EXCEPTION.fingerprint, ADAPTER_CLAIM_SECRET_HISTORY_EXCEPTION.fingerprint, ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION.fingerprint]);
+  assert.deepEqual(APPROVED_EXCEPTIONS.map(exception => exception.fingerprint), [APPROVED_EXCEPTION.fingerprint, HISTORY_EXCEPTION.fingerprint, LINK_UUID_HISTORY_EXCEPTION.fingerprint, LINK_UUID_ROTATION_HISTORY_EXCEPTION.fingerprint, ADAPTER_TOKEN_HISTORY_EXCEPTION.fingerprint, ADAPTER_CLAIM_SECRET_HISTORY_EXCEPTION.fingerprint, ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION.fingerprint, VK_ACTION_TOKEN_HISTORY_EXCEPTION.fingerprint, VK_ACTION_TOKEN_REUSE_HISTORY_EXCEPTION.fingerprint]);
   for (const exception of APPROVED_EXCEPTIONS) {
     assert.equal(`${exception.commit}:${exception.path}:${exception.rule}:${exception.line}`, exception.fingerprint);
     assert.match(exception.commit, /^[a-f0-9]{40}$/);
@@ -58,6 +58,17 @@ test('documented scanner exceptions are immutable fingerprints with blob hashes'
     assert.equal(exception.line, line);
     assert.equal(exception.rule, 'generic-api-key');
     assert.equal(exception.blobSha256, '4f4794042ba42c91d3c0f7223b570dee19904c68c5407d622cdf9d56e71f8879');
+    assert.deepEqual([...exception.scopes], ['history']);
+  }
+  // The two VK action-token fixture literals of 551cca2. History only: the working tree
+  // spells them descriptively, so only that immutable blob can still match.
+  for (const [exception, line] of [[VK_ACTION_TOKEN_HISTORY_EXCEPTION, 158],
+    [VK_ACTION_TOKEN_REUSE_HISTORY_EXCEPTION, 159]]) {
+    assert.equal(exception.commit, '551cca2b2ef6085565c382ff3d57ce74ef1d858d');
+    assert.equal(exception.path, 'apps/api/tests/p07-vk-living-card.test.ts');
+    assert.equal(exception.line, line);
+    assert.equal(exception.rule, 'generic-api-key');
+    assert.equal(exception.blobSha256, 'a4a042ff70bbceeb1f8b953681f9887ae1eac4b7f022f90aab2a8d92b2f620df');
     assert.deepEqual([...exception.scopes], ['history']);
   }
   for (const text of ['', '\n', `${APPROVED_EXCEPTION.fingerprint}\n`, `${HISTORY_EXCEPTION.fingerprint}\n`,
