@@ -3,21 +3,36 @@ import { expect, type BrowserContext, type Page } from '@playwright/test';
 export const mockOrigin = 'http://127.0.0.1:4170';
 export const liveOrigin = 'https://127.0.0.1:4176';
 export const apiPrefix = '/api/v1';
-// Brand icons declared once in `apps/web/app/layout.tsx` metadata. Every page of the
-// web app inherits them, so a browser that fetches declared icons (Firefox and WebKit
-// do; Chromium falls back to `/favicon.ico`) would otherwise be reported as an
-// "unexpected asset" and fail the CRM suites. `/apple-touch-icon-precomposed.png` is
-// requested by WebKit on its own, following the legacy Safari convention, even though
-// the layout declares only the standard name. The list is exact on purpose: any other
-// unexpected request must still fail the gate.
-const DECLARED_ICONS = [
+// Static assets of `apps/web/public` that a browser may fetch on its own once the web
+// layouts declare them. Every page inherits `icons` from `app/layout.tsx` and
+// `manifest` from `crm|staff|client/layout.tsx`, so a browser that resolves those links
+// (Firefox and WebKit do; Chromium falls back to `/favicon.ico`) would otherwise be
+// reported as an "unexpected asset" and fail the CRM suites.
+//
+// Two entries are browser conventions rather than declared files:
+// `/favicon.ico` (Chromium fallback) and `/apple-touch-icon-precomposed.png` (legacy
+// Safari, requested by WebKit even when only the standard name is declared).
+//
+// The list is exhaustive on purpose: every request outside it still fails the gate, so
+// an accidental new dependency or a stray fetch is never silently allowed.
+const ALLOWED_ASSETS = new Set([
   '/favicon.ico',
   '/favicon-32x32.png',
   '/apple-touch-icon.png',
   '/apple-touch-icon-precomposed.png',
-];
+  '/icon-150x150.png',
+  '/manifest.webmanifest',
+  '/client/manifest.webmanifest',
+  '/icons/client-192.png',
+  '/icons/client-512.png',
+  '/icons/client-maskable-512.png',
+  '/icons/staff-192.png',
+  '/icons/staff-512.png',
+  '/icons/staff-maskable-512.png',
+  '/sw.js',
+]);
 export function allowedAsset(path: string): boolean {
-  return path === '/crm/access' || DECLARED_ICONS.includes(path) || path.startsWith('/_next/static/');
+  return path === '/crm/access' || ALLOWED_ASSETS.has(path) || path.startsWith('/_next/static/');
 }
 
 /** Dialog text is never logged; tests separately verify the semantic confirmation. */
