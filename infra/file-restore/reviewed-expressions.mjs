@@ -26,6 +26,15 @@ const MANIFESTS = new Map([
 const S0_COUNT = 21;
 const S0_HEAD = '20261122000700_catalog_management';
 const S0_MANIFEST = '2b62d7ff18dd7e869c5080f033f42d09d51951707d538a941bb62e7e8bee49f9';
+// The P05 copy-only restore profile is S3: exactly 001-024. The checkout may carry
+// later migrations for other stages (`20261209000100_staff_pwa_core` is P07/045), and
+// the P05 lab pins its source database at 24 (`FIXLEVELUP_LAB_MIGRATION_LIMIT=24` in
+// `infra/p05-lab/lab.mjs`). Restoring the whole checkout would apply a migration the
+// source never had and the restored schema would no longer equal the source schema,
+// so the profile is capped here and pinned by its own 24-entry digest.
+const S3_COUNT = 24;
+const S3_HEAD = '20261125000100_request_intake_effects';
+const S3_MANIFEST = '8100b1e28364b446dc9aeed97ec8d7da30f54f51aaf50911c31ce577f8e215ff';
 const digest = input => createHash('sha256').update(input).digest('hex');
 const dir = fileURLToPath(new URL('../../prisma/migrations/', import.meta.url));
 const identifier = value => /^[a-z_][a-z0-9_]{0,62}$/u.test(value);
@@ -46,6 +55,15 @@ function assertReviewedMigrationBundle(bundle) {
   const pinned = MANIFESTS.get(bundle.migrations.length);
   if (pinned === undefined) { deny('migration-count-' + bundle.migrations.length); }
   if (bundle.sha256 !== pinned) { deny('migration-manifest-' + bundle.migrations.length + '-' + bundle.sha256); }
+}
+
+// A restore profile is a prefix of the checkout chain. The pin is always checked
+// against the profile that is actually applied, never against the whole checkout.
+function profileBundle(bundle, count) {
+  const migrations = bundle.migrations.slice(0, count);
+  const allFiles = bundle.allFiles.slice(0, count);
+  const manifest = bundle.manifest.slice(0, count);
+  return Object.freeze({ migrations, allFiles, manifest, sha256: digest(manifest.join('\n')) });
 }
 
 /** Fast no-DB check for the exact SQL allowlist used by copy-only restore. */
@@ -86,13 +104,16 @@ export async function restoreReviewedExpressions(source, destination, expectedDa
   const legacy = legacyProfile === 'S0';
   if (legacyProfile !== undefined && (!legacy || process.env['FIXLEVELUP_SYNTHETIC_ORCHESTRATOR'] !== '1'
     || process.env['FIXLEVELUP_FILE_RESTORE_TESTS'] !== '1')) { deny('legacy-evidence-opt-in'); }
-  const bundle = currentMigrationBundle();
+  const bundle = profileBundle(currentMigrationBundle(), legacy ? S0_COUNT : S3_COUNT);
   assertReviewedMigrationBundle(bundle);
   const { migrations, allFiles, manifest } = bundle;
   if (legacy && (migrations[S0_COUNT - 1] !== S0_HEAD || digest(manifest.slice(0, S0_COUNT).join('\n')) !== S0_MANIFEST)) {
     deny('legacy-evidence-pin');
   }
-  const files = legacy ? allFiles.slice(0, S0_COUNT) : allFiles;
+  if (!legacy && (migrations[S3_COUNT - 1] !== S3_HEAD || bundle.sha256 !== S3_MANIFEST)) {
+    deny('s3-profile-pin');
+  }
+  const files = allFiles;
   const reviewed = new Map();
   // Unnamed CHECKs get an automatic PostgreSQL name, so they cannot be looked up
   // by name. They are kept as PER-TABLE candidates instead and are only accepted
