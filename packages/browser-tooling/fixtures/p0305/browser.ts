@@ -3,8 +3,14 @@ import { expect, type BrowserContext, type Page } from '@playwright/test';
 export const mockOrigin = 'http://127.0.0.1:4170';
 export const liveOrigin = 'https://127.0.0.1:4176';
 export const apiPrefix = '/api/v1';
+// Brand icons declared once in `apps/web/app/layout.tsx` metadata. Every page of the
+// web app inherits them, so a browser that fetches declared icons (Firefox and WebKit
+// do; Chromium falls back to `/favicon.ico`) would otherwise be reported as an
+// "unexpected asset" and fail the CRM suites. The list is exact on purpose: a new
+// unexpected request must still fail the gate.
+const DECLARED_ICONS = ['/favicon.ico', '/favicon-32x32.png', '/apple-touch-icon.png'];
 export function allowedAsset(path: string): boolean {
-  return path === '/crm/access' || path === '/favicon.ico' || path.startsWith('/_next/static/');
+  return path === '/crm/access' || DECLARED_ICONS.includes(path) || path.startsWith('/_next/static/');
 }
 
 /** Dialog text is never logged; tests separately verify the semantic confirmation. */
