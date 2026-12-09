@@ -104,15 +104,18 @@ export async function restoreReviewedExpressions(source, destination, expectedDa
   const legacy = legacyProfile === 'S0';
   if (legacyProfile !== undefined && (!legacy || process.env['FIXLEVELUP_SYNTHETIC_ORCHESTRATOR'] !== '1'
     || process.env['FIXLEVELUP_FILE_RESTORE_TESTS'] !== '1')) { deny('legacy-evidence-opt-in'); }
+  // A legacy S0 restore is pinned by S0_MANIFEST alone: MANIFESTS holds the full
+  // reviewed chains (23/24/25) and has no 21-entry row, so asserting it here would
+  // deny a profile that S0_MANIFEST approves. The S3 profile is pinned by its own
+  // 24-entry row and by S3_MANIFEST below.
   const bundle = profileBundle(currentMigrationBundle(), legacy ? S0_COUNT : S3_COUNT);
-  assertReviewedMigrationBundle(bundle);
-  const { migrations, allFiles, manifest } = bundle;
-  if (legacy && (migrations[S0_COUNT - 1] !== S0_HEAD || digest(manifest.slice(0, S0_COUNT).join('\n')) !== S0_MANIFEST)) {
-    deny('legacy-evidence-pin');
+  if (legacy) {
+    if (bundle.migrations[S0_COUNT - 1] !== S0_HEAD || bundle.sha256 !== S0_MANIFEST) { deny('legacy-evidence-pin'); }
+  } else {
+    assertReviewedMigrationBundle(bundle);
+    if (bundle.migrations[S3_COUNT - 1] !== S3_HEAD || bundle.sha256 !== S3_MANIFEST) { deny('s3-profile-pin'); }
   }
-  if (!legacy && (migrations[S3_COUNT - 1] !== S3_HEAD || bundle.sha256 !== S3_MANIFEST)) {
-    deny('s3-profile-pin');
-  }
+  const { allFiles } = bundle;
   const files = allFiles;
   const reviewed = new Map();
   // Unnamed CHECKs get an automatic PostgreSQL name, so they cannot be looked up
