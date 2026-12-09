@@ -1,0 +1,255 @@
+# P07 staging — single-host contour for the LIVE channel acceptance runs.
+#
+# HARD CONSTRAINTS THIS FILE ENCODES (they come from the code, not from taste):
+#
+#  1. `apps/api` refuses any listen address except 127.0.0.1
+#     (apps/api/src/runtime/config.ts:26) and `loadDatabaseConfig` pins
+#     DB_HOST=127.0.0.1, DB_PORT=55432, DB_NAME=fixlevelup_dev,
+#     DB_USER=fixlevelup_runtime (infrastructure/database/runtime-database.ts:27-29).
+#     Therefore api/worker/web run with `network_mode: host`: their loopback IS
+#     the host loopback, and the host Caddy is the only process on 80/443.
+#     Publishing a container port would NOT work — Docker DNATs to the container
+#     interface, never to its loopback.
+#  2. The database is named `fixlevelup_dev` because the runtime guard pins that
+#     literal. On this host it is the STAGING database; it is not a copy of any
+#     developer machine.
+#  3. PostgreSQL must be exactly 18.7: the reviewed operator tooling asserts
+#     `server_version_num = 180007` as an equality
+#     (packages/database-tooling/scripts/migration-local.mjs:33).
+#  4. `t-main.ts` / `t-worker.ts` cannot start on their own: they require a
+#     signed one-time launch proof, a live IPC channel and a witness advisory
+#     lock held by the launcher process (infrastructure/admission/*). The `app`
+#     profile therefore starts `t-launch.js`, not the entrypoints directly.
+#
+# Profiles:  (default) data services · `tools` one-shot build/migrate · `app` runtime
+name: fixlevelup-staging
+
+x-node: &node-runtime
+  image: fixlevelup-staging-node:24.22.3
+  build:
+    context: .
+    dockerfile: Dockerfile.node
+  network_mode: host
+  working_dir: /workspace
+  volumes:
+    - /srv/fixlevelup/src:/workspace
+    - /srv/fixlevelup/pnpm-store:/pnpm-store
+    - /srv/fixlevelup/miniapp:/srv/fixlevelup/miniapp
+    - /etc/fixlevelup/certs:/etc/fixlevelup/certs:ro
+    # Only the PEM material is mounted, never the whole secrets directory: the
+    # launcher exports these into the CHILD's environment (a multiline PEM does
+    # not survive an env_file line), and mounting the directory would expose
+    # LAUNCH_CONTROL_PASSWORD to the child as well.
+    - /etc/fixlevelup/secrets/file-ledger.key:/etc/fixlevelup/secrets/file-ledger.key:ro
+    - /etc/fixlevelup/secrets/file-ledger.pub:/etc/fixlevelup/secrets/file-ledger.pub:ro
+    - /etc/fixlevelup/secrets/cloud-witness-manifest.key:/etc/fixlevelup/secrets/cloud-witness-manifest.key:ro
+    - /etc/fixlevelup/secrets/cloud-witness-manifest.pub:/etc/fixlevelup/secrets/cloud-witness-manifest.pub:ro
+    - /var/lib/fixlevelup/cloud-witness:/var/lib/fixlevelup/cloud-witness
+    # Каталог ключей payload (`FIXLEVELUP_MAX_KEY_SLOTS_DIR`): в нём лежат
+    # обёрнутые DEK для зашифрованных номеров в `channel_inbox`. Требования
+    # `openPayloadKeyDirectory` (payload-key-directory.ts:135): каталог ровно
+    # 0700 и принадлежит euid процесса. Хост-каталог, а не слой контейнера:
+    # потеря ключей делает ранее сохранённые доказательства нечитаемыми.
+    - /var/lib/fixlevelup/max-key-slots:/var/lib/fixlevelup/max-key-slots
+    - /srv/fixlevelup/reports:/srv/fixlevelup/reports
+  environment:
+    PNPM_STORE_DIR: /pnpm-store
+    NODE_EXTRA_CA_CERTS: /etc/fixlevelup/certs/russian-trusted.pem
+    TZ: Europe/Moscow
+
+services:
+  # ------------------------------------------------------------------ data
+  postgres:
+    image: postgres:18.7-bookworm@sha256:1757c628698dd1ca67ff7a5fc386bfd91040afc62a45484c346c788b0cbe5402
+    platform: linux/amd64
+    container_name: fixlevelup-staging-postgres
+    # Port 55432 inside the container as well: the published mapping is 1:1 and
+    # the runtime guard pins DB_PORT=55432.
+    command:
+      - postgres
+      - -p
+      - "55432"
+      - -c
+      - listen_addresses=0.0.0.0
+      - -c
+      - max_connections=80
+      - -c
+      - log_min_duration_statement=2000
+    environment:
+      POSTGRES_DB: fixlevelup_dev
+      POSTGRES_USER: fixlevelup_dev
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?generate with openssl rand -hex 32}"
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    ports:
+      - "127.0.0.1:55432:55432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 55432 -U fixlevelup_dev -d fixlevelup_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  garage:
+    image: dxflrs/garage:v2.5.0@sha256:677e5b758e4425a325b811c425c026bf35a4bf42f7ddbaa773de3f4fd779a5a5
+    platform: linux/amd64
+    container_name: fixlevelup-staging-garage
+    command: ["/garage", "server", "--single-node"]
+    environment:
+      GARAGE_RPC_SECRET: "${GARAGE_RPC_SECRET:?generate with openssl rand -hex 32}"
+      GARAGE_LOG_FORMAT: json
+      RUST_LOG: error
+      NO_COLOR: "1"
+    volumes:
+      - ./garage.toml:/etc/garage.toml:ro
+      - garage-meta:/var/lib/garage/meta
+      - garage-data:/var/lib/garage/data
+    ports:
+      # Only the S3 API. RPC/admin stay container-internal and are driven through
+      # `docker compose exec garage /garage ...`.
+      - "127.0.0.1:3900:3900"
+    healthcheck:
+      test: ["CMD", "/garage", "status"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  # ----------------------------------------------------------------- tools
+  # One-shot: install the frozen lockfile and produce every artifact the
+  # runtime needs. Run with the stack stopped on a 4 GiB host (see README).
+  build:
+    <<: *node-runtime
+    profiles: ["tools"]
+    container_name: fixlevelup-staging-build
+    environment:
+      PNPM_STORE_DIR: /pnpm-store
+      NODE_EXTRA_CA_CERTS: /etc/fixlevelup/certs/russian-trusted.pem
+      TZ: Europe/Moscow
+      NODE_OPTIONS: --max-old-space-size=3072
+      CI: "1"
+    command:
+      - sh
+      - -lc
+      - >
+        set -e;
+        corepack pnpm install --frozen-lockfile;
+        corepack pnpm run db:generate;
+        corepack pnpm run p03:contracts;
+        corepack pnpm --filter @fixlevelup/api run build:t;
+        corepack pnpm --filter @fixlevelup/web run build;
+        corepack pnpm --filter @fixlevelup/miniapp run build;
+        cp -a apps/miniapp/dist/. /srv/fixlevelup/miniapp/;
+        echo "artifacts ready: apps/api/dist-t, apps/web/.next, /srv/fixlevelup/miniapp"
+
+  # One-shot: create the two technical roles and apply the reviewed migration
+  # chain through the EXISTING operator tooling (no new migration path).
+  migrate:
+    <<: *node-runtime
+    profiles: ["tools"]
+    container_name: fixlevelup-staging-migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - sh
+      - -lc
+      - >
+        set -e;
+        corepack pnpm run db:roles;
+        corepack pnpm run db:deploy
+
+  # ------------------------------------------------------------------- app
+  api:
+    <<: *node-runtime
+    profiles: ["app"]
+    container_name: fixlevelup-staging-api
+    env_file:
+      - /etc/fixlevelup/secrets/staging.env
+      # Креды каналов (шаг 2). Имя переменной = secretRef без `env:` в верхнем
+      # регистре (`resolveEnvKey`, secret-provider.ts:188-194): `env:max_live`
+      # читается из `MAX_LIVE`. Отдельный файл, чтобы ротация токена не трогала
+      # остальные секреты стенда.
+      - /etc/fixlevelup/secrets/channels.env
+    environment:
+      PNPM_STORE_DIR: /pnpm-store
+      NODE_EXTRA_CA_CERTS: /etc/fixlevelup/certs/russian-trusted.pem
+      TZ: Europe/Moscow
+      NODE_ENV: production
+      APP_HOST: 127.0.0.1
+      APP_PORT: ${API_PORT:-3001}
+      DB_HOST: 127.0.0.1
+      DB_PORT: "55432"
+      DB_NAME: fixlevelup_dev
+      DB_USER: fixlevelup_runtime
+    depends_on:
+      postgres:
+        condition: service_healthy
+      garage:
+        condition: service_healthy
+    # 0C: the launcher mints the one-time proof, holds the witness advisory
+    # lock and supervises the child over IPC. Starting `t-main.js` directly
+    # fails closed with `admission_missing`.
+    command: ["node", "infra/staging/scripts/launch-staging.mjs", "--consumer", "API", "--entry", "bootstrap/t-main.js"]
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  worker:
+    <<: *node-runtime
+    profiles: ["app"]
+    container_name: fixlevelup-staging-worker
+    env_file:
+      - /etc/fixlevelup/secrets/staging.env
+      # Креды каналов (шаг 2). Имя переменной = secretRef без `env:` в верхнем
+      # регистре (`resolveEnvKey`, secret-provider.ts:188-194): `env:max_live`
+      # читается из `MAX_LIVE`. Отдельный файл, чтобы ротация токена не трогала
+      # остальные секреты стенда.
+      - /etc/fixlevelup/secrets/channels.env
+    environment:
+      PNPM_STORE_DIR: /pnpm-store
+      NODE_EXTRA_CA_CERTS: /etc/fixlevelup/certs/russian-trusted.pem
+      TZ: Europe/Moscow
+      NODE_ENV: production
+      # `t-worker.ts` calls loadConfig() too (runtime/config.ts:26,29): the
+      # process role still has to pass the same strict host/port check, so a
+      # worker without these two variables fails with ConfigurationError
+      # ['APP_HOST','APP_PORT'].
+      APP_HOST: 127.0.0.1
+      APP_PORT: ${WORKER_PORT:-3002}
+      DB_HOST: 127.0.0.1
+      DB_PORT: "55432"
+      DB_NAME: fixlevelup_dev
+      DB_USER: fixlevelup_runtime
+    depends_on:
+      postgres:
+        condition: service_healthy
+      garage:
+        condition: service_healthy
+    command: ["node", "infra/staging/scripts/launch-staging.mjs", "--consumer", "WORKER", "--entry", "bootstrap/t-worker.js"]
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  web:
+    <<: *node-runtime
+    profiles: ["app"]
+    container_name: fixlevelup-staging-web
+    environment:
+      PNPM_STORE_DIR: /pnpm-store
+      TZ: Europe/Moscow
+      NODE_ENV: production
+      PORT: ${WEB_PORT:-3000}
+      HOSTNAME: 127.0.0.1
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["corepack", "pnpm", "--filter", "@fixlevelup/web", "run", "start"]
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+    name: fixlevelup-staging-postgres-data
+  garage-meta:
+    name: fixlevelup-staging-garage-meta
+  garage-data:
+    name: fixlevelup-staging-garage-data

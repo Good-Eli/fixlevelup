@@ -6,6 +6,7 @@
  *   * `POST /channels/max/webhook/:connectionId`
  *   * `POST /channels/max/miniapp/contact/:connectionId`
  *   * `POST /api/v1/channels/max/miniapp/contact/:connectionId` (совместимость с `apps/miniapp`)
+ *   * `POST /api/v1/channels/max/miniapp/context` — определение подключения по `initData`
  */
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -34,6 +35,21 @@ export interface MaxResolvedConnection {
   readonly maintenance?: boolean | undefined;
 }
 
+/**
+ * Результат определения подключения по подписанному `initData`.
+ *
+ * Мини-приложение открывается не только из нашей кнопки-диплинка: у бота есть
+ * собственная кнопка запуска (`https://app.fixlevelup.ru/max/app` без
+ * `?startapp=`), и тогда `connectionId` в ссылке отсутствует. `initData` при
+ * этом всё равно подписан токеном бота, поэтому подключение определяется
+ * криптографически — перебором настроенных ботов, без доверия к клиенту.
+ */
+export interface MaxInitDataResolution {
+  readonly connectionId: string;
+  readonly subject: string;
+  readonly chatAddress?: string | undefined;
+}
+
 export interface MaxEventHandleOptions {
   readonly maintenance?: boolean | undefined;
 }
@@ -47,6 +63,12 @@ export interface MaxWebhookHttpDeps {
     options?: MaxEventHandleOptions,
   ) => Promise<{ readonly accepted: boolean; readonly inboxId: string; readonly duplicate?: boolean }>) | undefined;
   readonly miniAppContactVerifier: MiniAppContactIntakePort;
+  /**
+   * Определение подключения по подписанному `initData` (см. `MaxInitDataResolution`).
+   * Необязателен: без него маршрут `/miniapp/context` отвечает `404`.
+   */
+  readonly resolveConnectionByInitData?:
+    ((initData: string) => Promise<MaxInitDataResolution | null>) | undefined;
   readonly resolveChatAddress?: ((connectionId: string, subject: string) => Promise<string | null>) | undefined;
   readonly expectedEnvironment: 'SYNTHETIC' | 'LIVE';
   readonly logger?: Pick<SafeLogger, 'event'> | undefined;
@@ -468,6 +490,95 @@ export async function handleMaxMiniAppContactHttpRequest(
   }
 }
 
+/**
+ * Обработчик `POST /(api/v1/)channels/max/miniapp/context`.
+ *
+ * Зачем нужен: у бота MAX есть СВОЯ кнопка запуска мини-приложения. Она открывает
+ * зарегистрированный URL напрямую — `https://app.fixlevelup.ru/max/app` без
+ * `?startapp=`, поэтому `connectionId` в ссылке отсутствует (живая проверка
+ * 09.12.2026: `query: пуст`, `start_param` в `initData` нет). Шторка в этом
+ * случае не знает, к какому подключению обращаться.
+ *
+ * Определение подключения опирается ТОЛЬКО на криптографию: `initData` подписан
+ * токеном бота, поэтому перебор настроенных ботов даёт ровно один подходящий.
+ * Клиентские значения (`connectionId` из тела, заголовки) не принимаются.
+ */
+export async function handleMaxMiniAppContextHttpRequest(
+  deps: MaxWebhookHttpDeps,
+  input: {
+    readonly req: IncomingMessage & { rawBody?: Buffer };
+    readonly res: ServerResponse;
+    readonly parsedBody?: unknown;
+  },
+): Promise<void> {
+  if ((input.req.url ?? '').includes('?')) {
+    writeJson(input.res, 400, { ok: false, code: 'INVALID_REQUEST' });
+    return;
+  }
+
+  const resolve = deps.resolveConnectionByInitData;
+  if (resolve === undefined) {
+    writeJson(input.res, 404, { ok: false, code: 'CONNECTION_UNKNOWN' });
+    return;
+  }
+
+  const read = await readBoundedRawBody(input.req, input.parsedBody, 65_536);
+  if (!read.ok) {
+    writeJson(input.res, read.status, { ok: false, code: read.status === 413 ? 'PAYLOAD_TOO_LARGE' : 'BAD_REQUEST' });
+    return;
+  }
+
+  let bodyObj: Record<string, unknown>;
+  try {
+    const parsed = parseMaxJsonLossless(FATAL_UTF8.decode(read.buf));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      writeJson(input.res, 400, { ok: false, code: 'INVALID_REQUEST' });
+      return;
+    }
+    bodyObj = parsed as Record<string, unknown>;
+  } catch {
+    writeJson(input.res, 400, { ok: false, code: 'INVALID_REQUEST' });
+    return;
+  }
+
+  const headerInitState = readSingleHeaderState(input.req, 'x-max-init-data');
+  if (headerInitState.state === 'DUPLICATE') {
+    writeJson(input.res, 401, { ok: false, code: 'MINIAPP_INIT_DATA_INVALID' });
+    return;
+  }
+  const headerInitData = headerInitState.state === 'SINGLE' ? headerInitState.value : undefined;
+  const bodyInitData = typeof bodyObj['initData'] === 'string' ? bodyObj['initData'] : undefined;
+  const initData = headerInitData ?? bodyInitData;
+  if (!initData) {
+    writeJson(input.res, 401, { ok: false, code: 'MINIAPP_INIT_DATA_INVALID' });
+    return;
+  }
+
+  try {
+    const resolved = await resolve(initData);
+    if (resolved === null) {
+      writeJson(input.res, 404, { ok: false, code: 'CONNECTION_UNKNOWN' });
+      return;
+    }
+    writeJson(input.res, 200, {
+      ok: true,
+      connectionId: resolved.connectionId,
+      subject: resolved.subject,
+      ...(resolved.chatAddress !== undefined ? { chatAddress: resolved.chatAddress } : {}),
+    });
+  } catch (error) {
+    if (error instanceof MaxProofError) {
+      const status = error.code === 'MINIAPP_INIT_DATA_INVALID' || error.code === 'MINIAPP_INIT_DATA_EXPIRED'
+        ? 401
+        : 422;
+      writeJson(input.res, status, { ok: false, code: error.code });
+      return;
+    }
+    deps.logger?.event('channel_inbox_failed');
+    writeJson(input.res, 500, { ok: false, code: 'INTERNAL_ERROR' });
+  }
+}
+
 @Controller()
 export class MaxWebhookController {
   constructor(@Inject(MAX_WEBHOOK_HTTP_DEPS) private readonly deps: MaxWebhookHttpDeps) {}
@@ -503,5 +614,25 @@ export class MaxWebhookController {
     @Body() body: unknown,
   ): Promise<void> {
     await handleMaxMiniAppContactHttpRequest(this.deps, { connectionId, req, res, parsedBody: body });
+  }
+
+  @Post('channels/max/miniapp/context')
+  @HttpCode(200)
+  async miniappContext(
+    @Req() req: IncomingMessage & { rawBody?: Buffer },
+    @Res() res: ServerResponse,
+    @Body() body: unknown,
+  ): Promise<void> {
+    await handleMaxMiniAppContextHttpRequest(this.deps, { req, res, parsedBody: body });
+  }
+
+  @Post('api/v1/channels/max/miniapp/context')
+  @HttpCode(200)
+  async miniappContextApiV1(
+    @Req() req: IncomingMessage & { rawBody?: Buffer },
+    @Res() res: ServerResponse,
+    @Body() body: unknown,
+  ): Promise<void> {
+    await handleMaxMiniAppContextHttpRequest(this.deps, { req, res, parsedBody: body });
   }
 }

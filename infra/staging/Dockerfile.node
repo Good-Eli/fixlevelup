@@ -1,0 +1,31 @@
+# P07 staging runtime image — ONE image for build and run.
+#
+# The staging host runs the repository from a bind mount instead of baking a
+# per-service image per build. On a 4 GiB / 40 GiB VPS this keeps a single
+# ~400 MiB base layer instead of three ~1.5 GiB application layers, and it makes
+# "rebuild after a git pull" a compose one-shot instead of a full image rebuild.
+#
+# The base digest is the SAME pinned image the repository already uses for its
+# Linux integration contours (infra/linux-integration/Dockerfile), so the
+# staging Node runtime is byte-identical to the one the tests run on.
+FROM node:24.22.3-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+
+# git   — `pnpm install` on a workspace that may resolve a git dependency
+# openssl — certificate inspection in the 0B/0C operator scripts
+# tini  — correct signal delivery to the launcher and its child (PID 1 reaping)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git openssl tini \
+ && rm -rf /var/lib/apt/lists/*
+
+# The repository pins pnpm 12.21.0 (package.json packageManager). Corepack
+# downloads exactly that version; no other package manager is installed.
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable
+
+# Deterministic, locale-independent build output.
+ENV TZ=Europe/Moscow \
+    NODE_OPTIONS=--max-old-space-size=3072 \
+    CI=1
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "--version"]

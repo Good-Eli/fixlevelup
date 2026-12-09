@@ -87,6 +87,14 @@ import { DEFAULT_MAX_ADAPTER_CONFIG, MAX_PROVIDER, type MaxAdapterConfig, type M
 // ---------------------------------------------------------------------------
 
 export class MaxLivingCardRenderer implements LivingCardRendererPort {
+  /**
+   * `botUsername` нужен кнопкам `open_app`: живая проверка MAX Bot API
+   * (`Q21`, 08.12.2026) показала, что `web_app` принимает только имя бота,
+   * а URL шторки отвергается с `404 not.found`. Параметры шторки при этом
+   * уходят в `payload` и приходят ей как `initData.start_param`.
+   */
+  constructor(private readonly options?: { readonly botUsername?: string | undefined }) {}
+
   livingCapabilities(): LivingCardCapabilities {
     return MAX_CAPABILITIES;
   }
@@ -108,6 +116,7 @@ export class MaxLivingCardRenderer implements LivingCardRendererPort {
     });
     const rendered = renderMaxLivingCardPayload(screen, caps, {
       notify: mode === 'REISSUE_WITH_CLEANUP' ? false : undefined,
+      ...(this.options?.botUsername !== undefined ? { botUsername: this.options.botUsername } : {}),
     });
     return { mode, payload: rendered.payload };
   }
@@ -218,6 +227,38 @@ export class MaxLivingCardTransport implements LivingCardTransportPort {
 
   async removeReplyKeyboard(): Promise<void> {
     // В MAX нет Telegram ReplyKeyboardMarkup; снятие inline-кнопок уже выполнено в clearInlineKeyboard.
+  }
+
+  /**
+   * Удаляет устаревшую карточку бота (`DELETE /messages?message_id=`).
+   *
+   * Раньше `REISSUE_WITH_CLEANUP` оставлял старое сообщение с текстом
+   * «Сообщение обновлено ниже» — оно копилось в переписке с каждым перевыпуском.
+   * Удаление оставляет ровно одну актуальную карточку.
+   */
+  async deleteCard(input: {
+    readonly platformMsgId: string;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<void> {
+    const accessToken = this.requireAccessToken();
+    try {
+      await this.client.deleteMessage({
+        connectionId: this.material.connectionId,
+        accessToken,
+        messageId: input.platformMsgId,
+        signal: input.signal,
+      });
+    } catch (error) {
+      // Уже удалено или недоступно — карточка не наша забота, новая уже на месте.
+      // 403 (`access.denied`) приходит как `PERMANENT` с `httpStatus: 403`.
+      if (error instanceof MaxBotApiError
+        && (error.code === 'NOT_FOUND' || error.httpStatus === 403 || error.httpStatus === 404)) {
+        return;
+      }
+      throw error;
+    } finally {
+      this.lastTextByMsgId.delete(input.platformMsgId);
+    }
   }
 
   async answer(input: {
@@ -1678,7 +1719,7 @@ function parseCustomVisitDate(rawText: string): string | null {
 export class MaxConversationService {
   private readonly config: MaxAdapterConfig;
   private readonly transport: MaxLivingCardTransport;
-  private readonly renderer = new MaxLivingCardRenderer();
+  private readonly renderer: MaxLivingCardRenderer;
   readonly runner: LivingCardRunner;
   private readonly mediaCoalescer: MediaCoalescer;
   private readonly pendingMediaById = new Map<string, {
@@ -2196,6 +2237,9 @@ export class MaxConversationService {
 
   constructor(private readonly deps: MaxConversationServiceDeps) {
     this.config = { ...DEFAULT_MAX_ADAPTER_CONFIG, ...deps.config };
+    // Создаётся здесь, а не инициализатором поля: `botUsername` приходит из
+    // `this.config`, который становится известен только в конструкторе.
+    this.renderer = new MaxLivingCardRenderer({ botUsername: this.config.botUsername });
     this.transport = new MaxLivingCardTransport(deps.client, deps.material, deps.resolveMaterial);
     this.runner = new LivingCardRunner({
       store: deps.cardStore,
@@ -5098,7 +5142,9 @@ export class MaxConversationService {
       }
       const candidateScreen = await this.buildWizardScreen(nextState, persisted.stateVersion + 1, banner);
       try {
-        renderMaxLivingCardPayload(candidateScreen);
+        renderMaxLivingCardPayload(candidateScreen, undefined, {
+          ...(this.config.botUsername !== undefined ? { botUsername: this.config.botUsername } : {}),
+        });
       } catch (error) {
         if (error instanceof TypographyError && error.code === 'TOO_LONG') {
           return this.buildWizardScreen(

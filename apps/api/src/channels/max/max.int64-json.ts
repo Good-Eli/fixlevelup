@@ -394,22 +394,55 @@ export function parseMaxBotTimestampMs(value: unknown): number {
 }
 
 /**
- * Строгий парсер `WebAppData.auth_date` / `contact.authDate` Mini App MAX:
- * строго секунды Unix (`/^[1-9][0-9]{9,10}$/`), миллисекунды отклоняются.
+ * Разбор `contact.authDate` Mini App MAX с сохранением ИСХОДНОГО значения.
+ *
+ * Живая проверка 09.12.2026 (веб-клиент и Android): `WebApp.requestContact()`
+ * возвращает `authDate` строкой из **13 цифр** — миллисекунды Unix, а не
+ * секунды. Документация MAX описания единиц не даёт, поэтому принимаются оба
+ * варианта, а единицы определяются по длине:
+ *
+ *   * 10 цифр — секунды (как в `WebAppData.auth_date`);
+ *   * 13 цифр — миллисекунды.
+ *
+ * `raw` нужен для HMAC: подпись клиента считается над тем значением, которое он
+ * отправил, и подменять его нормализованным нельзя. `seconds` — только для окна
+ * времени и `issuedAt`.
  */
-export function parseMaxMiniAppUnixSeconds(value: unknown): number {
+export interface MaxMiniAppTimestamp {
+  readonly raw: string;
+  readonly seconds: number;
+}
+
+const MINIAPP_UNIX_MS_PATTERN = /^[1-9][0-9]{12}$/u;
+
+export function parseMaxMiniAppTimestamp(value: unknown): MaxMiniAppTimestamp {
   if (typeof value !== 'string' && typeof value !== 'number') {
     throw new MaxTimestampError('INVALID_MINIAPP_UNIX_SECONDS');
   }
   const raw = typeof value === 'number'
     ? (Number.isSafeInteger(value) ? String(value) : '')
     : value;
-  if (!MINIAPP_UNIX_SEC_PATTERN.test(raw)) {
+  let seconds: number;
+  if (MINIAPP_UNIX_MS_PATTERN.test(raw)) {
+    // Миллисекунды: делим вниз, чтобы не завысить время и не пройти окно свежести
+    // за счёт округления вверх.
+    seconds = Math.floor(Number(raw) / 1000);
+  } else if (MINIAPP_UNIX_SEC_PATTERN.test(raw)) {
+    seconds = Number(raw);
+  } else {
     throw new MaxTimestampError('INVALID_MINIAPP_UNIX_SECONDS');
   }
-  const seconds = Number(raw);
   if (!Number.isSafeInteger(seconds) || seconds < MIN_MINIAPP_UNIX_SEC || seconds > MAX_MINIAPP_UNIX_SEC) {
     throw new MaxTimestampError('INVALID_MINIAPP_UNIX_SECONDS');
   }
-  return seconds;
+  return { raw, seconds };
+}
+
+/**
+ * Строгий парсер `WebAppData.auth_date` / `contact.authDate` Mini App MAX:
+ * секунды Unix; 13-значные миллисекунды нормализуются к секундам
+ * (см. `parseMaxMiniAppTimestamp`).
+ */
+export function parseMaxMiniAppUnixSeconds(value: unknown): number {
+  return parseMaxMiniAppTimestamp(value).seconds;
 }

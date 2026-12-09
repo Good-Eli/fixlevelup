@@ -1,0 +1,210 @@
+# P07 staging — TLS termination and routing (Caddy 2.x, runs on the HOST).
+#
+# Why the proxy is not a container: `apps/api` refuses any listen address other
+# than 127.0.0.1 (apps/api/src/runtime/config.ts:26) and `loadDatabaseConfig`
+# pins DB_HOST=127.0.0.1, DB_PORT=55432. The API and CRM therefore run with
+# host networking, and this Caddy — the only process on 80/443 — publishes them.
+#
+# Routing is dictated by the code, not by taste:
+#   * buildWebhookTargetUrl() emits `${FIXLEVELUP_WEB_ORIGIN}/channels/<slug>/webhook|callback/<id>`
+#     (apps/api/src/channels/live/readiness-checker.ts:154-163) — so MAX/VK
+#     callbacks arrive on the MAIN host under /channels/<slug>/*.
+#   * The public page `${webPublicOrigin}/channels` (D112) is a Next.js page on
+#     the same host — hence only the three channel subtrees go to the API.
+#   * apps/web and apps/miniapp call relative `/api/v1/...` paths with
+#     `credentials: 'same-origin'`, so /api/* must be proxied on every host that
+#     serves them.
+
+{
+	email {$ACME_EMAIL:ops@fixlevelup.ru}
+	# Staging keeps its ACME state in Caddy's default store; nothing to tune here.
+	servers {
+		protocols h1 h2
+	}
+}
+
+# ---------------------------------------------------------------- API host
+# Direct entry point for the API (diagnostics, C-live probes, future callbacks
+# registered on a dedicated host).
+api.fixlevelup.ru {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:{$API_PORT:3001} {
+		# Webhook handlers verify raw bodies themselves; never let a proxy buffer
+		# or rewrite them.
+		flush_interval -1
+	}
+	log {
+		output file /var/log/caddy/api.access.log {
+			roll_size 50MiB
+			roll_keep 5
+		}
+		format json
+	}
+}
+
+# ------------------------------------------------------------ Mini App host
+# `${FIXLEVELUP_MINIAPP_ORIGIN}` — a static Vite SPA. It dispatches on
+# `window.location.pathname` (apps/miniapp/src/main.tsx:12), so every deep link
+# (/max/app, /vk/app, /max/files, /vk/files) needs the index.html fallback.
+app.fixlevelup.ru {
+	encode zstd gzip
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:{$API_PORT:3001} {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		root * /srv/fixlevelup/miniapp
+
+		# Оболочка мини-приложения НЕ кэшируется: WebView мессенджера иначе
+		# продолжает открывать старый `index.html`, который ссылается на уже
+		# удалённый бандл, и правки не доезжают до пользователя (проверено
+		# 09.12.2026: телефон запрашивал `index-BHIrD8P8.js`, хотя на диске
+		# лежал новый бандл, — новых запросов не было вовсе).
+		#
+		# Матчер — инверсия `assets/`, а не список путей: `try_files` переписывает
+		# `/max/app` → `/index.html` уже ПОСЛЕ матчинга заголовков, поэтому
+		# `path /index.html` не срабатывал на deep link.
+		@shell not path /assets/*
+		header @shell Cache-Control "no-store, no-cache, must-revalidate"
+
+		# Файлы в `assets/` содержат хэш содержимого в имени, поэтому их можно
+		# кэшировать надолго: смена содержимого меняет имя.
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+
+		try_files {path} /index.html
+		file_server
+		header {
+			X-Robots-Tag "noindex, nofollow, noarchive"
+			X-Content-Type-Options nosniff
+			Referrer-Policy no-referrer
+		}
+	}
+
+	log {
+		output file /var/log/caddy/miniapp.access.log {
+			roll_size 20MiB
+			roll_keep 3
+		}
+		format json
+	}
+}
+
+# ---------------------------------------------------------------- CRM host
+# Staff surface (`/crm/*`, `/staff/*`) and every API call it makes.
+#
+# WHY a dedicated host: `WEB_AUTH_ORIGIN` must equal the browser Origin byte for
+# byte (apps/api/src/auth/web-auth.config.ts:20-24 and the mutation barrier in
+# auth/http.ts:86), and there is exactly ONE such origin per process. Splitting
+# staff from the public site lets `WEB_AUTH_ORIGIN` name the staff host while
+# `FIXLEVELUP_WEB_ORIGIN` keeps naming the public host — the latter is what
+# platform callbacks and the `/channels` landing link are built from
+# (readiness-checker.ts:154-163, vk.living-card.ts:322-323), so it must NOT move.
+crm.fixlevelup.ru {
+	encode zstd gzip
+
+	# Корень CRM-хоста — НЕ публичный лендинг. Без этого правила сотрудник,
+	# открывший crm.fixlevelup.ru, видел заглушку «Техническая проверка web»,
+	# хотя это рабочий хост.
+	#
+	# Цель — `/staff`, а не сразу `/crm/access`: это единственная точка входа,
+	# которая по ответу `/api/v1/access` сама разводит по ролям
+	# (apps/web/app/staff/lib/staff-client.ts:329-343):
+	#   TECHNICIAN → /staff/master, MANAGER → /staff/manager,
+	#   ADMIN → /crm/access, без сессии → /staff/login.
+	# Прямой редирект в /crm/access отправил бы мастера и менеджера в чужой экран.
+	@root path /
+	redir @root /staff 302
+
+	# Голый `/crm` не имеет страницы (маршрут — только `/crm/<раздел>`), поэтому
+	# он тоже ведёт в диспетчер, а не в 404.
+	@bareCrm path /crm
+	redir @bareCrm /staff 302
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:{$API_PORT:3001} {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:{$WEB_PORT:3000}
+	}
+
+	log {
+		output file /var/log/caddy/crm.access.log {
+			roll_size 50MiB
+			roll_keep 5
+		}
+		format json
+	}
+}
+
+# ---------------------------------------------------------------- www alias
+# `www.fixlevelup.ru` exists in the Beget zone (A → the old hosting IP). It is
+# not a separate application: a permanent redirect keeps every old link working
+# without a second origin.
+www.fixlevelup.ru {
+	redir https://fixlevelup.ru{uri} permanent
+	log {
+		output file /var/log/caddy/www.access.log {
+			roll_size 10MiB
+			roll_keep 3
+		}
+		format json
+	}
+}
+
+# ---------------------------------------------------------------- Main host
+# Public site (Next.js: `/channels`, `/client/*`) + the platform callbacks.
+fixlevelup.ru {
+	encode zstd gzip
+
+	# Staff surface moved to its own host. Without this redirect a bookmarked
+	# apex URL would load the UI and then fail every mutation with 403, because
+	# the browser Origin (apex) no longer equals `WEB_AUTH_ORIGIN` (crm).
+	handle /crm/* {
+		redir https://crm.fixlevelup.ru{uri} permanent
+	}
+	handle /staff/* {
+		redir https://crm.fixlevelup.ru{uri} permanent
+	}
+
+	# Platform callbacks. Exact subtrees only: `/channels` itself stays with Next.
+	handle /channels/max/* {
+		reverse_proxy 127.0.0.1:{$API_PORT:3001} {
+			flush_interval -1
+		}
+	}
+	handle /channels/vk/* {
+		reverse_proxy 127.0.0.1:{$API_PORT:3001} {
+			flush_interval -1
+		}
+	}
+	handle /channels/telegram/* {
+		reverse_proxy 127.0.0.1:{$API_PORT:3001} {
+			flush_interval -1
+		}
+	}
+
+	handle /api/* {
+		reverse_proxy 127.0.0.1:{$API_PORT:3001} {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:{$WEB_PORT:3000}
+	}
+
+	log {
+		output file /var/log/caddy/web.access.log {
+			roll_size 50MiB
+			roll_keep 5
+		}
+		format json
+	}
+}

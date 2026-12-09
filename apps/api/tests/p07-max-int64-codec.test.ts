@@ -24,6 +24,7 @@ import {
   MaxTimestampError,
   parseMaxBotTimestampMs,
   parseMaxJsonLossless,
+  parseMaxMiniAppTimestamp,
   parseMaxMiniAppUnixSeconds,
   verifyMaxWebhookSecret,
   type MaxUpdateType,
@@ -242,9 +243,15 @@ describe('P07-MAX · int64 JSON-ридер, точные единицы врем
     expect(() => parseMaxBotTimestampMs(1_733_500_000)).toThrow(MaxTimestampError);
 
     expect(parseMaxMiniAppUnixSeconds('1733500000')).toBe(1_733_500_000);
-    // Передача миллисекунд в Mini App auth_date/authDate строго отклоняется.
-    expect(() => parseMaxMiniAppUnixSeconds('1733500000123')).toThrow(MaxTimestampError);
-    expect(() => parseMaxMiniAppUnixSeconds(1_733_500_000_123)).toThrow(MaxTimestampError);
+    // `WebApp.requestContact()` в клиенте MAX присылает authDate в МИЛЛИСЕКУНДАХ
+    // (13 цифр; живой прогон 09.12.2026, веб и Android) — нормализуем к секундам.
+    expect(parseMaxMiniAppUnixSeconds('1733500000123')).toBe(1_733_500_000);
+    expect(parseMaxMiniAppUnixSeconds(1_733_500_000_123)).toBe(1_733_500_000);
+    // Сырое значение сохраняется для HMAC: подпись клиента считается над ним.
+    expect(parseMaxMiniAppTimestamp('1733500000123')).toEqual({ raw: '1733500000123', seconds: 1_733_500_000 });
+    // Прочие длины по-прежнему отклоняются.
+    expect(() => parseMaxMiniAppUnixSeconds('173350000')).toThrow(MaxTimestampError);
+    expect(() => parseMaxMiniAppUnixSeconds('173350000012')).toThrow(MaxTimestampError);
   });
 
   it('webhook HTTP: 401 на неверный секрет, 413 на тело > 256 KiB, 403 на SUSPENDED, 404 на неизвестный, 200 на валидный', async () => {

@@ -128,6 +128,87 @@ export function readInitData(provider: SheetProvider): string | null {
   return initData;
 }
 
+/**
+ * Стартовый параметр шторки, либо `null`.
+ *
+ * Кнопка `open_app` в MAX не может нести URL: `web_app` принимает только имя
+ * бота (живая проверка `Q21`, 08.12.2026), а `payload` ограничен
+ * `[A-Za-z0-9_-]`. Платформа доставляет параметр ДВУМЯ путями одновременно —
+ * `initData.start_param` и GET-параметр `WebAppStartParam`
+ * ([документация MAX](https://dev.max.ru/docs/webapps/introduction)), поэтому
+ * читаются оба: в WebView мост может быть ещё не готов, когда страница уже
+ * отрисована.
+ *
+ * Здесь только извлечение — разбор остаётся за `sheet-protocol.ts`.
+ */
+export function readStartParam(
+  provider: SheetProvider,
+  search?: string,
+): string | null {
+  return startParamFrom(readInitData(provider), search);
+}
+
+/**
+ * Чистое извлечение стартового параметра из уже полученной строки запуска.
+ *
+ * Вынесено отдельно от `readStartParam`, чтобы проверять оба канала без подмены
+ * глобалов `window`: компоненты шторок принимают `initData` инъекцией, и разбор
+ * обязан работать с ней, а не только с мостом.
+ */
+export function startParamFrom(
+  initData: string | null,
+  search?: string,
+): string | null {
+  if (initData !== null && initData.length >= 16) {
+    // SDK MAX разбирает `WebAppData` через `decodeURIComponent` перед
+    // `URLSearchParams` (`parseInitData` в `max-web-app.js`), поэтому здесь та же
+    // пара попыток: сырая строка и раскодированная.
+    const candidates = [initData];
+    try {
+      const decoded = decodeURIComponent(initData);
+      if (decoded !== initData) { candidates.push(decoded); }
+    } catch { /* повреждённое кодирование — остаётся сырой вариант */ }
+    for (const candidate of candidates) {
+      let params: URLSearchParams;
+      try { params = new URLSearchParams(candidate); } catch { continue; }
+      const startParam = params.get('start_param');
+      if (startParam !== null && startParam.length > 0 && startParam.length <= 200
+        && /^[A-Za-z0-9_-]+$/u.test(startParam)) {
+        return startParam;
+      }
+    }
+  }
+  // `WebAppStartParam` — второй, документированный канал доставки того же
+  // значения. Он приходит в query-строке и не является секретом.
+  const query = search ?? (typeof window === 'undefined' ? '' : window.location.search);
+  let queryParams: URLSearchParams;
+  try { queryParams = new URLSearchParams(query); } catch { return null; }
+  const fromQuery = queryParams.get('WebAppStartParam');
+  if (fromQuery === null || fromQuery.length === 0 || fromQuery.length > 200) { return null; }
+  if (!/^[A-Za-z0-9_-]+$/u.test(fromQuery)) { return null; }
+  return fromQuery;
+}
+
+/**
+ * Переводит `start_param` платформы (`ui_<token>_c_<uuid>` / `c_<uuid>`) в ту же
+ * форму фрагмента (`#ui=…&c=…` / `#c=…`), которую ждёт `sheet-protocol.ts`.
+ * Ничего не расширяет: нераспознанное значение превращается в пустую строку,
+ * и разбор отказа фейлится штатно.
+ */
+export function startParamToFragment(startParam: string): string {
+  const uiAndConnection = /^ui_([A-Za-z0-9_-]{16,64})_c_([0-9a-f-]{36})$/u.exec(startParam);
+  const actionToken = uiAndConnection?.[1];
+  const withTokenConnection = uiAndConnection?.[2];
+  if (actionToken !== undefined && withTokenConnection !== undefined) {
+    return `ui=${actionToken}&c=${withTokenConnection}`;
+  }
+  const connectionOnly = /^c_([0-9a-f-]{36})$/u.exec(startParam)?.[1];
+  if (connectionOnly !== undefined) {
+    return `c=${connectionOnly}`;
+  }
+  return '';
+}
+
 /** Адрес и query текущего документа: fragment никогда не уходит на сервер. */
 export function readLocation(): { readonly pathname: string; readonly hash: string; readonly search: string } {
   const live = readWindowLocation();

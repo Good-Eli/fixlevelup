@@ -60,6 +60,7 @@ import {
   createMaxTCompositionModule,
   escapeMaxMarkdown,
   handleMaxMiniAppContactHttpRequest,
+  handleMaxMiniAppContextHttpRequest,
   MAX_WEBHOOK_HTTP_DEPS,
   MAX_MINIAPP_FILES_DEPS,
   MaxBotApiClient,
@@ -76,7 +77,7 @@ import {
   renderMaxMarkdown,
 } from '../src/channels/max/index.js';
 import type { MaxStoredAwaitCrossConsent } from '../src/channels/max/max.inbox.js';
-import { createMaxMiniAppContactVerifier } from '../src/channels/max/max.proof.js';
+import { createMaxMiniAppContactVerifier, MaxProofError } from '../src/channels/max/max.proof.js';
 import { createChannelInlineCipher } from '../src/channels/shared/inline-cipher.js';
 import type { PersistedBuilderState } from '../src/channels/shared/intake-wizard.js';
 import type { UiActionStore } from '../src/channels/shared/living-card-runner.js';
@@ -990,6 +991,77 @@ describe('P07-MAX · UX пульта, все 10 экранов, А2 + Превь
 
   afterEach(() => {
     MaxChannelModule.unregister();
+  });
+
+  /**
+   * `POST /miniapp/context`: вход из СОБСТВЕННОЙ кнопки бота MAX.
+   *
+   * Живая проверка 09.12.2026: такая кнопка открывает `/max/app` без `?startapp=`,
+   * поэтому `connectionId` в ссылке нет. Определение подключения опирается только
+   * на подпись `initData` — клиентские значения не принимаются.
+   */
+  it('определяет подключение по подписанному initData и отвергает чужой/просроченный', async () => {
+    const accessToken = 'synthetic-context-access-token';
+    const subject = '17393729';
+    const authSec = Math.floor(Date.now() / 1000);
+    const userJson = JSON.stringify({ id: Number(subject), first_name: 'Тест' });
+    const secretKey = createHmac('sha256', 'WebAppData').update(accessToken, 'utf8').digest();
+    const initHash = createHmac('sha256', secretKey)
+      .update(`auth_date=${String(authSec)}\nquery_id=q1\nuser=${userJson}`, 'utf8')
+      .digest('hex');
+    const initData = new URLSearchParams([
+      ['auth_date', String(authSec)], ['query_id', 'q1'], ['user', userJson], ['hash', initHash],
+    ]).toString();
+
+    const contextMaterial: ConnectionSecretMaterial = { ...MATERIAL, accessToken };
+    const callContext = async (body: string, resolve: () => Promise<{ connectionId: string; subject: string } | null>) => {
+      const req = new PassThrough() as unknown as IncomingMessage & { rawBody?: Buffer };
+      req.method = 'POST';
+      req.url = '/api/v1/channels/max/miniapp/context';
+      req.headers = { 'content-type': 'application/json' };
+      req.headersDistinct = { 'content-type': ['application/json'] };
+      const buf = Buffer.from(body, 'utf8');
+      req.rawBody = buf;
+      let payload = '';
+      const resObj = {
+        statusCode: 200,
+        setHeader: () => undefined,
+        end: (chunk?: string) => { payload = chunk ?? ''; },
+      } as unknown as ServerResponse;
+      await handleMaxMiniAppContextHttpRequest(
+        {
+          resolveConnection: () => ({ material: contextMaterial, state: 'ACTIVE' }),
+          resolveConnectionByInitData: resolve,
+          handleEvent: () => Promise.resolve(),
+          miniAppContactVerifier: createMaxMiniAppContactVerifier(),
+          expectedEnvironment: 'SYNTHETIC',
+        },
+        { req, res: resObj, parsedBody: JSON.parse(buf.toString('utf8')) },
+      );
+      const status = (resObj as unknown as { statusCode: number }).statusCode;
+      return { status, payload: JSON.parse(payload) as Record<string, unknown> };
+    };
+
+    // Подпись верна -> подключение найдено, клиент получает connectionId.
+    const ok = await callContext(JSON.stringify({ initData }),
+      () => Promise.resolve({ connectionId: CONNECTION_ID, subject }));
+    expect(ok.status).toBe(200);
+    expect(ok.payload).toMatchObject({ ok: true, connectionId: CONNECTION_ID, subject });
+
+    // Ни одно подключение не подошло -> 404, никаких догадок.
+    const unknown = await callContext(JSON.stringify({ initData }), () => Promise.resolve(null));
+    expect(unknown.status).toBe(404);
+    expect(unknown.payload['code']).toBe('CONNECTION_UNKNOWN');
+
+    // Без `initData` маршрут не работает вовсе.
+    const noInit = await callContext(JSON.stringify({}), () => Promise.resolve(null));
+    expect(noInit.status).toBe(401);
+
+    // Просроченные данные -> 401 MINIAPP_INIT_DATA_EXPIRED, а не «неизвестное подключение».
+    const expired = await callContext(JSON.stringify({ initData }),
+      () => Promise.reject(new MaxProofError('MINIAPP_INIT_DATA_EXPIRED')));
+    expect(expired.status).toBe(401);
+    expect(expired.payload['code']).toBe('MINIAPP_INIT_DATA_EXPIRED');
   });
 
   it('монтирует MaxChannelModule в композиции T (`bootstrap/t-main.ts`) со всеми контроллерами и fail-closed без секретов', async () => {
@@ -2873,5 +2945,65 @@ describe('P07-MAX · UX пульта, все 10 экранов, А2 + Превь
     expect(inquiryCalls).toBe(2);
     staleSaveMode = false;
     expect(staleSaveMode).toBe(false);
+  });
+});
+
+/**
+ * `Q21` — живая проверка MAX Bot API 08.12.2026.
+ *
+ * MAX принимает в `open_app.web_app` ТОЛЬКО username бота. URL шторки
+ * отвергается с `404 not.found`
+ * (`Link not found with pk = LinkPK{name='https://…', space=TAMTAM}`),
+ * числовой `contact_id` — тоже. Поэтому параметры шторки едут в `payload`,
+ * который платформа отдаёт как `initData.start_param`.
+ */
+describe('P07-MAX · Q21 · формат кнопки open_app', () => {
+  const sheetUrl = `https://app.fixlevelup.ru/max/files#ui=${'a'.repeat(43)}&c=${CONNECTION_ID}`;
+  const sheetScreen = (): LivingCardScreen => ({
+    kind: 'REQUEST_DETAIL',
+    title: 'Заявка',
+    summaryRows: [],
+    sections: [],
+    buttons: [[{ kind: 'MINI_APP_FILES', label: 'Фото', sheetUrl }]],
+    stateVersion: 1,
+  });
+
+  const openAppButton = (rendered: ReturnType<typeof renderMaxLivingCardPayload>) => {
+    const attachments = rendered.payload.attachments ?? [];
+    const rows = attachments[0]?.payload.buttons ?? [];
+    return rows[0]?.[0];
+  };
+
+  it('без botUsername сохраняет прежний формат с URL', () => {
+    const button = openAppButton(renderMaxLivingCardPayload(sheetScreen(), MAX_CAPABILITIES));
+    expect(button?.type).toBe('open_app');
+    expect(button !== undefined && 'web_app' in button ? button.web_app : undefined).toBe(sheetUrl);
+    expect(button !== undefined && 'payload' in button ? button.payload : undefined).toBeUndefined();
+  });
+
+  it('с botUsername отдаёт диплинк: payload кнопки open_app до шторки не доходит', () => {
+    const rendered = renderMaxLivingCardPayload(sheetScreen(), MAX_CAPABILITIES, {
+      botUsername: 'se15281630_bot',
+    });
+    const button = openAppButton(rendered);
+    // Живой прогон 09.12.2026: `open_app` открывал `/max/app` без
+    // `WebAppStartParam` и без `start_param` в `initData`. Документация
+    // (https://dev.max.ru/docs/webapps/bridge) называет единственным каналом
+    // стартовых параметров диплинк `https://max.ru/<bot>?startapp=<payload>`.
+    expect(button?.type).toBe('link');
+    expect(button !== undefined && 'url' in button ? button.url : undefined)
+      .toBe(`https://max.ru/se15281630_bot?startapp=ui_${'a'.repeat(43)}_c_${CONNECTION_ID}`);
+    // Формат payload платформы: `[A-Za-z0-9_-]`, не `ui=…&c=…` — иначе MAX
+    // отвечает `400 proto.payload` («does not match required pattern»).
+    expect(button !== undefined && 'payload' in button ? button.payload : undefined).toBeUndefined();
+  });
+
+  it('отвергает sheetUrl без connectionId даже в режиме диплинка', () => {
+    const broken: LivingCardScreen = {
+      ...sheetScreen(),
+      buttons: [[{ kind: 'MINI_APP_FILES', label: 'Фото', sheetUrl: 'https://app.fixlevelup.ru/max/files' }]],
+    };
+    expect(() => renderMaxLivingCardPayload(broken, MAX_CAPABILITIES, { botUsername: 'se15281630_bot' }))
+      .toThrow();
   });
 });

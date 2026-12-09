@@ -9,7 +9,7 @@ import {
   parseSheetFragment, photoFiles, SHEET_TEXT,
   type ReleaseReason, type SheetFile, type SheetProvider,
 } from './sheet-protocol.js';
-import { readInitData, readLocation } from './webapp.js';
+import { readInitData, readLocation, startParamFrom, startParamToFragment } from './webapp.js';
 
 export interface FilesSheetProps {
   readonly provider: SheetProvider;
@@ -52,8 +52,18 @@ function pointerDistance(
 export function FilesSheet({ provider, fetchImpl, location, initData }: FilesSheetProps) {
   const network: SheetFetch = fetchImpl ?? defaultSheetFetch;
   const place = location ?? readLocation();
-  const fragment = parseSheetFragment(place.hash, place.search, provider);
+  // Q21: см. `readStartParam` — при кнопке `open_app` параметры шторки приходят
+  // в `initData.start_param` либо в GET-параметре `WebAppStartParam`.
+  //
+  // MAX кладёт `initData` в ХЭШ адреса (`#WebAppData=…`), поэтому непустой хэш
+  // ещё не значит, что во фрагменте есть параметры шторки: сначала пробуем
+  // фрагмент, и только при отказе — стартовый параметр платформы.
+  const fromHash = parseSheetFragment(place.hash, place.search, provider);
   const launch = initData === undefined ? readInitData(provider) : initData;
+  const startParam = fromHash.ok ? null : startParamFrom(launch, place.search);
+  const fragment = startParam === null
+    ? fromHash
+    : parseSheetFragment(`#${startParamToFragment(startParam)}`, place.search, provider);
   const actionToken = fragment.ok ? fragment.actionToken : '';
   const connectionId = fragment.ok ? fragment.connectionId : '';
 

@@ -83,7 +83,23 @@ function signInitData(accessToken: string, userId: string, authDateSec: number):
   return query;
 }
 
-function signMiniAppContact(accessToken: string, userId: string, phoneDigits: string, authDateSec: number): string {
+/**
+ * Подпись контакта Mini App MAX.
+ *
+ * Документация (https://dev.max.ru/docs/webapps/bridge, «Проверка номера
+ * телефона») задаёт ключ как **токен бота напрямую** —
+ * `HMAC_SHA256(authDate + phone + userId, botToken)`. Это отличается от
+ * `initData`, где ключ производный: `HMAC_SHA256("WebAppData", accessToken)`.
+ */
+function signMiniAppContact(accessToken: string, userId: string, phoneDigits: string, authDate: number): string {
+  const checkString = `authDate=${String(authDate)}\nphone=${phoneDigits}\nuserId=${userId}`;
+  return createHmac('sha256', accessToken).update(checkString, 'utf8').digest('hex');
+}
+
+/** Прежний (ошибочный) вариант ключа — оставлен для проверки обратной совместимости. */
+function signMiniAppContactDerivedKey(
+  accessToken: string, userId: string, phoneDigits: string, authDateSec: number,
+): string {
   const secretKey = createHmac('sha256', 'WebAppData').update(accessToken, 'utf8').digest();
   const checkString = `authDate=${String(authDateSec)}\nphone=${phoneDigits}\nuserId=${userId}`;
   return createHmac('sha256', secretKey).update(checkString, 'utf8').digest('hex');
@@ -219,11 +235,44 @@ describe('P07-MAX · верификация MAX_BOT_CONTACT и MAX_MINIAPP_CONTA
       }),
     ).rejects.toThrow(MaxProofError);
 
-    // Миллисекунды вместо секунд в authDate -> отказ
+    // Миллисекунды в authDate: клиент MAX (`WebApp.requestContact()`) присылает
+    // 13 цифр (живой прогон 09.12.2026, веб и Android). Момент времени тот же,
+    // подпись — над исходным значением в миллисекундах.
+    const contactAuthDateMs = authSec * 1000;
+    const contactHashMs = signMiniAppContact(
+      SYNTHETIC_ACCESS_KEY, userId, '79001234567', contactAuthDateMs,
+    );
+    const acceptedMs = await verifier.verifyAndNormalizeContact(MATERIAL, {
+      initData,
+      contact: { phone: '+79001234567', authDate: String(contactAuthDateMs), hash: contactHashMs },
+      rawBody: Buffer.from('{}', 'utf8'),
+      receivedAt,
+    });
+    expect(acceptedMs.kind).toBe('PROOF');
+    // Нормализация к секундам: `issuedAt` — тот же момент, что и у секундного варианта.
+    expect(acceptedMs.kind === 'PROOF' ? acceptedMs.extracted.issuedAt : null)
+      .toBe(new Date(authSec * 1000).toISOString());
+
+    // Прежний производный ключ (`HMAC("WebAppData", token)`) продолжает
+    // приниматься: доказательства, выпущенные до 09.12.2026, не должны
+    // становиться недействительными.
+    const derivedHash = signMiniAppContactDerivedKey(
+      SYNTHETIC_ACCESS_KEY, userId, '79001234567', authSec,
+    );
+    const acceptedDerived = await verifier.verifyAndNormalizeContact(MATERIAL, {
+      initData,
+      contact: { phone: '+79001234567', authDate: String(authSec), hash: derivedHash },
+      rawBody: Buffer.from('{}', 'utf8'),
+      receivedAt,
+    });
+    expect(acceptedDerived.kind).toBe('PROOF');
+
+    // Ни один из ключей не принимает подпись от ЧУЖОГО токена.
+    const foreignHash = signMiniAppContact('foreign-token', userId, '79001234567', authSec);
     await expect(
       verifier.verifyAndNormalizeContact(MATERIAL, {
         initData,
-        contact: { phone: '+79001234567', authDate: authSec * 1000, hash: contactHash },
+        contact: { phone: '+79001234567', authDate: String(authSec), hash: foreignHash },
         rawBody: Buffer.from('{}', 'utf8'),
         receivedAt,
       }),

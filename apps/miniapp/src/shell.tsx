@@ -3,6 +3,7 @@ import { App } from './App.js';
 import { FilesSheet } from './files-sheet.js';
 import { RequestSheet } from './request-sheet.js';
 import { resolveSheetRoute, SHEET_TEXT } from './sheet-protocol.js';
+import { VkDiagSheet } from './vk-diag-sheet.js';
 import { applyPlatformTheme, readyPlatformSheet } from './webapp.js';
 
 /**
@@ -19,10 +20,13 @@ export function MiniAppShell({ pathname }: { readonly pathname?: string }) {
   useEffect(() => {
     if (routeKind === 'FILES') { document.title = SHEET_TEXT.filesTitle; }
     if (routeKind === 'REQUEST') { document.title = SHEET_TEXT.requestTitle; }
+    if (routeKind === 'VK_DIAG') { document.title = SHEET_TEXT.vkDiagTitle; }
     if (routeProvider !== null) {
       readyPlatformSheet(routeProvider);
       return applyPlatformTheme(routeProvider);
     }
+    // Диагностике VK тоже нужен `VKWebAppInit`, иначе мост не отвечает.
+    if (routeKind === 'VK_DIAG') { readyPlatformSheet('vk'); }
     return undefined;
   }, [routeKind, routeProvider]);
 
@@ -30,6 +34,7 @@ export function MiniAppShell({ pathname }: { readonly pathname?: string }) {
     case 'FOUNDATION': return <App />;
     case 'FILES': return <FilesSheet provider={route.provider} />;
     case 'REQUEST': return <RequestSheet />;
+    case 'VK_DIAG': return <VkDiagSheet />;
     case 'UNKNOWN':
       return (
         <main>

@@ -119,11 +119,140 @@
 | ID | Сценарий | Ожидаемый результат |
 |---|---|---|
 | `MAX-L1` | НУЦ Минцифры + подписки + Webhook + `int64` | TLS 1.2+ к `https://platform-api2.max.ru` через сертификаты **НУЦ Минцифры РФ**; очистка старых подписок `GET/DELETE /subscriptions` и активная целевая подписка порт 443; `X-Max-Bot-Api-Secret` (`401` на неверном, `413` > `256 KiB`, `403`/`404` при `SUSPENDED`); точный разбор реальных `int64` `user_id`/`chat_id` и дедупликация `max:msg:${chatId}:${mid}` в `channel_inbox` (`044`) |
-| `MAX-L2` | `MAX_BOT_CONTACT` (1 тап) + резерв `MAX_MINIAPP_CONTACT` и формат `open_app` | Основная кнопка `request_contact` в чате проходит `HMAC-SHA256(accessToken, raw_vcf_info)` (пересланный контакт без `hash` отклоняется); резервный экран `apps/miniapp` открывается через кнопку `open_app`, проходит `WebAppData` + `authDate/phone/userId` (секунды Unix) и автоматически закрывает шторку после подтверждения (`D113`). **Обязательная проверка `Q21` формата `open_app` (`dev.max.ru`):** на живом MAX Bot API проверяется, принимает ли `POST /messages` текущий URL шторки в `open_app.web_app` без потери `#hash` либо требует имя/ссылку бота (`web_app` / `contact_id`) + `payload: 'req_c_<uuid>'` → `initData.start_param` при зарегистрированном `${miniAppOrigin}/max/app`; при отказе URL в `web_app` перед закрытием `AS-MAX-01` и до старта `P07-MINIAPP-UI` выполняется патч перевода 4 кнопок `MINI_APP_FILES` (`max.markdown.ts:135-140`, `max.living-card.ts:333,367,1110,1172`) на `botUsername`/`botContactId` + `payload` с повторным прогоном `MAX-L2`/`MAX-L4` |
+| `MAX-L2` | `MAX_BOT_CONTACT` (1 тап) + резерв `MAX_MINIAPP_CONTACT` и формат `open_app` | Основная кнопка `request_contact` в чате проходит `HMAC-SHA256(accessToken, raw_vcf_info)` (пересланный контакт без `hash` отклоняется); резервный экран `apps/miniapp` открывается через кнопку `open_app`, проходит `WebAppData` + `authDate/phone/userId` (секунды Unix) и автоматически закрывает шторку после подтверждения (`D113`). **Проверка `Q21` выполнена 08.12.2026 — `PASS` в пользу имени бота:** см. [§3.3](#33-результат-проверки-q21-формат-open_app-живой-max-bot-api-08122026) |
 | `MAX-L3` | Двухступенчатое согласие `D19`/`D24` (`MAX-01`) и защита `Г3`/`D80` (`MAX-02`) | Разделение `А1` (`claimChannelLink` через `resolveChannelLinkIdByToken`, согласие после `confirmChannelLink`) и `continueHistoryAs`; немедленный `NULL` в `channel_inbox`, немедленный scrub вне `А2` и удержание зашифрованного `P07ChannelProof` в `IntakeBuilderDraftState` для `04c` и `applyChannelSubmit` в `А2` (со scrub при отправке/отмене/TTL); прохождение `CROSS_CHANNEL_CONSENT` **до** `openClientIntakeDraft` (`04c`): `GIVEN` на `binding.version === 1` (`NEW_HISTORY`) → `ALLOWED` без `409 CHANNEL_PROOF_STALE`, `DECLINED` (`changeRow.id` в `result_id`) → `LOCAL_ONLY`; `replaceNumber` → `deny('IDENTITY_CONFLICT')`, при ответе старым номером на `D80` промпт уходит в `DISMISSED` (`maxNewProfileHint: true`) без `replaceNumberWithPool` |
-| `MAX-L4` | UX пульта, 3-карточный `А2` (`D114`), CDN, `Q04c-5`, формат `open_app` и 5 маршрутов `max.miniapp-files.ts` | Реэкспорт `renderMaxMarkdown`/`escapeMaxMarkdown` из `typography.ts`, деградация `COPY_TEXT` в `` `code` ``, `Anchor-Down Reissue` (`PUT /messages?message_id=` на клики с `body.success !== false`, `POST /messages?chat_id=` с `notify: false` после текста/альбома фото `800–1000 мс`), 3 карточки `А2` (`SINGLE_CITY`, `displayName` в контексте, окна `<= 8 ч` `.000Z`) + Превью («от … до … ₽» и плашки), точные 6 полей `Е4`, скачивание `attachments[]` через `node:https.request` + `node:dns/promises` (pinned `lookup`, без `Authorization` и без переопределения `ca`, `<= 10 * 1024 * 1024` Б), открытие галереи через кнопку `open_app` (`<= 3` спецкнопок в ряду; проверка `web_app` vs `botUsername`/`contact_id` + `payload: 'ui_<token>_c_<uuid>'` → `start_param` с обязательной миграцией до закрытия `AS-MAX-01`, если MAX Bot API отвергает URL в `web_app`), просмотр фото `JPEG / PNG / WebP` с зумом и ожидаемый `REJECTED` на PDF (`Q04c-5`) через **5 маршрутов** `/api/v1/channels/max/miniapp/files/...` (включая `POST .../bootstrap` без `sourceKind` и `/release` с `keepalive: true`) |
+| `MAX-L4` | UX пульта, 3-карточный `А2` (`D114`), CDN, `Q04c-5`, формат `open_app` и 5 маршрутов `max.miniapp-files.ts` | Реэкспорт `renderMaxMarkdown`/`escapeMaxMarkdown` из `typography.ts`, деградация `COPY_TEXT` в `` `code` ``, `Anchor-Down Reissue` (`PUT /messages?message_id=` на клики с `body.success !== false`, `POST /messages?chat_id=` с `notify: false` после текста/альбома фото `800–1000 мс`), 3 карточки `А2` (`SINGLE_CITY`, `displayName` в контексте, окна `<= 8 ч` `.000Z`) + Превью («от … до … ₽» и плашки), точные 6 полей `Е4`, скачивание `attachments[]` через `node:https.request` + `node:dns/promises` (pinned `lookup`, без `Authorization` и без переопределения `ca`, `<= 10 * 1024 * 1024` Б), открытие галереи через кнопку `open_app` (`<= 3` спецкнопок в ряду; **после `Q21`** — `web_app: <botUsername>` + `payload: 'ui_<token>_c_<uuid>'` → `start_param`, см. [§3.3](#33-результат-проверки-q21-формат-open_app-живой-max-bot-api-08122026)), просмотр фото `JPEG / PNG / WebP` с зумом и ожидаемый `REJECTED` на PDF (`Q04c-5`) через **5 маршрутов** `/api/v1/channels/max/miniapp/files/...` (включая `POST .../bootstrap` без `sourceKind` и `/release` с `keepalive: true`) |
 | `MAX-L5` | Право связи и боевая доставка (`?user_id=`) | `bot_stopped` / `dialog_removed` → `'DENIED'`, `bot_started` → `'ALLOWED'` под `p07_endpoint_lock_key`; исходящий вызов `OutboundChannelAdapter.send` на **`POST /messages?user_id=${encodeURIComponent(route.address)}&disable_link_preview=true`** (`route.address = endpoint.subject = user_id`, в отличие от `?chat_id=` в `max.living-card.ts`) с рендерингом `FormattedText` шаблонов `Q18-2`, заголовком `Authorization`, лимитами `30 rps`/`2 msg/s` и проверкой `HTTP 2xx && body.success !== false` |
 | `MAX-L6` | Граница `P09B`/`P11A` | Команды визитов/смет возвращают `not_ready`, зафиксировано отдельно в отчёте |
+
+### 3.3. Результат проверки `Q21` (формат `open_app`), живой MAX Bot API, 08.12.2026
+
+Проверка выполнена на реальном боте `@se15281630_bot` (`user_id 635832478`), получатель — `user_id 17393729` (endpoint `11a5d206…`, `ALLOWED` после `bot_started`).
+
+**`web_app` принимает только username бота.** Остальные варианты платформа отвергает:
+
+| Значение `web_app` | Ответ `POST /messages` |
+|---|---|
+| `https://app.fixlevelup.ru/max/app` | `404` `{"code":"not.found","message":"… Link not found with pk = LinkPK{name='https://…', space=TAMTAM}"}` |
+| `635832478` (числовой `contact_id`) | `404` `not.found` (тот же `LinkPK`) |
+| `se15281630_bot` (username) | **`200`**, кнопка принята |
+
+**`payload` ограничен `[A-Za-z0-9_-]`.** Прежний формат с `=`/`&` отвергается:
+
+| `payload` | Ответ |
+|---|---|
+| `ui=<token>&c=<uuid>` | `400` `{"code":"proto.payload","message":"Field 'payload' does not match required pattern: '…'"}` |
+| `ui_<token>_c_<uuid>` | **`200`** |
+| `c_<uuid>` | **`200`** |
+
+Платформа возвращает кнопку с подставленным `contact_id`:
+
+```json
+{"web_app":"se15281630_bot","payload":"ui_<token>_c_<uuid>","contact_id":635832478,"type":"open_app"}
+```
+
+**Итог и внесённые изменения.** `AS-MAX-01` закрывается в пользу имени бота, а не URL. Патч выполнен до `P07-MINIAPP-UI`:
+
+| Файл | Изменение |
+|---|---|
+| `max.types.ts` | `MaxAdapterConfig.botUsername?: string` |
+| `max.markdown.ts` | `MINI_APP_FILES` → `web_app: <botUsername>` + `payload: ui_<token>_c_<uuid>` / `c_<uuid>` |
+| `max.living-card.ts` | `botUsername` прокинут в рендерер (конструктор, а не инициализатор поля) |
+| `max.module.ts` | `FIXLEVELUP_MAX_BOT_USERNAME` с проверкой формата |
+| `apps/miniapp/src/webapp.ts` | `readStartParam` + `startParamToFragment` (`ui_<t>_c_<u>` → `#ui=…&c=…`) |
+| `request-sheet.tsx`, `files-sheet.tsx` | читают `start_param`, когда фрагмент адреса пуст |
+
+Фрагмент адреса остаётся рабочим путём: если `botUsername` не задан, поведение прежнее (URL в `web_app`), поэтому `SYNTHETIC`-прогоны не затронуты. Проверено: `p07-max-living-card.test.ts` — 14/14, `p07-adapter-contract.test.ts` + `p07-adapter-shared-ux.test.ts` — 75/75, живой `POST /messages` через реальный рендерер — `200`.
+
+### 3.4. Уточнение `Q21` по живому прогону шторки, 09.12.2026
+
+Проверка `payload` в `open_app` оказалась недостаточной: платформа принимает кнопку (`200`), но **до мини-приложения `payload` не доходит**. Полный проход шторки потребовал трёх исправлений, каждое подтверждено живым запросом.
+
+| № | Симптом | Причина | Исправление |
+|---|---|---|---|
+| 1 | Шторка открывалась без `connectionId`; в логах Caddy — голый `/max/app` без `WebAppStartParam` | Документация [MAX Bridge](https://dev.max.ru/docs/webapps/bridge) называет единственным каналом стартовых параметров диплинк `https://max.ru/<bot>?startapp=<payload>`; `payload` кнопки `open_app` в `start_param` не попадает | `MINI_APP_FILES` → `type: 'link'` с `https://max.ru/<bot>?startapp=<payload>`; шторка читает `WebAppStartParam` и `initData.start_param` |
+| 2 | `POST /miniapp/contact` → `422 CHANNEL_PROOF_REQUIRED` | Клиент присылает `authDate` **13 цифр** (миллисекунды), а разбор требовал 10 (секунды) | `AUTH_DATE` клиента и `parseMaxMiniAppTimestamp` сервера принимают обе длины; HMAC проверяется над **исходным** значением, окно времени — по нормализованным секундам |
+| 3 | `POST` доходил, но HMAC не сходился | Ключ контакта брался производным — `HMAC("WebAppData", token)`, как у `initData`. Документация задаёт `HMAC_SHA256(authDate + phone + userId, **botToken**)` — токен напрямую | `max.proof.ts` проверяет документированный ключ первым, производный — вторым (совместимость с ранее выпущенными доказательствами); подпись чужим токеном отвергается |
+
+Живой результат 09.12.2026, веб-клиент MAX:
+
+```
+08:16:35 POST /api/v1/channels/max/miniapp/contact/d04079e5-…  status= 200
+channel_proofs:  MAX_MINIAPP_CONTACT | FRESH | 08:16:31 | valid_until 08:31:31
+channel_living_cards: INTAKE_BUILDER | state_version 73 | 08:16:34
+```
+
+То есть контакт принят, доказательство `MAX_MINIAPP_CONTACT` записано, пульт переведён в мастер заявки. Дополнительно: `REISSUE_WITH_CLEANUP` теперь удаляет устаревшую карточку бота (`DELETE /messages?message_id=`), а не оставляет её с текстом «Сообщение обновлено ниже»; сообщение клиента (пересланный контакт) платформа удалять не даёт — `403 access.denied`.
+
+### 3.5. Вход в шторку из кнопки бота (`/miniapp/context`), 09.12.2026
+
+`Q21` закрыл формат кнопки `open_app`, но не покрыл второй вход: у бота MAX есть
+**собственная** кнопка запуска мини-приложения. Она открывает зарегистрированный
+URL напрямую — `https://app.fixlevelup.ru/max/app` без `?startapp=`. Живой прогон
+(09.12.2026, веб и Android):
+
+```
+GET /max/app                    ← query пуст
+initData: есть, 624 симв.       ← подпись платформы на месте
+start_param: нет                ← параметр никто не передавал
+hash: 917 симв.                 ← это #WebAppData=…, не наш фрагмент
+```
+
+Без `connectionId` шторка не знает, к какому подключению обращаться, и просит
+вернуться в чат. Это корректно, но бесполезно.
+
+**Решение — `POST /api/v1/channels/max/miniapp/context`.** Определение подключения
+опирается ТОЛЬКО на криптографию: `initData` подписан токеном бота, поэтому
+перебор настроенных подключений даёт ровно одно совпадение. Клиентские значения
+(`connectionId` в теле, заголовки) не принимаются.
+
+| Файл | Изменение |
+|---|---|
+| `max.http.ts` | `MaxInitDataResolution`, `resolveConnectionByInitData` в deps, `handleMaxMiniAppContextHttpRequest`, 2 маршрута (`/channels/max/miniapp/context`, `/api/v1/…`) |
+| `max.module.ts` | перебор `specs` с `verifyMaxMiniAppInitData`; `EXPIRED` отделён от `INVALID`; **route policy с `rawBody: true`** |
+| `apps/miniapp/src/sheet-protocol.ts` | `maxContextUrl`, `decodeLaunchContext` (строгий UUID) |
+| `apps/miniapp/src/sheet-client.ts` | `resolveMaxLaunchContext` |
+| `apps/miniapp/src/request-sheet.tsx` | при отсутствии фрагмента и `start_param` — запрос контекста; кнопка disabled, пока подключение не определено |
+
+**Ловушка, которую легко пропустить:** без записи в `MAX_ROUTE_FAMILY_POLICIES` с
+`rawBody: true` маршрут отвечает `400 BAD_REQUEST`. HMAC считается по СЫРЫМ байтам,
+а заранее распарсенный JSON без `rawBody` отклоняется fail-closed
+(`max.http.ts:165`).
+
+Коды ответа:
+
+| Ситуация | Ответ |
+|---|---|
+| подпись сошлась | `200 { ok, connectionId, subject, chatAddress? }` |
+| ни одно подключение не подошло | `404 CONNECTION_UNKNOWN` |
+| `initData` отсутствует | `401 MINIAPP_INIT_DATA_INVALID` |
+| подпись сошлась, окно истекло | `401 MINIAPP_INIT_DATA_EXPIRED` |
+| тело не разобрано | `400 BAD_REQUEST` |
+
+Проверено на стенде: без `initData` → `401`; с мусорной подписью →
+`404 CONNECTION_UNKNOWN`. Тесты: `p07-max-living-card.test.ts` — 16/16,
+`apps/miniapp/tests/foundation.test.tsx` — 24/24.
+
+
+
+Проверка `payload` в `open_app` оказалась недостаточной: платформа принимает кнопку (`200`), но **до мини-приложения `payload` не доходит**. Полный проход шторки потребовал трёх исправлений, каждое подтверждено живым запросом.
+
+| № | Симптом | Причина | Исправление |
+|---|---|---|---|
+| 1 | Шторка открывалась без `connectionId`; в логах Caddy — голый `/max/app` без `WebAppStartParam` | Документация [MAX Bridge](https://dev.max.ru/docs/webapps/bridge) называет единственным каналом стартовых параметров диплинк `https://max.ru/<bot>?startapp=<payload>`; `payload` кнопки `open_app` в `start_param` не попадает | `MINI_APP_FILES` → `type: 'link'` с `https://max.ru/<bot>?startapp=<payload>`; шторка читает `WebAppStartParam` и `initData.start_param` |
+| 2 | `POST /miniapp/contact` → `422 CHANNEL_PROOF_REQUIRED` | Клиент присылает `authDate` **13 цифр** (миллисекунды), а разбор требовал 10 (секунды) | `AUTH_DATE` клиента и `parseMaxMiniAppTimestamp` сервера принимают обе длины; HMAC проверяется над **исходным** значением, окно времени — по нормализованным секундам |
+| 3 | `POST` доходил, но HMAC не сходился | Ключ контакта брался производным — `HMAC("WebAppData", token)`, как у `initData`. Документация задаёт `HMAC_SHA256(authDate + phone + userId, **botToken**)` — токен напрямую | `max.proof.ts` проверяет документированный ключ первым, производный — вторым (совместимость с ранее выпущенными доказательствами); подпись чужим токеном отвергается |
+
+Живой результат 09.12.2026, веб-клиент MAX:
+
+```
+08:16:35 POST /api/v1/channels/max/miniapp/contact/d04079e5-…  status= 200
+channel_proofs:  MAX_MINIAPP_CONTACT | FRESH | 08:16:31 | valid_until 08:31:31
+channel_living_cards: INTAKE_BUILDER | state_version 73 | 08:16:34
+```
+
+То есть контакт принят, доказательство `MAX_MINIAPP_CONTACT` записано, пульт переведён в мастер заявки. Дополнительно: `REISSUE_WITH_CLEANUP` теперь удаляет устаревшую карточку бота (`DELETE /messages?message_id=`), а не оставляет её с текстом «Сообщение обновлено ниже»; сообщение клиента (пересланный контакт) платформа удалять не даёт — `403 access.denied`.
+
 
 ---
 

@@ -102,7 +102,7 @@ import {
   type MaxWizardCatalogConfig,
 } from './max.living-card.js';
 import { MAX_MINIAPP_FILES_DEPS, MaxMiniAppFilesController, type MaxMiniAppFilesDeps } from './max.miniapp-files.js';
-import { createMaxMiniAppContactVerifier, type MiniAppVerifyOptions } from './max.proof.js';
+import { createMaxMiniAppContactVerifier, MaxProofError, verifyMaxMiniAppInitData, type MiniAppVerifyOptions } from './max.proof.js';
 import { MAX_PROVIDER, MAX_WEBHOOK_BODY_LIMIT_BYTES, type MaxAdapterConfig, type MaxEnvelopeMetadata } from './max.types.js';
 
 const CACHE_NO_STORE = 'no-store, no-cache, max-age=0, must-revalidate';
@@ -133,6 +133,11 @@ const MAX_ROUTE_FAMILY_POLICIES: readonly RouteFamilyPolicy[] = Object.freeze([
   createMaxJsonRoutePolicy('/channels/max/webhook', MAX_WEBHOOK_BODY_LIMIT_BYTES, true),
   createMaxJsonRoutePolicy('/channels/max/miniapp/contact', 65_536, true),
   createMaxJsonRoutePolicy('/api/v1/channels/max/miniapp/contact', 65_536, true),
+  // `rawBody: true` обязателен: HMAC `initData` считается по СЫРЫМ байтам, а
+  // заранее распарсенный JSON без `rawBody` отклоняется fail-closed
+  // (`max.http.ts:165`). Без этой строки маршрут отвечает `400 BAD_REQUEST`.
+  createMaxJsonRoutePolicy('/channels/max/miniapp/context', 65_536, true),
+  createMaxJsonRoutePolicy('/api/v1/channels/max/miniapp/context', 65_536, true),
   createMaxJsonRoutePolicy('/api/v1/channels/max/miniapp/files', 16_384, false),
 ]);
 
@@ -1658,6 +1663,21 @@ export function createMaxTCompositionModule(input: MaxTCompositionInput): Dynami
 
   const webPublicOrigin = env['FIXLEVELUP_WEB_ORIGIN'] ?? 'https://fixlevelup.ru';
   const miniappOrigin = env['FIXLEVELUP_MINIAPP_ORIGIN'] ?? 'https://app.fixlevelup.ru';
+  /**
+   * Username бота для кнопок `open_app` (`Q21`). Живая проверка MAX Bot API
+   * 08.12.2026: `web_app` принимает только имя бота, URL шторки отвергается с
+   * `404 not.found`, поэтому без этой переменной кнопки «открыть шторку» в
+   * `LIVE` нерабочие. Значение совпадает с `external_connection_id` подключения.
+   */
+  const maxBotUsername = (() => {
+    const raw = env['FIXLEVELUP_MAX_BOT_USERNAME'];
+    if (raw === undefined) { return undefined; }
+    const trimmed = raw.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9_]{2,63}$/u.test(trimmed)) {
+      throw new Error('Invalid FIXLEVELUP_MAX_BOT_USERNAME: expected bot username');
+    }
+    return trimmed;
+  })();
   const serviceByConnectionId = new Map<string, MaxConversationService>();
   const adapterByConnectionId = new Map<string, MaxChannelAdapter>();
   const miniAppVerifyOptionsByConnectionId = new Map<string, MiniAppVerifyOptions>();
@@ -1670,6 +1690,7 @@ export function createMaxTCompositionModule(input: MaxTCompositionInput): Dynami
     const mergedAdapterConfig: Partial<MaxAdapterConfig> = {
       webPublicOrigin,
       miniappOrigin,
+      ...(maxBotUsername !== undefined ? { botUsername: maxBotUsername } : {}),
       ...(envAllowedCdnSuffixes !== undefined ? { allowedCdnHostSuffixes: envAllowedCdnSuffixes } : {}),
       ...spec.config,
     };
@@ -1774,6 +1795,60 @@ export function createMaxTCompositionModule(input: MaxTCompositionInput): Dynami
             ?? defaultMiniAppContactVerifier;
           return verifier.verifyAndNormalizeContact(material, payload);
         },
+      },
+      /**
+       * Определение подключения по подписанному `initData`.
+       *
+       * Зачем: у бота MAX есть собственная кнопка запуска мини-приложения, она
+       * открывает URL напрямую — без `?startapp=`. Тогда `connectionId` в ссылке
+       * отсутствует, и шторка не знает, к какому подключению обращаться
+       * (живая проверка 09.12.2026).
+       *
+       * Доверять клиенту нельзя, поэтому подключение определяется перебором
+       * настроенных ботов: HMAC `initData` сходится ровно с одним токеном.
+       * Побочный эффект — `EXPIRED` отсекается отдельно от `INVALID`: если
+       * подпись сошлась, но окно времени истекло, клиент получит `401` с кодом
+       * `MINIAPP_INIT_DATA_EXPIRED`, а не «неизвестное подключение».
+       */
+      resolveConnectionByInitData: async (initData: string) => {
+        let sawExpired = false;
+        for (const spec of specs) {
+          const normalizedId = spec.connectionId.toLowerCase();
+          let resolved: MaxResolvedConnection | null;
+          try {
+            resolved = await resolveConnection(normalizedId);
+          } catch {
+            continue;
+          }
+          if (resolved === null || resolved.state !== 'ACTIVE' || resolved.maintenance === true) {
+            continue;
+          }
+          const accessToken = resolved.material.accessToken;
+          if (typeof accessToken !== 'string' || accessToken.length === 0) { continue; }
+          try {
+            const verified = verifyMaxMiniAppInitData(accessToken, initData);
+            // Личная карточка не должна уходить в групповой чат (`MAX_MINIAPP_CONTACT`):
+            // `chatAddress` берётся только для диалога.
+            const isPrivateChat = verified.chatType === null || verified.chatType === 'dialog';
+            const chatAddress = isPrivateChat && typeof verified.chatId === 'string' && verified.chatId.length > 0
+              ? verified.chatId
+              : undefined;
+            return {
+              connectionId: normalizedId,
+              subject: verified.userId,
+              ...(chatAddress !== undefined ? { chatAddress } : {}),
+            };
+          } catch (error) {
+            // `verifyMaxMiniAppInitData` проверяет HMAC ДО окна времени, поэтому
+            // `EXPIRED` означает «это наш бот, но данные просрочены».
+            if (error instanceof MaxProofError && error.code === 'MINIAPP_INIT_DATA_EXPIRED') {
+              sawExpired = true;
+            }
+            continue;
+          }
+        }
+        if (sawExpired) { throw new MaxProofError('MINIAPP_INIT_DATA_EXPIRED'); }
+        return null;
       },
       resolveChatAddress: async (connectionId: string, subject: string) => {
         return withTx(input.pool, async (client) => {

@@ -15,13 +15,35 @@ export const SHEET_ROUTES = {
   '/tg/files': { kind: 'FILES', provider: 'telegram' },
   '/max/files': { kind: 'FILES', provider: 'max' },
   '/max/request': { kind: 'REQUEST', provider: 'max' },
+  /**
+   * Зарегистрированный в MAX адрес мини-приложения бота. Кнопка `open_app` с
+   * `web_app: <botUsername>` открывает именно его, без пути шторки, поэтому
+   * здесь монтируется экран подтверждения контакта — он же резервный путь
+   * `MAX-L2`.
+   */
+  '/max/app': { kind: 'REQUEST', provider: 'max' },
   '/vk/files': { kind: 'FILES', provider: 'vk' },
+  /**
+   * Адрес, прописанный в настройках VK Mini App (`app_id 54943836`).
+   *
+   * VK открывает ИМЕННО его — с десктопа, Android и `m.vk.ru`, — поэтому здесь
+   * должен быть реальный экран, а не «страница не найдена». До закрытия `Q22`
+   * это диагностика `VK-L5`: она не отправляет данные и не меняет состояние.
+   */
+  '/vk/app': { kind: 'VK_DIAG' },
+  /**
+   * Диагностика `VK-L5` (`Q22`): фиксирует форму ответа
+   * `VKWebAppGetPhoneNumber` на живых клиентах. Ничего не отправляет и не
+   * сохраняет — только показывает обезличенные имена полей.
+   */
+  '/vk/diag': { kind: 'VK_DIAG' },
 } as const;
 
 export type SheetRoute =
   | { readonly kind: 'FOUNDATION' }
   | { readonly kind: 'FILES'; readonly provider: SheetProvider }
   | { readonly kind: 'REQUEST'; readonly provider: SheetProvider }
+  | { readonly kind: 'VK_DIAG' }
   | { readonly kind: 'UNKNOWN' };
 
 /** Разбор пути: стенд P01 только на `/`, шторки — только на разрешённых путях. */
@@ -31,7 +53,10 @@ export function resolveSheetRoute(pathname: string): SheetRoute {
   if (normalized === '/tg/files') { return { kind: 'FILES', provider: 'telegram' }; }
   if (normalized === '/max/files') { return { kind: 'FILES', provider: 'max' }; }
   if (normalized === '/max/request') { return { kind: 'REQUEST', provider: 'max' }; }
+  if (normalized === '/max/app') { return { kind: 'REQUEST', provider: 'max' }; }
   if (normalized === '/vk/files') { return { kind: 'FILES', provider: 'vk' }; }
+  if (normalized === '/vk/diag') { return { kind: 'VK_DIAG' }; }
+  if (normalized === '/vk/app') { return { kind: 'VK_DIAG' }; }
   return { kind: 'UNKNOWN' };
 }
 
@@ -161,6 +186,41 @@ export function releaseUrl(provider: SheetProvider, fileId: string, claimId: str
 /** Резервный экран подтверждения контакта MAX (`MAX_MINIAPP_CONTACT`). */
 export function maxContactUrl(connectionId: string): string {
   return `/api/v1/channels/max/miniapp/contact/${encodeURIComponent(connectionId)}`;
+}
+
+/**
+ * `POST /api/v1/channels/max/miniapp/context` — определить подключение по `initData`.
+ *
+ * Нужен, когда шторку открыли НЕ из нашей кнопки-диплинка: у бота MAX есть
+ * собственная кнопка запуска мини-приложения, и она открывает
+ * `https://app.fixlevelup.ru/max/app` без `?startapp=`. Тогда `connectionId`
+ * в ссылке отсутствует, но `initData` подписан токеном бота — сервер по нему
+ * находит подключение.
+ */
+export function maxContextUrl(): string {
+  return '/api/v1/channels/max/miniapp/context';
+}
+
+export interface SheetLaunchContext {
+  readonly connectionId: string;
+  readonly subject: string;
+}
+
+/**
+ * Разбор ответа `/miniapp/context`. Ничего не додумывает: без валидного UUID
+ * подключения результат — отказ, и шторка честно просит вернуться в чат.
+ */
+export function decodeLaunchContext(value: unknown, status: number): SheetLaunchContext | null {
+  if (status !== 200) { return null; }
+  const body = value === null || typeof value !== 'object' ? null : (value as Record<string, unknown>);
+  if (body === null) { return null; }
+  const data = body['data'] !== null && typeof body['data'] === 'object'
+    ? (body['data'] as Record<string, unknown>)
+    : body;
+  const connectionId = data['connectionId'];
+  if (typeof connectionId !== 'string' || !CONNECTION_ID.test(connectionId.toLowerCase())) { return null; }
+  const subject = data['subject'];
+  return { connectionId: connectionId.toLowerCase(), subject: typeof subject === 'string' ? subject : '' };
 }
 
 export type InitDataHeader = 'X-Telegram-Init-Data' | 'X-Max-Init-Data' | 'X-Vk-Launch-Params';
@@ -316,10 +376,21 @@ export interface ContactPayload {
 export type ContactOutcome =
   | { readonly kind: 'CONFIRMED'; readonly payload: ContactPayload }
   | { readonly kind: 'REFUSED' }
-  | { readonly kind: 'FAILED' }
+  /**
+   * `code` — код ошибки клиента MAX как есть (`client.request_phone.…`), если он
+   * был. Нужен только для диагностики на экране шторки: без него не отличить
+   * «пользователь отказался» от «клиент не поддерживает запрос» и «сбой сети».
+   * Секретов не содержит; серверная проверка подписи от него не зависит.
+   */
+  | { readonly kind: 'FAILED'; readonly code?: string; readonly fields?: readonly string[] }
   | { readonly kind: 'UNSUPPORTED' };
 
-const AUTH_DATE = /^[1-9][0-9]{9,10}$/u;
+// `authDate` от `WebApp.requestContact()`: 10 цифр — секунды Unix (как в
+// `WebAppData.auth_date`), 13 цифр — миллисекунды. Живой прогон 09.12.2026
+// показал, что клиент MAX (веб и Android) присылает именно 13 цифр, поэтому
+// принимаются оба варианта; сервер нормализует их к секундам и проверяет HMAC
+// над исходным значением.
+const AUTH_DATE = /^[1-9][0-9]{9}(?:[0-9]{3})?$/u;
 const PHONE = /^\+?[1-9][0-9]{6,14}$/u;
 const HEX_HASH = /^[0-9a-fA-F]{16,128}$/u;
 const REFUSED_CODES = new Set([
@@ -337,28 +408,76 @@ function isRefusedCode(code: unknown): boolean {
  */
 export function readContactOutcome(value: unknown): ContactOutcome {
   if (isRefusedCode(value)) { return { kind: 'REFUSED' }; }
-  if (value === null || typeof value !== 'object') { return { kind: 'FAILED' }; }
+  if (value === null || typeof value !== 'object') { return { kind: 'FAILED', ...failureCode(value) }; }
   const body = value as Json;
   if (isRefusedCode(body['code'])) { return { kind: 'REFUSED' }; }
   const error = body['error'];
   if (typeof error === 'string') {
-    return isRefusedCode(error) ? { kind: 'REFUSED' } : { kind: 'FAILED' };
+    return isRefusedCode(error) ? { kind: 'REFUSED' } : { kind: 'FAILED', code: error };
   }
   if (error !== null && typeof error === 'object') {
-    return isRefusedCode((error as Json)['code']) ? { kind: 'REFUSED' } : { kind: 'FAILED' };
+    const code = (error as Json)['code'];
+    return isRefusedCode(code) ? { kind: 'REFUSED' } : { kind: 'FAILED', ...failureCode(code) };
   }
+  const rawCode = body['code'];
+  if (typeof rawCode === 'string') { return { kind: 'FAILED', code: rawCode }; }
   const contact = Object.hasOwn(body, 'contact') ? body['contact'] : body;
-  if (contact === null || typeof contact !== 'object') { return { kind: 'FAILED' }; }
+  if (contact === null || typeof contact !== 'object') {
+    return { kind: 'FAILED', ...shapeOf(value) };
+  }
   const item = contact as Json;
   const authDate = item['authDate'];
   const phone = item['phone'];
   const hash = item['hash'];
-  if (typeof authDate !== 'string' && typeof authDate !== 'number') { return { kind: 'FAILED' }; }
+  if (typeof authDate !== 'string' && typeof authDate !== 'number') {
+    return { kind: 'FAILED', ...shapeOf(value) };
+  }
   const authDateText = String(authDate);
-  if (!AUTH_DATE.test(authDateText)) { return { kind: 'FAILED' }; }
-  if (typeof phone !== 'string' || !PHONE.test(phone)) { return { kind: 'FAILED' }; }
-  if (typeof hash !== 'string' || !HEX_HASH.test(hash)) { return { kind: 'FAILED' }; }
+  if (!AUTH_DATE.test(authDateText)) { return { kind: 'FAILED', ...shapeOf(value) }; }
+  if (typeof phone !== 'string' || !PHONE.test(phone)) { return { kind: 'FAILED', ...shapeOf(value) }; }
+  if (typeof hash !== 'string' || !HEX_HASH.test(hash)) { return { kind: 'FAILED', ...shapeOf(value) }; }
   return { kind: 'CONFIRMED', payload: { authDate: authDateText, phone, hash } };
+}
+
+/**
+ * Имена и типы полей ответа клиента — БЕЗ значений.
+ *
+ * Нужно, чтобы отличить «клиент прислал другой набор полей» от «поле есть, но
+ * другого типа/формата». Значения (`phone`, `hash`) на экран не попадают
+ * никогда: это ПД и материал подписи. Формат элемента — `имя: тип(длина)`.
+ */
+function shapeOf(value: unknown): { readonly fields?: readonly string[] } {
+  if (value === null || typeof value !== 'object') { return {}; }
+  const names: string[] = [];
+  const describe = (key: string, nested: unknown): string => {
+    if (typeof nested === 'string') { return `${key}: string(${String(nested.length)})`; }
+    if (typeof nested === 'number') { return `${key}: number(${String(String(nested).length)})`; }
+    if (typeof nested === 'boolean') { return `${key}: boolean`; }
+    if (nested === null) { return `${key}: null`; }
+    if (Array.isArray(nested)) { return `${key}: array(${String(nested.length)})`; }
+    return `${key}: object`;
+  };
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    if (names.length >= 12) { break; }
+    if (!/^[A-Za-z0-9_]{1,40}$/u.test(key)) { continue; }
+    names.push(describe(key, nested));
+    // Вложенный контейнер (`contact`/`data`) раскрываем на уровень глубже:
+    // видно и наличие, и вложенность, но не содержимое.
+    if (nested !== null && typeof nested === 'object' && !Array.isArray(nested)) {
+      for (const [inner, innerValue] of Object.entries(nested as Record<string, unknown>)) {
+        if (names.length >= 12) { break; }
+        if (/^[A-Za-z0-9_]{1,40}$/u.test(inner)) { names.push(describe(`${key}.${inner}`, innerValue)); }
+      }
+    }
+  }
+  return names.length === 0 ? {} : { fields: names };
+}
+
+/** Код ошибки клиента в безопасном для показа виде: `[a-z0-9._]`, ≤ 80 символов. */
+function failureCode(value: unknown): { readonly code?: string } {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 80) { return {}; }
+  if (!/^[A-Za-z0-9._-]+$/u.test(value)) { return {}; }
+  return { code: value };
 }
 
 export type ContactResult =
@@ -391,6 +510,9 @@ export const SHEET_TEXT = {
   requestFailed: 'Не удалось отправить номер. Попробуйте ещё раз чуть позже.',
   requestSent: 'Номер подтверждён. Закрываем шторку…',
   requestUnsupported: 'Подтверждение через шторку сейчас недоступно. Вернитесь в чат — там номер можно отправить одним касанием.',
+  requestNoLaunch: 'Мессенджер не передал данные запуска. Закройте шторку и откройте её заново кнопкой в чате — номер можно отправить и прямо в чате.',
+  requestResolving: 'Определяем подключение…',
+  vkDiagTitle: 'Диагностика VK',
   notFoundTitle: 'Страница не найдена',
   notFoundText: 'По этой ссылке ничего нет. Вернитесь в чат и нажмите кнопку ещё раз.',
 } as const;

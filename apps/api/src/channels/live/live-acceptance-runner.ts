@@ -907,6 +907,15 @@ if (isDirectCliInvocation(import.meta.url, process.argv[1])) {
       await pool.end();
     }
   } catch (error) {
+    // Причина стартового отказа иначе теряется полностью: `SafeLogger` намеренно
+    // не пишет произвольные сообщения (они могут содержать секреты). Но без
+    // причины `startup_failed` не разобрать, поэтому под явным флагом выводится
+    // ОГРАНИЧЕННЫЙ дескриптор: имя ошибки и первые 300 символов сообщения.
+    if (process.env['FIXLEVELUP_DEBUG_STARTUP'] === '1') {
+      const name = error instanceof Error ? error.name : 'unknown';
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`[startup] ${name}: ${message.slice(0, 300)}\n`);
+    }
     logger.event(error instanceof ProcessAdmissionError ? 'admission_denied' : 'startup_failed');
     if (process.connected && typeof process.disconnect === 'function') {
       process.disconnect();

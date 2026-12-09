@@ -186,6 +186,17 @@ export interface MaxAdapterConfig {
   readonly allowedCdnHostSuffixes: readonly string[];
   readonly webPublicOrigin: string;
   readonly miniappOrigin: string;
+  /**
+   * Username бота (`se15281630_bot`) для кнопок `open_app`.
+   *
+   * Живая проверка MAX Bot API 08.12.2026 (`Q21`): `web_app` принимает ТОЛЬКО
+   * имя бота. URL вида `https://app.fixlevelup.ru/max/request` отвергается с
+   * `404 not.found` (`Link not found with pk = LinkPK{name='…', space=TAMTAM}`),
+   * числовой `contact_id` — тоже. При заданном `botUsername` кнопки уходят как
+   * `web_app: <username>` + `payload`, который платформа отдаёт шторке как
+   * `initData.start_param`. Без него сохраняется прежнее поведение с URL.
+   */
+  readonly botUsername?: string | undefined;
   readonly sendTimeoutMs: number;
   readonly downloadTimeoutMs: number;
   readonly maxDownloadBytes: number;

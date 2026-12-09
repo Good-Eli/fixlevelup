@@ -108,11 +108,32 @@ function assertValidHttpsButtonUrl(rawUrl: string): string {
   return rawUrl;
 }
 
+/**
+ * `open_app.payload` для MAX — строгий формат платформы, а не произвольная строка.
+ *
+ * Живая проверка 08.12.2026 (`Q21`): MAX принимает `payload` только из
+ * `[A-Za-z0-9_-]` и отвергает `ui=…&c=…` с `400 proto.payload`
+ * («Field 'payload' does not match required pattern»). Рабочий формат —
+ * `ui_<token>_c_<uuid>` либо `c_<uuid>`; платформа отдаёт его шторке как
+ * `initData.start_param`.
+ */
+function sheetPayloadOf(sheetUrl: string): string {
+  const parsed = new URL(assertValidHttpsButtonUrl(sheetUrl));
+  const params = new URLSearchParams(parsed.hash.replace(/^#/u, ''));
+  const connectionId = params.get('c');
+  if (connectionId === null || connectionId.length === 0) { throw new TypographyError('UNSAFE_LINK'); }
+  const actionToken = params.get('ui');
+  const payload = actionToken === null ? `c_${connectionId}` : `ui_${actionToken}_c_${connectionId}`;
+  if (!/^[A-Za-z0-9_-]{1,128}$/u.test(payload)) { throw new TypographyError('UNSAFE_LINK'); }
+  return payload;
+}
+
 function mapMaxButton(
   button: LivingCardButton,
   positiveBudget: { used: boolean },
   degradedCopyLines: string[],
   maxCallbackDataBytes: number,
+  botUsername?: string,
 ): MaxInlineButton | null {
   const label = assertValidButtonLabel(button.label);
   switch (button.kind) {
@@ -133,6 +154,29 @@ function mapMaxButton(
         text: label,
       };
     case 'MINI_APP_FILES':
+      // Q21 (проверено на живом MAX Bot API 08.12.2026): `web_app` принимает
+      // ТОЛЬКО username бота. URL шторки отвергается с `404 not.found`
+      // (`Link not found ... space=TAMTAM`), числовой `contact_id` — тоже.
+      //
+      // Уточнение Q21 (09.12.2026): `payload` кнопки `open_app` до мини-приложения
+      // НЕ доходит. По документации `start_param` — это «значение, переданное в
+      // мини-приложение через query-параметр `https://max.ru/?startapp=…`»
+      // (https://dev.max.ru/docs/webapps/bridge), то есть единственный
+      // документированный канал — диплинк. Живой прогон подтвердил: WebView
+      // открывал `/max/app` без `WebAppStartParam` и без `start_param` в
+      // `initData`, поэтому шторка не знала `connectionId`.
+      //
+      // Поэтому при заданном `botUsername` уходит ССЫЛКА на диплинк
+      // `https://max.ru/<bot>?startapp=<payload>`. Клиент MAX открывает такие
+      // ссылки внутри себя, и параметры приезжают штатно.
+      if (botUsername !== undefined) {
+        const payload = sheetPayloadOf(button.sheetUrl);
+        return {
+          type: 'link',
+          text: label,
+          url: `https://max.ru/${encodeURIComponent(botUsername)}?startapp=${payload}`,
+        };
+      }
       return {
         type: 'open_app',
         text: label,
@@ -166,7 +210,11 @@ export interface RenderedMaxLivingCard {
 export function renderMaxLivingCardPayload(
   screen: LivingCardScreen,
   caps: LivingCardCapabilities = MAX_CAPABILITIES,
-  options?: { readonly notify?: boolean | undefined },
+  options?: {
+    readonly notify?: boolean | undefined;
+    /** Username бота для `open_app`; при заданном значении см. `MaxAdapterConfig.botUsername`. */
+    readonly botUsername?: string | undefined;
+  },
 ): RenderedMaxLivingCard {
   const lines: string[] = [];
   lines.push(renderMaxTitle(screen.title));
@@ -207,7 +255,8 @@ export function renderMaxLivingCardPayload(
       if (button.kind !== 'COPY_TEXT' && caps.maxTotalButtons !== null && totalButtons >= caps.maxTotalButtons) {
         throw new TypographyError('TOO_LONG');
       }
-      const mapped = mapMaxButton(button, positiveBudget, degradedCopyLines, caps.maxCallbackDataBytes);
+      const mapped = mapMaxButton(button, positiveBudget, degradedCopyLines, caps.maxCallbackDataBytes,
+        options?.botUsername);
       if (mapped !== null) {
         mappedRow.push(mapped);
         totalButtons += 1;

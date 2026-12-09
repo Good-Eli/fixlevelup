@@ -21,7 +21,9 @@ import {
   MaxTimestampError,
   parseMaxBotTimestampMs,
   parseMaxJsonLossless,
+  parseMaxMiniAppTimestamp,
   parseMaxMiniAppUnixSeconds,
+  type MaxMiniAppTimestamp,
 } from './max.int64-json.js';
 import { MAX_PROVIDER, type MaxContactAttachment } from './max.types.js';
 
@@ -420,24 +422,52 @@ export function createMaxMiniAppContactVerifier(
         const futureSkewSec = options?.futureSkewSec ?? DEFAULT_MINIAPP_FUTURE_SKEW_SEC;
         const nowMs = effectiveNow ? effectiveNow().getTime() : Date.now();
 
-        let contactAuthDateSec: number;
+        // Локальная привязка: сужение `input.contact` не переживает замыкание ниже.
+        const contact = input.contact;
+        let contactAuthDate: MaxMiniAppTimestamp;
         try {
-          contactAuthDateSec = parseMaxMiniAppUnixSeconds(input.contact.authDate);
+          contactAuthDate = parseMaxMiniAppTimestamp(contact.authDate);
         } catch {
           throw new MaxProofError('CHANNEL_PROOF_REQUIRED');
         }
+        const contactAuthDateSec = contactAuthDate.seconds;
 
-        if (!HEX_SHA256.test(input.contact.hash)) {
+        if (!HEX_SHA256.test(contact.hash)) {
           throw new MaxProofError('CHANNEL_PROOF_REQUIRED');
         }
         // Сначала проверяем криптоподпись контакта до проверки окна времени и нормализации телефона,
         // чтобы поддельный контакт всегда отклонялся как CHANNEL_PROOF_REQUIRED (422), а не 401.
-        const phoneDigits = input.contact.phone.trim().replace(/^\+/, '');
-        const checkString = `authDate=${String(contactAuthDateSec)}\nphone=${phoneDigits}\nuserId=${verifiedInit.userId}`;
-        const expectedContactHash = createHmac('sha256', verifiedInit.secretKey)
-          .update(checkString, 'utf8')
-          .digest('hex');
-        if (!timingSafeEqualUtf8(expectedContactHash.toLowerCase(), input.contact.hash.toLowerCase())) {
+        //
+        // `authDate` подписывается КЛИЕНТОМ, и подпись считается над тем значением,
+        // которое он отправил. Живой прогон 09.12.2026 показал, что клиент MAX
+        // присылает миллисекунды (13 цифр), тогда как в `WebAppData` то же поле —
+        // секунды. Поэтому проверяются оба представления ОДНОГО И ТОГО ЖЕ момента
+        // времени: это не ослабление проверки — секрет бота по-прежнему нужен, —
+        // а допуск двух канонических записей одного значения.
+        //
+        // КЛЮЧ ПОДПИСИ ДРУГОЙ, ЧЕМ У `initData`. Документация MAX
+        // (https://dev.max.ru/docs/webapps/bridge, «Проверка номера телефона»)
+        // задаёт `HMAC_SHA256(authDate + phone + userId, botToken)`, то есть
+        // токен бота как ключ НАПРЯМУЮ. Для `initData` ключ производный:
+        // `HMAC_SHA256("WebAppData", accessToken)`. Перепутать их — значит
+        // отклонять любой честный контакт с `422 CHANNEL_PROOF_REQUIRED`, что и
+        // наблюдалось в живом прогоне.
+        const phoneDigits = contact.phone.trim().replace(/^\+/, '');
+        const authDateCandidates = [contactAuthDate.raw, String(contactAuthDateSec)]
+          .filter((value, index, all) => all.indexOf(value) === index);
+        // Первым идёт документированный ключ; производный оставлен вторым, чтобы
+        // не сломать уже выпущенные доказательства, если клиент считал иначе.
+        const hmacKeys = [Buffer.from(material.accessToken, 'utf8'), verifiedInit.secretKey];
+        const hmacVerified = authDateCandidates.some((authDateText) => {
+          const checkString = `authDate=${authDateText}\nphone=${phoneDigits}\nuserId=${verifiedInit.userId}`;
+          return hmacKeys.some((key) => {
+            const expectedContactHash = createHmac('sha256', key)
+              .update(checkString, 'utf8')
+              .digest('hex');
+            return timingSafeEqualUtf8(expectedContactHash.toLowerCase(), contact.hash.toLowerCase());
+          });
+        });
+        if (!hmacVerified) {
           throw new MaxProofError('CHANNEL_PROOF_REQUIRED');
         }
 

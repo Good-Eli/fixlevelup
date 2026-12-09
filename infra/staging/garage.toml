@@ -1,0 +1,35 @@
+# P07 staging — Garage (S3) single node.
+#
+# Differences from infra/linux-integration/garage.toml, and why:
+#   * the S3 API binds 0.0.0.0 INSIDE the container so the published
+#     `127.0.0.1:3900` mapping reaches it (the integration contour shares one
+#     network namespace instead and can stay on loopback);
+#   * only the S3 API is published to the host loopback. RPC (3901) and admin
+#     (3903) stay container-internal: the operator drives Garage through
+#     `docker compose exec garage /garage ...`, never over TCP.
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+db_engine = "sqlite"
+metadata_fsync = true
+data_fsync = true
+replication_factor = 1
+consistency_mode = "consistent"
+
+rpc_bind_addr = "0.0.0.0:3901"
+
+[s3_api]
+# `ru-central1` is NOT a taste choice: the cloud-witness config keeps the region
+# as the literal `CLOUD_WITNESS_REGION = 'ru-central1'`
+# (apps/api/src/infrastructure/cloud-witness/config.ts:33) and only the ENDPOINT
+# and credentials are overridable for the T contour. With any other value Garage
+# rejects the AWS4 signature scope:
+#   Authorization header malformed, unexpected scope:
+#   '.../ru-central1/s3/aws4_request', expected: '.../garage/s3/aws4_request'
+s3_region = "ru-central1"
+api_bind_addr = "0.0.0.0:3900"
+public_endpoint = "http://127.0.0.1:3900"
+public_endpoint_path_style = true
+
+[admin]
+api_bind_addr = "0.0.0.0:3903"
+metrics_require_token = true

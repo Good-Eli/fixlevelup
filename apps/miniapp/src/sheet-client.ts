@@ -9,9 +9,10 @@
  */
 import {
   bootstrapUrl, claimSecretHeaders, claimsUrl, contentUrl, decodeBootstrap, decodeClaim, decodeContactResult,
-  initDataHeader, maxContactUrl, releaseBody, releaseUrl, requestHandleHeaders, sheetHeaders,
+  decodeLaunchContext, initDataHeader, maxContactUrl, maxContextUrl, releaseBody, releaseUrl,
+  requestHandleHeaders, sheetHeaders,
   type ContactPayload, type ContactResult, type FileClaim, type ReleaseReason, type SheetBootstrap, type SheetFile,
-  type SheetProvider,
+  type SheetLaunchContext, type SheetProvider,
 } from './sheet-protocol.js';
 
 export interface SheetResponse {
@@ -225,6 +226,26 @@ export interface ContactSubmission {
 }
 
 /** `POST /api/v1/channels/max/miniapp/contact/:connectionId` (резерв `MAX_MINIAPP_CONTACT`). */
+/**
+ * `POST /api/v1/channels/max/miniapp/context` — определить подключение по `initData`.
+ *
+ * Возвращает `null` при любом отказе: шторка в этом случае показывает «вернитесь
+ * в чат». Никаких догадок — только то, что подтвердил сервер.
+ */
+export async function resolveMaxLaunchContext(fetchImpl: SheetFetch, initData: string,
+  signal?: AbortSignal): Promise<SheetLaunchContext | null> {
+  const init = jsonInit('POST', { Accept: 'application/json', [initDataHeader('max')]: initData },
+    { initData }, signal);
+  let response: SheetResponse;
+  try {
+    response = await fetchImpl(maxContextUrl(), init);
+  } catch {
+    return null;
+  }
+  const body: unknown = await response.json().catch(() => null);
+  return decodeLaunchContext(body, response.status);
+}
+
 export async function submitMaxContact(fetchImpl: SheetFetch, context: SheetContext,
   payload: ContactPayload, signal?: AbortSignal): Promise<ContactResult> {
   const submission: ContactSubmission = { authDate: payload.authDate, phone: payload.phone, hash: payload.hash };

@@ -2,19 +2,23 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { ESLint } from 'eslint';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App.js';
 import { MiniAppShell } from '../src/shell.js';
 import {
-  SHEET_TEXT, decodeContactResult, initDataHeader, parseContactFragment, parseSheetFragment, readContactOutcome,
-  resolveSheetRoute,
+  SHEET_TEXT, decodeContactResult, decodeLaunchContext, initDataHeader, parseContactFragment, parseSheetFragment,
+  readContactOutcome, resolveSheetRoute,
 } from '../src/sheet-protocol.js';
 import {
-  closePlatformSheet, loadSheetBridge, platformBridge, readInitData, readPlatformTheme, readyPlatformSheet,
-  requestPlatformContact,
+  closePlatformSheet, loadSheetBridge, platformBridge, readInitData, readPlatformTheme, readStartParam,
+  readyPlatformSheet, requestPlatformContact, startParamFrom, startParamToFragment,
 } from '../src/webapp.js';
 import { installSheetLifecycle } from '../src/sheet-events.js';
 import { fetchPhoto, submitMaxContact } from '../src/sheet-client.js';
+import {
+  describeVkPhoneResult, detectVkTransport, readVkClientVersionResult, readVkPhoneFailure, readVkPhoneResult,
+  requestVkClientVersion, requestVkPhoneNumber,
+} from '../src/vk-bridge.js';
 
 const root = resolve(import.meta.dirname, '../../..');
 const appRoot = resolve(root, 'apps/miniapp');
@@ -108,7 +112,11 @@ describe('Mini App foundation', () => {
     expect(readContactOutcome({ code: 'client.request_phone.user_refused_provide_phone_number' }))
       .toEqual({ kind: 'REFUSED' });
     expect(readContactOutcome({ error: { code: 'client.request_phone.request_error' } }))
-      .toEqual({ kind: 'FAILED' });
+      .toMatchObject({ kind: 'FAILED' });
+    // Код клиента сохраняется для диагностики на экране: без него не отличить
+    // «сбой сети» от «клиент не поддерживает запрос».
+    expect(readContactOutcome({ error: { code: 'client.request_phone.request_error' } }))
+      .toEqual({ kind: 'FAILED', code: 'client.request_phone.request_error' });
     expect(readyPlatformSheet('max')).toBe(false);
     expect(SHEET_TEXT.requestSending).toBe('Отправляем номер…');
     expect(decodeContactResult({}, 200)).toEqual({ kind: 'SENT' });
@@ -304,5 +312,338 @@ describe('Mini App foundation', () => {
       expect(text.charCodeAt(0), path).not.toBe(0xfeff);
       expect(text.endsWith('\n'), path).toBe(true);
     }
+  });
+});
+
+describe('P07-MAX · Q21 · доставка стартового параметра шторки', () => {
+  const CONNECTION = 'd04079e5-c8b0-408c-b30a-56eeeb0c4a2a';
+
+  // Живая проверка 09.12.2026: MAX открывает `/max/app?WebAppStartParam=c_<uuid>`
+  // в WebView (`Mozilla/5.0 (Linux; Android 10; K; wv)`). `initData` в этот
+  // момент может быть ещё не готов, поэтому GET-параметр — не резерв, а
+  // основной канал на первом кадре.
+  it('читает WebAppStartParam из query, когда initData недоступна', () => {
+    expect(readStartParam('max', `?WebAppStartParam=c_${CONNECTION}`)).toBe(`c_${CONNECTION}`);
+  });
+
+  it('принимает оба формата платформы из query', () => {
+    const token = 'A'.repeat(22);
+    expect(readStartParam('max', `?WebAppStartParam=ui_${token}_c_${CONNECTION}`))
+      .toBe(`ui_${token}_c_${CONNECTION}`);
+  });
+
+  it('не расширяет допустимый набор символов', () => {
+    // `payload` кнопки ограничен `[A-Za-z0-9_-]`; всё остальное — не наш параметр.
+    expect(readStartParam('max', '?WebAppStartParam=c%3Cscript%3E')).toBeNull();
+    expect(readStartParam('max', '?WebAppStartParam=')).toBeNull();
+    expect(readStartParam('max', `?WebAppStartParam=${'a'.repeat(201)}`)).toBeNull();
+    expect(readStartParam('max', '?Other=x')).toBeNull();
+  });
+
+  it('переводит параметр в тот же фрагмент, что разбирает протокол шторки', () => {
+    const startParam = readStartParam('max', `?WebAppStartParam=c_${CONNECTION}`);
+    expect(startParam).not.toBeNull();
+    const fragment = parseContactFragment(`#${startParamToFragment(startParam ?? '')}`, '');
+    expect(fragment.ok).toBe(true);
+    expect(fragment.ok ? fragment.connectionId : '').toBe(CONNECTION);
+  });
+
+  // Реальный дефект 09.12.2026 (веб-клиент и Android WebView): MAX кладёт
+  // `initData` в ХЭШ адреса (`#WebAppData=…`). Проверка «хэш пуст» давала
+  // `false`, стартовый параметр не читался вовсе, и шторка показывала
+  // «Подтверждение через шторку сейчас недоступно», не сделав ни одного
+  // сетевого запроса.
+  it('читает start_param из initData, даже когда хэш занят WebAppData', () => {
+    const initData = `query_id=AAH1&user=%7B%22id%22%3A1%7D&start_param=c_${CONNECTION}&auth_date=1796800000`;
+    const hash = `#WebAppData=${encodeURIComponent(initData)}`;
+    expect(hash.length).toBeGreaterThan(0);
+
+    // Фрагмент адреса параметров шторки не несёт — разбор обязан отказать.
+    expect(parseContactFragment(hash, '').ok).toBe(false);
+
+    // А стартовый параметр из той же строки запуска — обязан дать connectionId.
+    const startParam = startParamFrom(initData, '');
+    expect(startParam).toBe(`c_${CONNECTION}`);
+    const fragment = parseContactFragment(`#${startParamToFragment(startParam ?? '')}`, '');
+    expect(fragment.ok).toBe(true);
+    expect(fragment.ok ? fragment.connectionId : '').toBe(CONNECTION);
+  });
+
+  it('не зависит от глобалов: разбирает переданную строку запуска', () => {
+    // Компоненты шторок принимают `initData` инъекцией; разбор не должен
+    // требовать `window.WebApp`, иначе тест и продакшн расходятся.
+    expect(startParamFrom(null, '')).toBeNull();
+    expect(startParamFrom('', '')).toBeNull();
+    expect(startParamFrom(`start_param=ui_${'B'.repeat(22)}_c_${CONNECTION}`, ''))
+      .toBe(`ui_${'B'.repeat(22)}_c_${CONNECTION}`);
+  });
+});
+
+describe('P07-MAX · определение подключения по initData (вход из кнопки бота)', () => {
+  const CONNECTION = 'd04079e5-c8b0-408c-b30a-56eeeb0c4a2a';
+
+  // Живая проверка 09.12.2026: у бота MAX есть СВОЯ кнопка запуска мини-приложения,
+  // она открывает `/max/app` без `?startapp=`. `query` пуст, `start_param` в
+  // `initData` нет, но `initData` подписан токеном бота — подключение определяется
+  // на сервере.
+  it('разбирает успешный ответ и приводит UUID к нижнему регистру', () => {
+    const decoded = decodeLaunchContext(
+      { ok: true, connectionId: CONNECTION.toUpperCase(), subject: '17393729' },
+      200,
+    );
+    expect(decoded).toEqual({ connectionId: CONNECTION, subject: '17393729' });
+  });
+
+  it('принимает конверт data и терпит отсутствие subject', () => {
+    expect(decodeLaunchContext({ data: { connectionId: CONNECTION } }, 200))
+      .toEqual({ connectionId: CONNECTION, subject: '' });
+  });
+
+  it('отказывает на любой не-200 и на невалидный UUID', () => {
+    expect(decodeLaunchContext({ ok: true, connectionId: CONNECTION }, 404)).toBeNull();
+    expect(decodeLaunchContext({ ok: true, connectionId: CONNECTION }, 401)).toBeNull();
+    expect(decodeLaunchContext({ ok: true, connectionId: 'not-a-uuid' }, 200)).toBeNull();
+    expect(decodeLaunchContext({ ok: true }, 200)).toBeNull();
+    expect(decodeLaunchContext(null, 200)).toBeNull();
+  });
+
+  it('не доверяет клиенту: подключение приходит только из ответа сервера', () => {
+    // Даже если в теле окажется лишнее, разбор берёт ровно `connectionId`.
+    const decoded = decodeLaunchContext(
+      { ok: true, connectionId: CONNECTION, connection_id: 'evil', extra: 'x' },
+      200,
+    );
+    expect(decoded?.connectionId).toBe(CONNECTION);
+  });
+});
+
+describe('P07-VK · Q22 · разбор ответа VKWebAppGetPhoneNumber', () => {
+  // VK-L5 требует зафиксировать имена полей на 4 платформах: `is_verified` на
+  // iOS/Android против `isValid` на Web/`m.vk.ru`. Подпись `sign` НЕ покрывает
+  // этот булев признак, поэтому оба имени сохраняются как есть.
+  it('принимает оба имени признака верификации', () => {
+    const ios = readVkPhoneResult({
+      phone_number: '79001234567', sign: 'A'.repeat(43), is_verified: true,
+    });
+    expect(ios).toEqual({
+      phoneNumber: '79001234567', sign: 'A'.repeat(43), isVerified: true, isValid: null,
+    });
+
+    const web = readVkPhoneResult({
+      phone_number: '79001234567', sign: 'A'.repeat(43), isValid: true,
+    });
+    expect(web).toEqual({
+      phoneNumber: '79001234567', sign: 'A'.repeat(43), isVerified: null, isValid: true,
+    });
+  });
+
+  it('требует номер и подпись: без них результата нет', () => {
+    expect(readVkPhoneResult({ phone_number: '79001234567' })).toBeNull();
+    expect(readVkPhoneResult({ sign: 'A'.repeat(43) })).toBeNull();
+    expect(readVkPhoneResult({ phone_number: '', sign: 'A'.repeat(43) })).toBeNull();
+    expect(readVkPhoneResult(null)).toBeNull();
+    expect(readVkPhoneResult('string')).toBeNull();
+  });
+
+  it('разбирает код ошибки и не пропускает мусор в текст', () => {
+    expect(readVkPhoneFailure({ error_data: { error_code: 4, error_reason: 'User denied' } })).toBe('4');
+    expect(readVkPhoneFailure({ error_data: { error_reason: 'user_denied' } })).toBe('user_denied');
+    expect(readVkPhoneFailure({ error_data: { error_reason: 'плохой <script>' } })).toBe('unknown');
+    expect(readVkPhoneFailure(null)).toBe('unknown');
+  });
+
+  it('описывает форму ответа БЕЗ значений: только имена и типы', () => {
+    const shape = describeVkPhoneResult({
+      phone_number: '79001234567', sign: 'A'.repeat(43), is_verified: true,
+    });
+    expect(shape?.fields).toEqual([
+      'phone_number: string(11)', 'sign: string(43)', 'is_verified: boolean',
+    ]);
+    expect(shape?.hasSign).toBe(true);
+    expect(shape?.hasIsVerified).toBe(true);
+    expect(shape?.hasIsValid).toBe(false);
+    expect(shape?.phoneLength).toBe(11);
+    // Ни номер, ни подпись не попадают в описание.
+    expect(JSON.stringify(shape)).not.toContain('79001234567');
+    expect(JSON.stringify(shape)).not.toContain('A'.repeat(43));
+  });
+
+  it('маршрут /vk/diag разрешён и не конфликтует со шторками', () => {
+    expect(resolveSheetRoute('/vk/diag')).toEqual({ kind: 'VK_DIAG' });
+    expect(resolveSheetRoute('/vk/diag/')).toEqual({ kind: 'VK_DIAG' });
+    expect(resolveSheetRoute('/vk/files')).toEqual({ kind: 'FILES', provider: 'vk' });
+  });
+
+  it('адрес из настроек VK Mini App отдаёт экран, а не «не найдено»', () => {
+    expect(resolveSheetRoute('/vk/app')).toEqual({ kind: 'VK_DIAG' });
+    expect(resolveSheetRoute('/vk/app/')).toEqual({ kind: 'VK_DIAG' });
+    // `/vk/request` зарезервирован под настоящий экран заявки Среза 2
+    // (`P07-VK-ACTIVE`), поэтому диагностикой он намеренно НЕ становится.
+    expect(resolveSheetRoute('/vk/request')).toEqual({ kind: 'UNKNOWN' });
+    // Посторонние пути по-прежнему не открываются.
+    expect(resolveSheetRoute('/vk/anything')).toEqual({ kind: 'UNKNOWN' });
+  });
+});
+
+describe('P07-VK · Q22 · транспорт моста и получение ответа на телефоне', () => {
+  interface FakeBridgeWindow {
+    readonly listeners: Map<string, ((event: unknown) => void)[]>;
+    parent?: unknown;
+    AndroidBridge?: unknown;
+    webkit?: unknown;
+    addEventListener: (type: string, listener: (event: unknown) => void) => void;
+    removeEventListener: (type: string, listener: (event: unknown) => void) => void;
+  }
+
+  function makeWindow(): FakeBridgeWindow {
+    const listeners = new Map<string, ((event: unknown) => void)[]>();
+    const win: FakeBridgeWindow = {
+      listeners,
+      addEventListener: (type, listener) => {
+        const list = listeners.get(type) ?? [];
+        list.push(listener);
+        listeners.set(type, list);
+      },
+      removeEventListener: (type, listener) => {
+        const list = listeners.get(type) ?? [];
+        listeners.set(type, list.filter((item) => item !== listener));
+      },
+    };
+    win.parent = win;
+    return win;
+  }
+
+  function emit(win: FakeBridgeWindow, type: string, event: unknown): void {
+    for (const listener of win.listeners.get(type) ?? []) { listener(event); }
+  }
+
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('определяет транспорт по тем же правилам, что официальный vk-bridge', () => {
+    const android = makeWindow();
+    android.AndroidBridge = { VKWebAppInit: () => undefined };
+    vi.stubGlobal('window', android);
+    expect(detectVkTransport()).toBe('android');
+
+    const ios = makeWindow();
+    ios.webkit = { messageHandlers: { VKWebAppClose: { postMessage: () => undefined } } };
+    vi.stubGlobal('window', ios);
+    expect(detectVkTransport()).toBe('ios');
+
+    const web = makeWindow();
+    vi.stubGlobal('window', web);
+    expect(detectVkTransport()).toBe('web');
+  });
+
+  it('на Android шлёт через AndroidBridge и ловит ответ в VKWebAppEvent', async () => {
+    // Регрессия: раньше слушали только `message`, поэтому нативный клиент
+    // подтверждал номер, а шторка «отваливалась по таймауту».
+    const win = makeWindow();
+    const sent: string[] = [];
+    win.AndroidBridge = {
+      VKWebAppGetPhoneNumber: (arg: string) => { sent.push(arg); },
+    };
+    vi.stubGlobal('window', win);
+
+    const pending = requestVkPhoneNumber();
+    expect(sent).toEqual(['{}']);
+    expect(detectVkTransport()).toBe('android');
+
+    // Нативные клиенты присылают DOM-событие с `detail`, а не `data`.
+    emit(win, 'VKWebAppEvent', {
+      detail: {
+        type: 'VKWebAppGetPhoneNumberResult',
+        data: { phone_number: '79001234567', sign: 'S'.repeat(43), is_verified: true },
+      },
+    });
+    await expect(pending).resolves.toEqual({
+      kind: 'OK',
+      result: { phoneNumber: '79001234567', sign: 'S'.repeat(43), isVerified: true, isValid: null },
+    });
+  });
+
+  it('в web шлёт в parent.postMessage и ловит ответ в message', async () => {
+    const win = makeWindow();
+    const posted: unknown[] = [];
+    win.parent = { postMessage: (message: unknown) => { posted.push(message); } };
+    vi.stubGlobal('window', win);
+
+    const pending = requestVkPhoneNumber();
+    expect(posted).toEqual([{ handler: 'VKWebAppGetPhoneNumber', params: {}, type: 'vk-connect' }]);
+
+    emit(win, 'message', {
+      data: {
+        type: 'VKWebAppGetPhoneNumberResult',
+        data: { phone_number: '79001234567', sign: 'S'.repeat(43), isValid: true },
+      },
+    });
+    await expect(pending).resolves.toEqual({
+      kind: 'OK',
+      result: { phoneNumber: '79001234567', sign: 'S'.repeat(43), isVerified: null, isValid: true },
+    });
+  });
+
+  it('различает отказ пользователя и не зависает на чужом событии', async () => {
+    const win = makeWindow();
+    win.AndroidBridge = { VKWebAppGetPhoneNumber: () => undefined };
+    vi.stubGlobal('window', win);
+
+    const pending = requestVkPhoneNumber();
+    // Посторонние события игнорируются, ответ приходит следующим.
+    emit(win, 'VKWebAppEvent', { detail: { type: 'VKWebAppInit', data: {} } });
+    emit(win, 'VKWebAppEvent', {
+      detail: { type: 'VKWebAppGetPhoneNumberFailed', data: { error_data: { error_code: 4 } } },
+    });
+    await expect(pending).resolves.toEqual({ kind: 'FAILED', code: '4' });
+  });
+
+  /**
+   * `VKWebAppGetClientVersion` — реальная версия клиента для отчёта `VK-L5`.
+   *
+   * Раньше версия бралась из `window.VKWebApp.version`, которого в вебе нет
+   * (получалось `unmeasured`). Этот метод входит в список поддерживаемых мостом.
+   */
+  it('разбирает версию клиента и требует оба поля', () => {
+    expect(readVkClientVersionResult({ platform: 'mobile_android', version: '26.19.2' }))
+      .toEqual({ platform: 'mobile_android', version: '26.19.2' });
+    expect(readVkClientVersionResult({ platform: 'mobile_android' })).toBeNull();
+    expect(readVkClientVersionResult({ version: '26.19.2' })).toBeNull();
+    expect(readVkClientVersionResult(null)).toBeNull();
+  });
+
+  it('вызывает GetClientVersion и ловит ответ в VKWebAppEvent', async () => {
+    const win = makeWindow();
+    const sent: string[] = [];
+    win.AndroidBridge = { VKWebAppGetClientVersion: (arg: string) => { sent.push(arg); } };
+    vi.stubGlobal('window', win);
+
+    const pending = requestVkClientVersion();
+    expect(sent).toEqual(['{}']);
+    emit(win, 'VKWebAppEvent', {
+      detail: { type: 'VKWebAppGetClientVersionResult', data: { platform: 'mobile_android', version: '26.19.2' } },
+    });
+    await expect(pending).resolves.toEqual({
+      kind: 'OK',
+      result: { platform: 'mobile_android', version: '26.19.2' },
+    });
+  });
+
+  /**
+   * Регрессия: раньше запрос уходил «веером» во все каналы. На нативном клиенте
+   * `window.parent === window`, поэтому `parent.postMessage` срабатывал всегда,
+   * запрос уходил в никуда, и неизвестный клиенту метод висел до таймаута.
+   * Теперь отправка идёт строго через канал своего транспорта.
+   */
+  it('не отправляет запрос, если канала транспорта нет — без ожидания таймаута', async () => {
+    const win = makeWindow();
+    // Android определён, но метода в мосте нет.
+    win.AndroidBridge = { VKWebAppInit: () => undefined };
+    const posted: unknown[] = [];
+    win.parent = { postMessage: (message: unknown) => { posted.push(message); } };
+    vi.stubGlobal('window', win);
+
+    await expect(requestVkClientVersion()).resolves.toEqual({ kind: 'UNSUPPORTED' });
+    // И ничего не улетело в parent — иначе запрос ушёл бы в пустоту.
+    expect(posted).toEqual([]);
   });
 });

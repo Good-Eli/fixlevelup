@@ -122,6 +122,25 @@ export interface LivingCardTransportPort {
     readonly platformMsgId: string;
     readonly signal?: AbortSignal | undefined;
   }): Promise<void>;
+  /**
+   * Best-effort удаление устаревшей карточки после перевыпуска. Необязателен:
+   * платформа, у которой удаление своего сообщения недоступно, его не реализует
+   * и сохраняет прежнее поведение «снять клавиатуру и оставить сообщение».
+   *
+   * Зачем: `REISSUE_WITH_CLEANUP` выпускает новый пульт внизу, а старый остаётся
+   * в переписке без кнопок и копится с каждым перевыпуском. Удаление оставляет
+   * ровно одну актуальную карточку.
+   *
+   * Важно: удалить можно только СООБЩЕНИЕ БОТА. Сообщение клиента (например,
+   * пересланный контакт) платформа удалять не даёт.
+   *
+   * Объявлено свойством-функцией, а не методом: вызов отвязан от объекта, и
+   * `this` внутри реализации не используется.
+   */
+  deleteCard?: (input: {
+    readonly platformMsgId: string;
+    readonly signal?: AbortSignal | undefined;
+  }) => Promise<void>;
   /** TG: `reply_markup: { remove_keyboard: true }` после получения контакта. */
   removeReplyKeyboard(input: {
     readonly connectionId: string;
@@ -309,6 +328,17 @@ async function deliver(
     notify,
     signal: transportSignal(LIVING_CARD_TRANSPORT_TIMEOUT_MS, request.signal),
   });
+  // Удаление ПОСЛЕ успешной отправки новой карточки: если оно не удастся,
+  // актуальный пульт уже на месте, а старая карточка просто останется.
+  const deleteStale = deps.transport.deleteCard;
+  if (mode === 'REISSUE_WITH_CLEANUP' && existing !== null && deleteStale !== undefined) {
+    const staleMsgId = existing.platformMsgId;
+    await bestEffort(
+      () => deleteStale({ platformMsgId: staleMsgId,
+        signal: transportSignal(LIVING_CARD_TRANSPORT_TIMEOUT_MS, request.signal) }),
+      deps.onError,
+    );
+  }
   return { platformMsgId: sent.platformMsgId, mode };
 }
 

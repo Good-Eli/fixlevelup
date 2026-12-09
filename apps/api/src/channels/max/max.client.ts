@@ -379,6 +379,30 @@ export class MaxBotApiClient {
     });
   }
 
+  /**
+   * Удаление сообщения бота (`DELETE /messages?message_id=`).
+   *
+   * Проверено на живом MAX Bot API 08.12.2026: своё сообщение удаляется с `200`
+   * `{"success":true}`, а сообщение клиента — `403 access.denied`
+   * («Insufficient permissions to delete message»). Поэтому вызывать только для
+   * карточек, которые отправил сам бот.
+   */
+  async deleteMessage(input: {
+    readonly connectionId: string;
+    readonly accessToken: string;
+    readonly messageId: string;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<void> {
+    const path = `/messages?message_id=${encodeURIComponent(input.messageId)}`;
+    await this.execute({
+      connectionId: input.connectionId,
+      accessToken: input.accessToken,
+      method: 'DELETE',
+      path,
+      signal: input.signal,
+    });
+  }
+
   /** Проверка токена и профиля бота (`GET /me`, P07-MAX-LIVE §1.3). */
   async getMe(input: {
     readonly connectionId: string;
