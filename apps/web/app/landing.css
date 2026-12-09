@@ -1,0 +1,338 @@
+/* Заглушка главной: точная реплика фирменной Lottie-иконки
+   (`info/vk-icons/launch-icon-96x96.json`: 96×96, 60 fps, 144 кадра = 2.4 с).
+   Все проценты ниже — это кадры Lottie, переведённые как `frame / 144 * 100`:
+   t=16 → 11.11%, t=19 → 13.19%, t=22 → 15.28%, t=26 → 18.06%, t=32 → 22.22%,
+   t=34 → 23.61%, t=36 → 25%, t=38 → 26.39%, t=39 → 27.08%, t=44 → 30.56%,
+   t=51 → 35.42%, t=52 → 36.11%, t=56 → 38.89%, t=60 → 41.67%, t=66 → 45.83%,
+   t=70 → 48.61%, t=74 → 51.39%, t=102 → 70.83%, t=104 → 72.22%.
+
+   Палитра из того же файла: стрелка и кольцо #FD6C02 (0.992/0.424/0.008),
+   буква #F2F2F2 (0.95), штрих скорости #FFB038 (1/0.69/0.22),
+   искры #FFF0D9 / #FFB038 / #FD6C02. */
+
+/* Браузерный отступ `body` (8px) плюс `min-height: 100vh` давали вертикальную
+   полосу прокрутки на пустом месте. Правило привязано к `:has(.landing)`, чтобы
+   не менять раскладку остальных страниц (`/channels`, `/client`, `/crm`, `/staff`),
+   которые рассчитывают на собственные отступы.
+
+   `overflow` здесь НЕ отключается: на узком экране с крупным системным шрифтом
+   контент обязан оставаться доступным, а лишний скролл убирает точная высота
+   (`100dvh` + `box-sizing: border-box`), а не обрезка. */
+html:has(.landing),
+body:has(.landing) {
+  margin: 0;
+  padding: 0;
+  background: #0b0b0d;
+}
+
+.landing {
+  --brand: #fd6c02;
+  --brand-soft: #ffb038;
+  --ink: #f4f6f7;
+  --ink-dim: #a7b1b6;
+  --stage: #0b0b0d;
+
+  box-sizing: border-box;
+  /* `100dvh` вместо `100vh`: на мобильных `vh` считается по максимальной высоте
+     с учётом адресной строки, из-за чего появлялся лишний скролл. */
+  min-height: 100vh;
+  min-height: 100dvh;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(1.5rem, 4vw, 2.5rem);
+  padding: clamp(2rem, 6vw, 4rem) 1.25rem;
+  color: var(--ink);
+  text-align: center;
+  font: 1rem/1.6 system-ui, -apple-system, 'Segoe UI', sans-serif;
+  background:
+    radial-gradient(ellipse 62% 46% at 50% 34%, rgba(253, 108, 2, 0.14), transparent 70%),
+    radial-gradient(ellipse 44% 32% at 50% 6%, rgba(255, 176, 56, 0.09), transparent 72%),
+    var(--stage);
+}
+
+/* ------------------------------------------------------------------ сцена */
+
+.landing .stage {
+  position: relative;
+  width: clamp(168px, 28vw, 232px);
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+}
+
+/* Мягкое оранжевое свечение за логотипом — не часть Lottie, только подсветка сцены. */
+.landing .stage::before {
+  content: '';
+  position: absolute;
+  inset: 16%;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(253, 108, 2, 0.26), transparent 68%);
+  filter: blur(16px);
+}
+
+.landing .logo {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+/* Все группы масштабируются и вращаются вокруг собственного центра:
+   у Master он совпадает с центром логотипа, у перекладины и стрелки — со своим. */
+.landing .master,
+.landing .f-bar,
+.landing .arrow,
+.landing .pulse,
+.landing .spark {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+/* Master: «посадка» логотипа — вертикальный отскок, squash/stretch и лёгкий крен. */
+.landing .master {
+  animation: masterSettle 2.4s cubic-bezier(0.33, 0, 0.2, 1) infinite;
+}
+
+/* Средняя перекладина живёт своей жизнью: сжимается по X. */
+.landing .f-bar {
+  animation: barSquash 2.4s cubic-bezier(0.33, 0, 0.2, 1) infinite;
+}
+
+/* Стрелка покачивается поверх Master. */
+.landing .arrow {
+  animation: arrowWobble 2.4s cubic-bezier(0.33, 0, 0.2, 1) infinite;
+}
+
+.landing .arrow-body {
+  fill: var(--brand);
+}
+
+.landing .arrow-trail {
+  fill: none;
+  stroke: var(--brand-soft);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.9;
+}
+
+/* Кольцо: расходится от 62% до 112% и гаснет. */
+.landing .pulse {
+  fill: none;
+  stroke: var(--brand);
+  stroke-width: 1.8;
+  opacity: 0;
+  animation: pulseOut 2.4s cubic-bezier(0.33, 0, 0.5, 1) infinite;
+}
+
+/* Искры: вспыхивают у наконечника и улетают наружу. */
+.landing .spark {
+  opacity: 0;
+}
+
+.landing .spark path {
+  fill: var(--brand);
+}
+
+.landing .spark-1 {
+  animation: sparkOne 2.4s cubic-bezier(0.33, 0, 0.5, 1) infinite;
+}
+
+.landing .spark-2 {
+  animation: sparkTwo 2.4s cubic-bezier(0.33, 0, 0.5, 1) infinite;
+}
+
+.landing .spark-2 path {
+  fill: var(--brand-soft);
+}
+
+.landing .spark-3 {
+  animation: sparkThree 2.4s cubic-bezier(0.33, 0, 0.5, 1) infinite;
+}
+
+.landing .spark-3 path {
+  fill: #fff0d9;
+}
+
+/* --------------------------------------------------------------- текст */
+
+.landing .copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.6rem;
+  max-width: 34rem;
+}
+
+.landing .brand {
+  margin: 0;
+  font-size: clamp(1.55rem, 4.6vw, 2.05rem);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+
+.landing .brand-fix { color: var(--ink); }
+.landing .brand-levelup { color: var(--brand); }
+
+.landing .brand-sub {
+  margin: 0;
+  padding-left: 0.44em;
+  font-size: 0.74rem;
+  letter-spacing: 0.44em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+}
+
+.landing h1 {
+  margin: 0.4rem 0 0;
+  font-size: clamp(1.05rem, 2.6vw, 1.32rem);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.landing .lead {
+  margin: 0;
+  max-width: 30rem;
+  color: var(--ink-dim);
+  font-size: 0.97rem;
+}
+
+.landing .crm-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.65rem;
+  padding: 0.7rem 1.35rem;
+  border-radius: 999px;
+  border: 1px solid rgba(253, 108, 2, 0.45);
+  background: rgba(253, 108, 2, 0.1);
+  color: #ffd7b8;
+  font-weight: 600;
+  font-size: 0.95rem;
+  text-decoration: none;
+  transition: background 160ms ease, border-color 160ms ease, transform 160ms ease;
+}
+
+.landing .crm-link:hover {
+  background: rgba(253, 108, 2, 0.2);
+  border-color: rgba(253, 108, 2, 0.78);
+  transform: translateY(-1px);
+}
+
+.landing .crm-link:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 3px;
+}
+
+.landing .crm-link .chev {
+  font-size: 0.9em;
+  opacity: 0.85;
+}
+
+/* Служебный маркер сборки: видимый, но не мешающий. */
+.landing output[data-testid='web-foundation'] {
+  margin-top: 0.35rem;
+  font: 0.72rem/1 ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  letter-spacing: 0.06em;
+  color: #5d6a70;
+}
+
+/* ------------------------------------------------------------ анимации */
+
+/* Master (кадры 0/16/36/52/66/102/144):
+   позиция 48→50.6→44.8→48.7→47.8→46.4→48, т.е. смещения 0/+2.6/−3.2/+0.7/−0.2/−1.6/0;
+   масштаб 100→104.5/94.5→95.5/105.5→101.8/98.4→100→101.2→100;
+   поворот 0→−2.2°→2.4°→−0.7°→0→0.9°→0. */
+@keyframes masterSettle {
+  0%      { transform: translate(0, 0) rotate(0deg) scale(1, 1); }
+  11.11%  { transform: translate(0, 2.6px) rotate(-2.2deg) scale(1.045, 0.945); }
+  25%     { transform: translate(0, -3.2px) rotate(2.4deg) scale(0.955, 1.055); }
+  36.11%  { transform: translate(0, 0.7px) rotate(-0.7deg) scale(1.018, 0.984); }
+  45.83%  { transform: translate(0, -0.2px) rotate(0deg) scale(1, 1); }
+  70.83%  { transform: translate(0, -1.6px) rotate(0.9deg) scale(1.012, 1.012); }
+  100%    { transform: translate(0, 0) rotate(0deg) scale(1, 1); }
+}
+
+/* F_Bar (кадры 0/19/39/56/70): сжатие по X 100→94→105→99→100. */
+@keyframes barSquash {
+  0%      { transform: translate(0, 0) scale(1, 1); }
+  13.19%  { transform: translate(-1.2px, 0.8px) scale(0.94, 1); }
+  27.08%  { transform: translate(1.4px, -0.8px) scale(1.05, 1); }
+  38.89%  { transform: translate(-0.4px, 0.2px) scale(0.99, 1); }
+  48.61%  { transform: translate(0, 0) scale(1, 1); }
+  100%    { transform: translate(0, 0) scale(1, 1); }
+}
+
+/* Arrow (кадры 0/16/35/51/66/104): поворот −4.2°→3.2°→−0.8°→0→0. */
+@keyframes arrowWobble {
+  0%      { transform: translate(0, 0) rotate(0deg) scale(1); }
+  11.11%  { transform: translate(-2.6px, 2.2px) rotate(-4.2deg) scale(0.955); }
+  24.31%  { transform: translate(3.4px, -3.2px) rotate(3.2deg) scale(1.055); }
+  35.42%  { transform: translate(-0.8px, 0.7px) rotate(-0.8deg) scale(0.988); }
+  45.83%  { transform: translate(0, 0) rotate(0deg) scale(1); }
+  72.22%  { transform: translate(0.8px, -0.7px) rotate(0deg) scale(1); }
+  100%    { transform: translate(0, 0) rotate(0deg) scale(1); }
+}
+
+/* PulseRing (кадры 0/22/34/74): масштаб 62→62→73.5→112, прозрачность 0→0→28%→0. */
+@keyframes pulseOut {
+  0%      { transform: scale(0.62); opacity: 0; }
+  15.28%  { transform: scale(0.62); opacity: 0; }
+  23.61%  { transform: scale(0.735); opacity: 0.28; }
+  51.39%  { transform: scale(1.12); opacity: 0; }
+  100%    { transform: scale(1.12); opacity: 0; }
+}
+
+/* Spark1 (кадры 0/26/32/38/44/60): (84,26)→(91,16), масштаб 0→115→0, поворот до 65°. */
+@keyframes sparkOne {
+  0%      { transform: translate(84px, 26px) rotate(0deg) scale(0); opacity: 0; }
+  18.06%  { transform: translate(84px, 26px) rotate(0deg) scale(0); opacity: 0; }
+  22.22%  { transform: translate(86.4px, 22.9px) rotate(24deg) scale(1.02); opacity: 1; }
+  26.39%  { transform: translate(88px, 20.7px) rotate(37deg) scale(1.15); opacity: 1; }
+  30.56%  { transform: translate(89.6px, 18.5px) rotate(50deg) scale(1.04); opacity: 0.9; }
+  41.67%  { transform: translate(91px, 16px) rotate(65deg) scale(0); opacity: 0; }
+  100%    { transform: translate(91px, 16px) rotate(65deg) scale(0); opacity: 0; }
+}
+
+/* Spark2 (кадры 0/30/36/42/48/64): (80,24)→(77,13). */
+@keyframes sparkTwo {
+  0%      { transform: translate(80px, 24px) rotate(0deg) scale(0); opacity: 0; }
+  20.83%  { transform: translate(80px, 24px) rotate(0deg) scale(0); opacity: 0; }
+  25%     { transform: translate(79.3px, 20.2px) rotate(22deg) scale(1.02); opacity: 1; }
+  29.17%  { transform: translate(78.5px, 16.4px) rotate(35deg) scale(1.15); opacity: 1; }
+  33.33%  { transform: translate(77.8px, 14.6px) rotate(48deg) scale(1.04); opacity: 0.9; }
+  44.44%  { transform: translate(77px, 13px) rotate(62deg) scale(0); opacity: 0; }
+  100%    { transform: translate(77px, 13px) rotate(62deg) scale(0); opacity: 0; }
+}
+
+/* Spark3 (кадры 0/34/40/46/52/68): (86,32)→(93,28). */
+@keyframes sparkThree {
+  0%      { transform: translate(86px, 32px) rotate(0deg) scale(0); opacity: 0; }
+  23.61%  { transform: translate(86px, 32px) rotate(0deg) scale(0); opacity: 0; }
+  27.78%  { transform: translate(88px, 31px) rotate(20deg) scale(1.02); opacity: 1; }
+  31.94%  { transform: translate(90px, 30px) rotate(33deg) scale(1.15); opacity: 1; }
+  36.11%  { transform: translate(91.5px, 29px) rotate(46deg) scale(1.04); opacity: 0.9; }
+  47.22%  { transform: translate(93px, 28px) rotate(60deg) scale(0); opacity: 0; }
+  100%    { transform: translate(93px, 28px) rotate(60deg) scale(0); opacity: 0; }
+}
+
+/* Системная настройка «меньше движения»: логотип в конечном, спокойном состоянии. */
+@media (prefers-reduced-motion: reduce) {
+  .landing .master,
+  .landing .f-bar,
+  .landing .arrow,
+  .landing .pulse,
+  .landing .spark {
+    animation: none;
+  }
+
+  .landing .master { transform: none; }
+  .landing .f-bar { transform: none; }
+  .landing .arrow { transform: none; }
+  .landing .pulse { opacity: 0.18; transform: scale(0.9); }
+  .landing .spark { opacity: 0; }
+}
