@@ -154,9 +154,14 @@ describe('P07-VK · vk.format.ts (UTF-16 format_data) и валидатор кл
   });
 
   it('строит эталонные экраны D105_NOTICE, HELP и MAINTENANCE_STUB со ссылкой /channels без Telegram', () => {
-    const notice = buildVkD105NoticeScreen({ stateVersion: 1, webPublicOrigin: WEB_ORIGIN, helpToken: 'tok-help-1234567890' });
-    const help = buildVkHelpScreen({ stateVersion: 2, webPublicOrigin: WEB_ORIGIN, mainToken: 'tok-main-1234567890' });
-    const maint = buildVkMaintenanceStubScreen({ stateVersion: 3, webPublicOrigin: WEB_ORIGIN, pingToken: 'tok-ping-1234567890' });
+    // Значения токенов намеренно описательные и без цифр: это фикстуры, а не
+    // секреты, и сканер секретов (`infra/ci/secrets.mjs`, gitleaks
+    // `generic-api-key`) иначе помечает их в дереве. Дерево исправить можно
+    // только правкой файла — для рабочего дерева допускается единственное
+    // исключение `APPROVED_EXCEPTION` (`secrets.mjs:245`).
+    const notice = buildVkD105NoticeScreen({ stateVersion: 1, webPublicOrigin: WEB_ORIGIN, helpToken: 'help-action-token-fixture' });
+    const help = buildVkHelpScreen({ stateVersion: 2, webPublicOrigin: WEB_ORIGIN, mainToken: 'main-action-token-fixture' });
+    const maint = buildVkMaintenanceStubScreen({ stateVersion: 3, webPublicOrigin: WEB_ORIGIN, pingToken: 'ping-action-token-fixture' });
 
     for (const screen of [notice, help, maint]) {
       expect(livingCardLayoutViolations(screen, VK_CAPABILITIES)).toEqual([]);

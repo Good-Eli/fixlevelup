@@ -5,3 +5,5 @@ d087ebc1bdd9cc75bd38d777187500b4e2aa7a53:apps/api/tests/p07-channel-link-unit.te
 6034f058c73f66cc934607ed5efbd3aea9116906:apps/api/tests/p07-adapter-client-surfaces.test.ts:generic-api-key:42
 6034f058c73f66cc934607ed5efbd3aea9116906:apps/api/tests/p07-adapter-client-surfaces.test.ts:generic-api-key:85
 6034f058c73f66cc934607ed5efbd3aea9116906:apps/api/tests/p07-adapter-client-surfaces.test.ts:generic-api-key:324
+551cca2b2ef6085565c382ff3d57ce74ef1d858d:apps/api/tests/p07-vk-living-card.test.ts:generic-api-key:158
+551cca2b2ef6085565c382ff3d57ce74ef1d858d:apps/api/tests/p07-vk-living-card.test.ts:generic-api-key:159

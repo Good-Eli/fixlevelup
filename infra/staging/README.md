@@ -478,8 +478,13 @@ docker compose --profile app run --rm --entrypoint node worker \
 
 ```bash
 curl -s "https://api.vk.com/method/groups.getCallbackConfirmationCode?group_id=<id>&v=5.199&access_token=<токен>"
-# → {"response":{"code":"0f1453c6"}}
+# → {"response":{"code":"<8 hex>"}}
 ```
+
+**Значение не документировать и не копировать в репозиторий.** Строка
+подтверждения — секрет наравне с `confirmationToken`; в примерах выше и ниже
+она показана как `<8 hex>`. Секрет живёт только в
+`/etc/fixlevelup/secrets/channels.env`.
 
 Важно: код из метода и код, показанный в веб-интерфейсе сообщества, **различаются**
 ([документация VK](https://dev.vk.ru/ru/api/callback/getting-started)). Для сервера,

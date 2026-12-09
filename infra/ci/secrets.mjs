@@ -7,12 +7,17 @@ import { pathToFileURL } from 'node:url';
 
 // Gitleaks' default rules are pinned by the checksummed 8.30.1 binary. Never use
 // a repository baseline, custom allowlist or ambient GITLEAKS_* override.
-// Four owner-approved false positives are declared in .gitleaksignore (including the
+// Seven owner-approved false positives are declared in .gitleaksignore (including the
 // two synthetic link-ID test-fixture exceptions approved by the owner on 03.12.2026).
 // Both link-ID exceptions are history-only and bind one immutable commit/path/line/rule
 // to the SHA-256 of that exact blob. They cannot suppress a current-tree finding or a
 // changed, relocated, copied, or differently committed value. The first exception applies
 // to the tracked tree and history; every other exception is history-only.
+//
+// The two VK action-token fixtures below are history-only as well: the tracked tree was
+// fixed by making those literals descriptive (`help-action-token-fixture`), and only the
+// immutable commit 551cca2 still carries the old digits. They are synthetic action tokens
+// in a unit test, never platform credentials, and no code path reads them as secrets.
 export const APPROVED_EXCEPTION = Object.freeze({
   fingerprint: '5ff927854947a07605677ffe74a0fc5bac607640:info/Полный diff P02-06.patch:generic-api-key:203',
   commit: '5ff927854947a07605677ffe74a0fc5bac607640',
@@ -76,10 +81,29 @@ export const ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION = Object.freeze({
   blobSha256: '4f4794042ba42c91d3c0f7223b570dee19904c68c5407d622cdf9d56e71f8879',
   scopes: Object.freeze(['history']),
 });
+export const VK_ACTION_TOKEN_HISTORY_EXCEPTION = Object.freeze({
+  fingerprint: '551cca2b2ef6085565c382ff3d57ce74ef1d858d:apps/api/tests/p07-vk-living-card.test.ts:generic-api-key:158',
+  commit: '551cca2b2ef6085565c382ff3d57ce74ef1d858d',
+  path: 'apps/api/tests/p07-vk-living-card.test.ts',
+  line: 158,
+  rule: 'generic-api-key',
+  blobSha256: 'a4a042ff70bbceeb1f8b953681f9887ae1eac4b7f022f90aab2a8d92b2f620df',
+  scopes: Object.freeze(['history']),
+});
+export const VK_ACTION_TOKEN_REUSE_HISTORY_EXCEPTION = Object.freeze({
+  fingerprint: '551cca2b2ef6085565c382ff3d57ce74ef1d858d:apps/api/tests/p07-vk-living-card.test.ts:generic-api-key:159',
+  commit: '551cca2b2ef6085565c382ff3d57ce74ef1d858d',
+  path: 'apps/api/tests/p07-vk-living-card.test.ts',
+  line: 159,
+  rule: 'generic-api-key',
+  blobSha256: 'a4a042ff70bbceeb1f8b953681f9887ae1eac4b7f022f90aab2a8d92b2f620df',
+  scopes: Object.freeze(['history']),
+});
 export const APPROVED_EXCEPTIONS = Object.freeze([
   APPROVED_EXCEPTION, HISTORY_EXCEPTION, LINK_UUID_HISTORY_EXCEPTION, LINK_UUID_ROTATION_HISTORY_EXCEPTION,
   ADAPTER_TOKEN_HISTORY_EXCEPTION, ADAPTER_CLAIM_SECRET_HISTORY_EXCEPTION,
-  ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION,
+  ADAPTER_CLAIM_SECRET_REUSE_HISTORY_EXCEPTION, VK_ACTION_TOKEN_HISTORY_EXCEPTION,
+  VK_ACTION_TOKEN_REUSE_HISTORY_EXCEPTION,
 ]);
 const DECLARATION = APPROVED_EXCEPTIONS.map(exception => exception.fingerprint).join('\n');
 const RULE = /^[a-z0-9-]{1,100}$/;

@@ -16,6 +16,11 @@ const MANIFESTS = new Map([
   // (docs/P05-EVIDENCE.md); the former 24-entry pin was therefore stale.
   // This digest covers all 24 ordered names + LF-normalised SQL, not catalog rows.
   [24, '8100b1e28364b446dc9aeed97ec8d7da30f54f51aaf50911c31ce577f8e215ff'],
+  // 001-025: the same reviewed chain plus `20261209000100_staff_pwa_core` (migration
+  // 045), accepted by the owner on 07.12.2026 and committed in 551cca2. The 24-entry
+  // pin stayed valid for the 001-024 prefix; a 25-migration checkout needs its own
+  // digest, because the manifest covers every ordered name and its SQL bytes.
+  [25, 'ae8ed5fa82507f11b9e1f93793bc59f355cf7a594ad9971f7809385db924f9ef'],
 ]);
 // Evidence-only S0 prefix, pinned independently of the full checkout manifest.
 const S0_COUNT = 21;
