@@ -386,7 +386,10 @@ jobs:
                 --reporter=default --reporter=json --outputFile.json=/tmp/p07-db.json
               # Includes STORE (+1), ADAPTER-CORE (+1), P07-MAX (55), P07-VK (27), P07-MAX-LIVE (34),
               # P07-ADM-UI (31) and both Linux-lab-only checks (journal recheck and archive restore).
-              node infra/ci/p06-results.mjs /tmp/p07-db.json 1497 --total 1497 --skipped 0
+              # Raised from 1497 to 1501 on 09.12.2026: the MAX miniapp context route (+1),
+              # the VK bridge suite in apps/miniapp/foundation.test.tsx (+5) and the
+              # P07-VK living-card token fixtures (+1) are new tests, not renames.
+              node infra/ci/p06-results.mjs /tmp/p07-db.json 1501 --total 1501 --skipped 0
               corepack pnpm exec vitest run apps/api/tests/p05-intake-http.test.ts \
                 --maxWorkers 1 --reporter=default --reporter=json --outputFile.json=/tmp/p07-https.json
               node infra/ci/p06-results.mjs /tmp/p07-https.json 51 --total 53 --skipped 2 \
